@@ -1,0 +1,74 @@
+[project]
+name = "sahayak"
+version = "0.1.0"
+description = "Sahayak — a self-learning personal AI agent (Telegram + WhatsApp)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168,<1.0",
+    "uvicorn[standard]>=0.56,<1.0",
+    "sqlalchemy[asyncio]>=2.1,<2.2",
+    "asyncpg>=0.32,<1.0",
+    "alembic>=1.20,<2.0",
+    "pydantic>=2.14,<3.0",
+    "pydantic-settings>=2.16,<3.0",
+    "structlog>=26.1,<27.0",
+    "arq>=0.28,<1.0",
+    # arq 0.28 caps redis <6 (its own dependency range), so redis-py is
+    # pinned to the newest 5.x rather than 7.x/8.x.
+    "redis>=5.0,<6.0",
+    "pgvector>=0.5,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2,<10.0",
+    "pytest-asyncio>=1.5,<2.0",
+    "httpx>=0.29,<1.0",
+    "ruff>=0.17,<1.0",
+    "mypy>=2.4,<3.0",
+    "types-redis",
+]
+
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["apps*", "core*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["apps", "core", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
+# E501 (line length) is handled by `ruff format`; avoid churn on docstrings.
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["apps", "core"]
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+files = ["apps", "core", "tests"]
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_return_any = true
+no_implicit_optional = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = ["pgvector.*", "arq.*", "alembic.*", "structlog.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+addopts = "-ra"

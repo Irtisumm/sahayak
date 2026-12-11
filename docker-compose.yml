@@ -1,0 +1,68 @@
+name: sahayak
+
+services:
+  api:
+    build: .
+    command: uvicorn apps.api.main:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  # Worker process (Roadmap Phase 0 placeholder — replaced with a real arq
+  # worker in Phase 2).
+  worker:
+    build: .
+    command: python -m apps.worker.main
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: sahayak
+      POSTGRES_PASSWORD: sahayak
+      POSTGRES_DB: sahayak
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sahayak -d sahayak"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+
+  # --- Enabled in later steps (Roadmap Phase 2+). ---
+  # sandbox-runner:
+  #   build: ./src/sandbox
+  # browser:
+  #   image: mcr.microsoft.com/playwright:latest
+  # searxng:
+  #   image: searxng/searxng
+  # tunnel:
+  #   image: cloudflare/cloudflared
+  #   command: tunnel run
+
+volumes:
+  pgdata: {}
+  ollama: {}
