@@ -1,0 +1,1 @@
+{"update_id": 7, "message": {"message_id": 16, "from": {"id": 12345, "first_name": "Test"}, "chat": {"id": 12345, "type": "private"}, "date": 1700000005, "voice": {"file_id": "voice1", "mime_type": "audio/ogg", "file_size": 555}}}

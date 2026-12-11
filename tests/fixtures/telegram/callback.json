@@ -1,0 +1,1 @@
+{"update_id": 4, "callback_query": {"id": "cb1", "from": {"id": 12345, "first_name": "Test"}, "message": {"message_id": 13, "chat": {"id": 12345, "type": "private"}}, "data": "approve:1"}}

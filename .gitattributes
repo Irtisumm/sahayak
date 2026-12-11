@@ -1,0 +1,6 @@
+# Keep text files on LF so the constitution SHA-256 (prompts/constitution.sha256)
+# is stable across platforms and checkouts.
+*.txt text eol=lf
+*.sha256 text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf

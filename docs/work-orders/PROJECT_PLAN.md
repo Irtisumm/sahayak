@@ -441,11 +441,12 @@ sahayak/
 ```python
 from abc import ABC, abstractmethod
 
+
 class ChannelAdapter(ABC):
     name: str
 
     @abstractmethod
-    async def verify(self, request) -> bool: ...          # webhook signature/secret যাচাই
+    async def verify(self, request) -> bool: ...  # webhook signature/secret যাচাই
 
     @abstractmethod
     async def parse(self, payload: dict) -> "UnifiedMessage": ...
@@ -524,8 +525,7 @@ Rule-based (tool metadata-তে `risk` field) + LLM second opinion (args-এর
 #### 4.4.7 Tool Registry
 প্রতিটি tool:
 ```python
-@tool(name="web.search", risk="low", timeout=20,
-      schema={"query": "str", "max_results": "int=5"})
+@tool(name="web.search", risk="low", timeout=20, schema={"query": "str", "max_results": "int=5"})
 async def web_search(query: str, max_results: int = 5) -> list[dict]: ...
 ```
 **Built-in tool সেট (code-mode দর্শন: কম কিন্তু শক্তিশালী):**

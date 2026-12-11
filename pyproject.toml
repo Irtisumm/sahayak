@@ -18,6 +18,8 @@ dependencies = [
     # pinned to the newest 5.x rather than 7.x/8.x.
     "redis>=5.0,<6.0",
     "pgvector>=0.5,<1.0",
+    "litellm>=1.113,<2.0",
+    "aiosqlite>=0.22,<1.0",
 ]
 
 [project.optional-dependencies]
@@ -28,6 +30,7 @@ dev = [
     "ruff>=0.17,<1.0",
     "mypy>=2.4,<3.0",
     "types-redis",
+    "pytest-cov>=7.1,<8.0",
 ]
 
 [build-system]
@@ -63,12 +66,16 @@ check_untyped_defs = true
 show_error_codes = true
 
 [[tool.mypy.overrides]]
-module = ["pgvector.*", "arq.*", "alembic.*", "structlog.*"]
+module = ["pgvector.*", "arq.*", "alembic.*", "structlog.*", "litellm.*", "yaml", "yaml.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
+asyncio_default_fixture_loop_scope = "session"
 pythonpath = ["."]
 addopts = "-ra"

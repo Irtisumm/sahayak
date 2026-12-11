@@ -39,6 +39,17 @@ conflict.
 - **Import layout:** top-level `apps.*` and `core.*` packages. Channels and the
   LLM live behind interfaces (`core/channels/base.py`, `core/models/llm_router.py`)
   so providers can be swapped.
+- **No Telegram code outside `core/channels/`.** Agent/gateway/worker code only
+  sees `UnifiedMessage` from `core/channels/schema.py`; Telegram specifics live in
+  `core/channels/telegram.py` (raw `httpx`, no SDK). The brain never imports it.
+- **Queue** goes through `core/queue.py` (`JobQueue` protocol): `ArqQueue` (Redis,
+  production) or `InlineQueue` (in-process, tests + LITE MODE). Never call arq
+  directly outside `core/queue.py` and `apps/worker/main.py`.
+- **LLM** goes through `core/models/llm_router.py` (`LLMClient`). `FakeLLM` is the
+  deterministic fallback (`[fake] আপনি লিখেছেন: …`) and must be used in tests and
+  whenever no real model is reachable — the bot must never crash without an LLM.
+- **Dependency pin:** arq requires `redis<6` (its own range) → redis-py is pinned
+  `>=5.0,<6.0`. Do not bump to redis 7/8 while arq 0.28 is in use.
 
 ## Decisions recorded (Step 1)
 
@@ -47,3 +58,17 @@ conflict.
   them no DDL; they are **not** created yet (deferred for a later phase).
 - Documented enum values (task status, memory type, …) are enforced with CHECK
   constraints even where 6.3 lists them only as comments.
+
+## Decisions recorded (Step 2)
+
+- **Telegram intake = polling by default** (webhook optional); raw `httpx`, no SDK.
+- **`conversations` / `messages` / `settings`** are now created (migration 0002)
+  plus `context_reset_at` on `conversations` (for `/reset`). 22 tables total.
+- **SQLite LITE MODE** via `python -m apps.run_lite` (no Docker/Redis/Ollama):
+  `Base.metadata.create_all`, `InlineQueue`, `FakeLLM` fallback.
+- **Models are dialect-portable** so `create_all` works on both SQLite and
+  Postgres (generic `Uuid`, JSON/JSONB variant, `Vector`/JSON variant, INTEGER
+  variant for surrogate bigint PKs). The Alembic migrations remain Postgres-only
+  and hand-managed — keep them in sync with `core/db/models.py` by hand.
+- Reply language defaults to Bengali; group chats are ignored unless sender is the
+  allowlisted owner.

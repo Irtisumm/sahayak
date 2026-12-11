@@ -1,13 +1,19 @@
-"""SQLAlchemy ORM models for every table in PROJECT_PLAN.md section 6.3.
+"""SQLAlchemy ORM models — the full schema (22 tables).
 
-Portability note: section 6.1/6.2 also mention ``conversations``, ``messages``
-and ``settings``, but 6.3 provides no DDL for them. They are intentionally not
-defined here (deferred — see STEP REPORT / AGENTS.md).
+Covers every table with DDL in PROJECT_PLAN.md 6.3 (19 tables) plus the three
+added in Step 2 (`conversations`, `messages`, `settings`).
 
-The secondary/rolling indexes from section 6.4 (including the two ``DESC``
-indexes, the partial index and the HNSW vector indexes) are created in the
-initial Alembic migration ``migrations/versions/0001_initial.py`` rather than
-via ``Index`` declarations here, and must be kept in sync manually.
+Types are **dialect-portable** so ``Base.metadata.create_all`` works on both
+Postgres and SQLite (LITE MODE):
+
+- UUID columns use the generic ``Uuid`` (native UUID on PG, CHAR(32) on SQLite)
+  with a Python-side ``uuid.uuid4`` default (the Postgres migration adds a
+  ``gen_random_uuid()`` server default).
+- JSON columns are ``JSON().with_variant(JSONB, "postgresql")``.
+- ``embedding`` is ``Vector(768).with_variant(JSON, "sqlite")``.
+
+Descending / partial / HNSW indexes are created in the Alembic migrations, not
+here, and are Postgres-only (the SQLite path uses ``create_all`` and skips them).
 """
 
 from __future__ import annotations
@@ -18,24 +24,31 @@ from typing import Any
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Integer,
     LargeBinary,
     Text,
     UniqueConstraint,
+    Uuid,
     func,
-    text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, REAL
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.db.base import Base
+
+_JSON = JSON().with_variant(JSONB(), "postgresql")
+_EMBEDDING = Vector(768).with_variant(JSON(), "sqlite")
+# SQLite only auto-increments an `INTEGER PRIMARY KEY` (rowid alias), so the
+# surrogate bigint PKs use INTEGER on SQLite and BIGINT on Postgres.
+_BIGPK = BigInteger().with_variant(Integer, "sqlite")
 
 
 class User(Base):
@@ -44,13 +57,11 @@ class User(Base):
         CheckConstraint("role IN ('owner', 'member', 'viewer')", name="ck_users_role"),
     )
 
-    id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
-    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     display_name: Mapped[str] = mapped_column(Text, nullable=False)
     role: Mapped[str] = mapped_column(Text, nullable=False)
-    locale: Mapped[str | None] = mapped_column(Text, server_default=text("'bn'"))
-    timezone: Mapped[str | None] = mapped_column(Text, server_default=text("'Asia/Kuala_Lumpur'"))
+    locale: Mapped[str | None] = mapped_column(Text, default="bn")
+    timezone: Mapped[str | None] = mapped_column(Text, default="Asia/Kuala_Lumpur")
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -65,15 +76,11 @@ class ChannelIdentity(Base):
         UniqueConstraint("channel", "channel_user_id", name="uq_channel_identities_channel"),
     )
 
-    id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
-    )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE")
-    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"))
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     channel_user_id: Mapped[str] = mapped_column(Text, nullable=False)
-    allowed: Mapped[bool | None] = mapped_column(Boolean, server_default=text("true"))
+    allowed: Mapped[bool | None] = mapped_column(Boolean, default=True)
 
 
 class Event(Base):
@@ -85,14 +92,58 @@ class Event(Base):
         ),
     )
 
-    id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
-    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     channel_message_id: Mapped[str] = mapped_column(Text, nullable=False)
-    payload: Mapped[Any] = mapped_column(JSONB, nullable=False)
-    status: Mapped[str | None] = mapped_column(Text, server_default=text("'pending'"))
+    payload: Mapped[Any] = mapped_column(_JSON, nullable=False)
+    status: Mapped[str | None] = mapped_column(Text, default="pending")
     received_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+    __table_args__ = (
+        UniqueConstraint("channel", "chat_id", name="uq_conversations_channel_chat"),
+        CheckConstraint(
+            "channel IN ('telegram', 'whatsapp', 'web')", name="ck_conversations_channel"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE")
+    )
+    channel: Mapped[str] = mapped_column(Text, nullable=False)
+    chat_id: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    context_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    __table_args__ = (
+        CheckConstraint("direction IN ('in', 'out')", name="ck_messages_direction"),
+        CheckConstraint("role IN ('user', 'assistant', 'system')", name="ck_messages_role"),
+    )
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    direction: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    text: Mapped[str | None] = mapped_column(Text)
+    content: Mapped[Any] = mapped_column(_JSON, nullable=False, default=dict)
+    event_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("events.id"))
+    task_id: Mapped[str | None] = mapped_column(Text, ForeignKey("tasks.id"))
+    channel_message_id: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 
@@ -108,19 +159,17 @@ class Task(Base):
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)  # 'tsk_' + ULID
-    user_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id"))
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"))
     parent_task_id: Mapped[str | None] = mapped_column(Text, ForeignKey("tasks.id"))
-    source_event_id: Mapped[uuid.UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("events.id")
-    )
+    source_event_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("events.id"))
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
-    plan: Mapped[Any] = mapped_column(JSONB)
-    result: Mapped[Any] = mapped_column(JSONB)
-    error: Mapped[Any] = mapped_column(JSONB)
+    plan: Mapped[Any] = mapped_column(_JSON)
+    result: Mapped[Any] = mapped_column(_JSON)
+    error: Mapped[Any] = mapped_column(_JSON)
     reply_channel: Mapped[str | None] = mapped_column(Text)
     reply_chat_id: Mapped[str | None] = mapped_column(Text)
-    token_usage: Mapped[Any] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    token_usage: Mapped[Any] = mapped_column(_JSON, default=dict)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -137,11 +186,11 @@ class TaskStep(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
     task_id: Mapped[str] = mapped_column(Text, ForeignKey("tasks.id", ondelete="CASCADE"))
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
-    content: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    content: Mapped[Any] = mapped_column(_JSON, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -151,13 +200,13 @@ class TaskStep(Base):
 class ToolCall(Base):
     __tablename__ = "tool_calls"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
     step_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("task_steps.id", ondelete="CASCADE")
     )
     tool_name: Mapped[str] = mapped_column(Text, nullable=False)
-    args: Mapped[Any] = mapped_column(JSONB)
-    output: Mapped[Any] = mapped_column(JSONB)  # truncated; large outputs go to artifacts
+    args: Mapped[Any] = mapped_column(_JSON)
+    output: Mapped[Any] = mapped_column(_JSON)  # truncated; large outputs go to artifacts
     risk: Mapped[str | None] = mapped_column(Text)
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(Text)
@@ -170,21 +219,18 @@ class Approval(Base):
             "kind IN ('action', 'skill_change', 'prompt_change')", name="ck_approvals_kind"
         ),
         CheckConstraint(
-            "status IN ('pending', 'approved', 'rejected', 'expired')",
-            name="ck_approvals_status",
+            "status IN ('pending', 'approved', 'rejected', 'expired')", name="ck_approvals_status"
         ),
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)  # 'apr_...'
     task_id: Mapped[str | None] = mapped_column(Text, ForeignKey("tasks.id"))
-    proposal_id: Mapped[str | None] = mapped_column(Text)  # no FK in spec
+    proposal_id: Mapped[str | None] = mapped_column(Text)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
-    payload: Mapped[Any] = mapped_column(JSONB)
-    status: Mapped[str | None] = mapped_column(Text, server_default=text("'pending'"))
-    decided_by: Mapped[uuid.UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("users.id")
-    )
+    payload: Mapped[Any] = mapped_column(_JSON)
+    status: Mapped[str | None] = mapped_column(Text, default="pending")
+    decided_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -197,16 +243,12 @@ class Memory(Base):
         ),
     )
 
-    id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
-    )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE")
-    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"))
     type: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[Any] = mapped_column(Vector(768))  # list[float] on read
-    importance: Mapped[float | None] = mapped_column(REAL, server_default=text("0.5"))
+    embedding: Mapped[Any] = mapped_column(_EMBEDDING)
+    importance: Mapped[float | None] = mapped_column(Float, default=0.5)
     source: Mapped[str | None] = mapped_column(Text)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -223,9 +265,9 @@ class Skill(Base):
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)  # slug
     description: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[Any] = mapped_column(Vector(768))
+    embedding: Mapped[Any] = mapped_column(_EMBEDDING)
     active_version: Mapped[int | None] = mapped_column(Integer)
-    enabled: Mapped[bool | None] = mapped_column(Boolean, server_default=text("true"))
+    enabled: Mapped[bool | None] = mapped_column(Boolean, default=True)
     origin: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -240,8 +282,8 @@ class SkillVersion(Base):
     )
     version: Mapped[int] = mapped_column(Integer, primary_key=True)
     git_commit: Mapped[str] = mapped_column(Text, nullable=False)
-    manifest: Mapped[Any] = mapped_column(JSONB, nullable=False)  # SKILL.md frontmatter
-    test_report: Mapped[Any] = mapped_column(JSONB)
+    manifest: Mapped[Any] = mapped_column(_JSON, nullable=False)
+    test_report: Mapped[Any] = mapped_column(_JSON)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -257,7 +299,7 @@ class SkillRun(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
     skill_id: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int | None] = mapped_column(Integer)
     task_id: Mapped[str | None] = mapped_column(Text, ForeignKey("tasks.id"))
@@ -278,9 +320,9 @@ class Demonstration(Base):
     )
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
-    user_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id"))
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"))
     name: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[str | None] = mapped_column(Text, server_default=text("'recording'"))
+    status: Mapped[str | None] = mapped_column(Text, default="recording")
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -294,20 +336,20 @@ class DemoEvent(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
     demo_id: Mapped[str] = mapped_column(Text, ForeignKey("demonstrations.id", ondelete="CASCADE"))
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
-    content: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    content: Mapped[Any] = mapped_column(_JSON, nullable=False)
 
 
 class Reflection(Base):
     __tablename__ = "reflections"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
     task_id: Mapped[str] = mapped_column(Text, ForeignKey("tasks.id"), unique=True)
     outcome: Mapped[str | None] = mapped_column(Text)
-    analysis: Mapped[Any] = mapped_column(JSONB)
+    analysis: Mapped[Any] = mapped_column(_JSON)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -329,10 +371,10 @@ class ImprovementProposal(Base):
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     source_kind: Mapped[str] = mapped_column(Text, nullable=False)
     source_id: Mapped[str | None] = mapped_column(Text)
-    target: Mapped[str] = mapped_column(Text, nullable=False)  # skill:<id>|prompt:<name>|new_skill
-    diff: Mapped[str | None] = mapped_column(Text)  # unified diff
-    test_report: Mapped[Any] = mapped_column(JSONB)
-    status: Mapped[str | None] = mapped_column(Text, server_default=text("'draft'"))
+    target: Mapped[str] = mapped_column(Text, nullable=False)
+    diff: Mapped[str | None] = mapped_column(Text)
+    test_report: Mapped[Any] = mapped_column(_JSON)
+    status: Mapped[str | None] = mapped_column(Text, default="draft")
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -342,11 +384,11 @@ class Schedule(Base):
     __tablename__ = "schedules"
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
-    user_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id"))
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"))
     cron: Mapped[str | None] = mapped_column(Text)
     run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     goal: Mapped[str] = mapped_column(Text, nullable=False)
-    enabled: Mapped[bool | None] = mapped_column(Boolean, server_default=text("true"))
+    enabled: Mapped[bool | None] = mapped_column(Boolean, default=True)
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -356,9 +398,9 @@ class Secret(Base):
     __table_args__ = (UniqueConstraint("user_id", "name", name="uq_secrets_user_name"),)
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
-    user_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id"))
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"))
     name: Mapped[str] = mapped_column(Text, nullable=False)
-    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)  # AES-GCM / Fernet
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -370,14 +412,24 @@ class Outbox(Base):
         CheckConstraint("status IN ('pending', 'sent', 'failed', 'dead')", name="ck_outbox_status"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
     channel: Mapped[str | None] = mapped_column(Text)
     chat_id: Mapped[str | None] = mapped_column(Text)
-    payload: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    payload: Mapped[Any] = mapped_column(_JSON, nullable=False)
     dedupe_key: Mapped[str | None] = mapped_column(Text, unique=True)
-    status: Mapped[str | None] = mapped_column(Text, server_default=text("'pending'"))
-    attempts: Mapped[int | None] = mapped_column(Integer, server_default=text("0"))
+    status: Mapped[str | None] = mapped_column(Text, default="pending")
+    attempts: Mapped[int | None] = mapped_column(Integer, default=0)
     next_try_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class Setting(Base):
+    __tablename__ = "settings"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[Any] = mapped_column(_JSON, nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
 
@@ -385,11 +437,11 @@ class Outbox(Base):
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
     actor: Mapped[str | None] = mapped_column(Text)
     action: Mapped[str] = mapped_column(Text, nullable=False)
     target: Mapped[str | None] = mapped_column(Text)
-    details: Mapped[Any] = mapped_column(JSONB)
+    details: Mapped[Any] = mapped_column(_JSON)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

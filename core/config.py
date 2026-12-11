@@ -1,13 +1,13 @@
 """Application settings, loaded from the environment / a local ``.env`` file.
 
-Source of truth: ``PROJECT_PLAN.md`` section 9.4. Every field maps to an entry in
-``.env.example`` and can be overridden by an upper-cased environment variable of
-the same name (pydantic-settings is case-insensitive by default).
+Source of truth: ``docs/work-orders/PROJECT_PLAN.md`` section 9.4 and the Step 2
+work order section B1. Every field maps to ``.env.example``.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,8 +25,7 @@ class Settings(BaseSettings):
 
     app_env: str = "dev"
 
-    # Service connections. Hosts reference docker-compose service names; for
-    # host-local development override DATABASE_URL/REDIS_URL with localhost.
+    # Service connections (hosts reference docker-compose service names).
     database_url: str = "postgresql+asyncpg://sahayak:sahayak@postgres:5432/sahayak"
     redis_url: str = "redis://redis:6379/0"
 
@@ -34,19 +33,37 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_webhook_secret: str = ""
     owner_telegram_id: str = ""
+    telegram_mode: Literal["polling", "webhook"] = "polling"
+    telegram_api_base: str = "https://api.telegram.org"
+    public_base_url: str | None = None
 
-    # WhatsApp (disabled | cloud | baileys).
+    # WhatsApp (disabled | cloud | baileys) — not used in this step.
     whatsapp_mode: str = "disabled"
     whatsapp_token: str = ""
     whatsapp_app_secret: str = ""
     whatsapp_verify_token: str = ""
+
+    # Queue / worker.
+    queue_backend: Literal["arq", "inline"] = "arq"
+
+    # LLM routing.
+    llm_mode: Literal["auto", "local", "cloud", "fake"] = "auto"
+    llm_model_fast: str = "ollama/qwen3:4b"  # alias "fast"
+    llm_model_smart: str = "ollama/qwen3:4b"  # alias "smart"
+    llm_model_cloud: str | None = None  # e.g. "openrouter/<id>"; used only with a key
+    llm_timeout_seconds: float = Field(default=60.0, gt=0)
+
+    # Chat / memory.
+    short_term_messages: int = Field(default=20, ge=1)
+    bot_reply_language: str = "bn"
+    owner_name: str = "মালিক"
 
     # Model / security secrets.
     openrouter_api_key: str = ""
     master_encryption_key: str = ""
     jwt_secret: str = ""
 
-    # Agent guardrails (runtime budgets, not authorization).
+    # Agent guardrails.
     max_task_iterations: int = Field(default=15, ge=1)
     max_task_seconds: int = Field(default=600, ge=1)
     daily_token_budget: int = Field(default=2_000_000, ge=1)
