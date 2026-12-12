@@ -1,10 +1,23 @@
 name: sahayak
 
+x-app-env: &app-env
+  env_file: .env
+  environment:
+    # Force the containerized (Postgres + Redis + arq) topology regardless of
+    # what a developer's local .env says (e.g. a SQLite lite-mode .env).
+    DATABASE_URL: postgresql+asyncpg://sahayak:sahayak@postgres:5432/sahayak
+    REDIS_URL: redis://redis:6379/0
+    QUEUE_BACKEND: arq
+    # Reach the Ollama running on the Docker host (model already pulled there).
+    OLLAMA_BASE_URL: http://host.docker.internal:11434
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
 services:
   api:
     build: .
     command: uvicorn apps.api.main:app --host 0.0.0.0 --port 8000
-    env_file: .env
+    <<: *app-env
     ports:
       - "8000:8000"
     depends_on:
@@ -14,18 +27,36 @@ services:
         condition: service_started
     restart: unless-stopped
 
-  # Worker process (Roadmap Phase 0 placeholder — replaced with a real arq
-  # worker in Phase 2).
   worker:
     build: .
     command: python -m apps.worker.main
-    env_file: .env
+    <<: *app-env
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_started
     restart: unless-stopped
+
+  telegram-poller:
+    build: .
+    command: python -m apps.telegram_poller
+    <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  migrate:
+    build: .
+    command: alembic upgrade head
+    <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
   postgres:
     image: pgvector/pgvector:pg16
@@ -46,11 +77,14 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
 
-  ollama:
-    image: ollama/ollama
-    volumes:
-      - ollama:/root/.ollama
-    restart: unless-stopped
+  # Optional: a self-contained Ollama container. By default the app reaches the
+  # host's Ollama via OLLAMA_BASE_URL (docker.host.internal) — keep this service
+  # commented unless you want the model inside Docker instead.
+  # ollama:
+  #   image: ollama/ollama
+  #   volumes:
+  #     - ollama:/root/.ollama
+  #   restart: unless-stopped
 
   # --- Enabled in later steps (Roadmap Phase 2+). ---
   # sandbox-runner:

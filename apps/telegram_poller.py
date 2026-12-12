@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+import httpx
 import structlog
 
+from core.channels.telegram import TelegramAPIError
 from core.db.settings import get_setting, set_setting
 from core.security.constitution import verify_constitution
 
@@ -30,7 +32,13 @@ async def save_offset(deps: Deps, offset: int) -> None:
 
 async def run_poller(deps: Deps, *, once: bool = False) -> None:
     adapter = deps.telegram
-    await adapter.delete_webhook()
+    try:
+        webhook = await adapter.get_webhook_info()
+    except Exception:
+        webhook = {}
+    if webhook.get("url"):
+        log.warning("poller.deleting_webhook", reason="a webhook is set; polling requires none")
+        await adapter.delete_webhook()
 
     offset = await load_offset(deps)
     backoff = 1.0
@@ -48,6 +56,24 @@ async def run_poller(deps: Deps, *, once: bool = False) -> None:
             backoff = 1.0
         except asyncio.CancelledError:
             raise
+        except TelegramAPIError as exc:
+            if exc.status_code == 409:
+                log.warning(
+                    "poller.conflict_stopping", reason="another instance is polling; stopping"
+                )
+                return
+            log.warning("poller.api_error", error=str(exc), retryable=exc.retryable)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
+        except (
+            httpx.ReadTimeout,
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.ReadError,
+        ) as exc:
+            log.warning("poller.network_error", error=str(exc))
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
         except Exception:
             log.exception("poller.error")
             await asyncio.sleep(backoff)

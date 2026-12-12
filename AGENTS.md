@@ -72,3 +72,28 @@ conflict.
   and hand-managed — keep them in sync with `core/db/models.py` by hand.
 - Reply language defaults to Bengali; group chats are ignored unless sender is the
   allowlisted owner.
+
+## Decisions recorded (Step 02b — hotfix)
+
+- **Outbox dispatch is claim-based** (`pending → sending` via conditional
+  `UPDATE`, `rowcount == 1` wins) because SQLite has no `FOR UPDATE SKIP
+  LOCKED` and LITE MODE runs `dispatcher_loop` + inline enqueues concurrently.
+  Expired `sending` rows (`locked_until`) return to `pending`; migration
+  `0003` adds the status + column. Keep any new dispatch path claim-based.
+- **Exactly one Telegram consumer**: LITE MODE takes a PID lock
+  (`data/sahayak.lock`); the poller deletes any set webhook at startup and
+  **stops** (not crashes) on 409. Never start `run_lite` and the compose
+  `telegram-poller` together.
+- **LITE MODE schema drift** → `_ensure_lite_schema` in `apps/run_lite.py`
+  rebuilds the disposable SQLite DB when a model change isn't reflectable by
+  `create_all` (Lite data is ephemeral; Alembic handles durable Postgres).
+- **Local LLM = direct Ollama `/api/chat`** (not LiteLLM): the qwen3 `think`
+  flag is top-level in the request body and LiteLLM does not forward it. Model
+  ids use the `ollama_chat/` prefix; `LLM_TIMEOUT_SECONDS=180` (cold CPU load
+  of qwen3:4b takes 60–80 s). The `/api/tags` health probe allows 5 s — a
+  2 s probe produced live false "local unavailable" readings → `[fake]`.
+- **qwen3 on Ollama 0.40.22 ignores `think:false`** and fuses reasoning into
+  `message.content` (no separate `thinking` field). The router strips
+  `<think>…</think>` blocks as a safety net; the durable fix is an owner-side
+  non-thinking model variant (see README Troubleshooting). Known issue, not a
+  code bug.

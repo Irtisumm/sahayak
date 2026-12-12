@@ -140,6 +140,14 @@ async def test_llm_falls_back_to_fake_when_local_unavailable(settings) -> None:
         update={"llm_mode": "auto", "llm_model_cloud": None, "openrouter_api_key": ""}
     )
     client = LLMClient(overridden)
+
+    async def _false() -> bool:
+        return False
+
+    # Deterministic: force the "local unavailable" branch without touching the
+    # network, so this never attempts a real (slow) Ollama model load.
+    client._local_available = _false  # type: ignore[method-assign]
+
     result = await client.complete("fast", [{"role": "user", "content": "হ্যালো"}])
     assert result.model == "fake"
     assert "[fake]" in result.text

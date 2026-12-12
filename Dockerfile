@@ -9,6 +9,9 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY apps ./apps
 COPY core ./core
+COPY alembic.ini ./
+COPY migrations ./migrations
+COPY prompts ./prompts
 
 RUN pip install .
 

@@ -1,4 +1,12 @@
-"""Outbox dispatcher (PROJECT_PLAN.md 4.4.2 component C27 + Step 2 B7)."""
+"""Outbox dispatcher (PROJECT_PLAN.md 4.4.2 component C27 + Step 2 B7).
+
+Dispatch is done with an *atomic claim* so that concurrent dispatchers cannot
+double-send the same row (LITE MODE runs ``dispatcher_loop`` every second while
+``process_event`` also enqueues ``dispatch_outbox`` on the InlineQueue, and
+SQLite has no ``FOR UPDATE SKIP LOCKED``). A row is claimed with a conditional
+``UPDATE`` from ``pending`` → ``sending``; only the coroutine whose UPDATE
+matched a row (``rowcount == 1``) proceeds to send it.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.channels.schema import OutgoingMessage
@@ -19,14 +27,21 @@ if TYPE_CHECKING:
 log = structlog.get_logger("core.gateway.outbox")
 
 _MAX_ATTEMPTS = 6
+_CLAIM_TIMEOUT_SECONDS = 60
 
 
 async def dispatch_outbox(deps: Deps) -> int:
     """Send every due pending outbox row; returns the number sent this run."""
     sent = 0
     async with deps.session_factory() as session:
-        rows = await _claim_due(session)
-        for row in rows:
+        await _recover_expired_claims(session)
+        pending_ids = await _due_pending_ids(session)
+        for oid in pending_ids:
+            if not await _try_claim(session, oid):
+                continue
+            row = await session.get(Outbox, oid)
+            if row is None:
+                continue
             adapter = deps.adapters.get(row.channel or "")
             if adapter is None:
                 log.error("outbox.missing_adapter", channel=row.channel)
@@ -47,6 +62,7 @@ async def dispatch_outbox(deps: Deps) -> int:
                     else:
                         backoff = min(2**row.attempts, 300)
                         row.next_try_at = _now() + timedelta(seconds=backoff)
+                        row.status = "pending"
                         log.info("outbox.retry_scheduled", id=row.id, backoff=backoff)
                 else:
                     row.status = "dead"
@@ -56,22 +72,41 @@ async def dispatch_outbox(deps: Deps) -> int:
                 if row.attempts >= _MAX_ATTEMPTS:
                     row.status = "dead"
                 else:
-                    row.next_try_at = _now() + timedelta(seconds=min(2**row.attempts, 300))
+                    backoff = min(2**row.attempts, 300)
+                    row.next_try_at = _now() + timedelta(seconds=backoff)
+                    row.status = "pending"
                 log.exception("outbox.error", id=row.id)
         await session.commit()
     return sent
 
 
-async def _claim_due(session: AsyncSession) -> list[Outbox]:
+async def _recover_expired_claims(session: AsyncSession) -> None:
+    """Return timed-out ``sending`` rows to ``pending`` so they can be retried."""
+    await session.execute(
+        update(Outbox)
+        .where(Outbox.status == "sending", Outbox.locked_until < func.now())
+        .values(status="pending")
+    )
+
+
+async def _due_pending_ids(session: AsyncSession) -> list[int]:
     stmt = (
-        select(Outbox)
+        select(Outbox.id)
         .where(Outbox.status == "pending", Outbox.next_try_at <= func.now())
         .order_by(Outbox.id)
     )
-    if session.bind is not None and _dialect(session) == "postgresql":
-        stmt = stmt.with_for_update(skip_locked=True)
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def _try_claim(session: AsyncSession, oid: int) -> bool:
+    """Atomically claim ``oid`` if it is still pending; True only for the winner."""
+    result = await session.execute(
+        update(Outbox)
+        .where(Outbox.id == oid, Outbox.status == "pending")
+        .values(status="sending", locked_until=_now() + timedelta(seconds=_CLAIM_TIMEOUT_SECONDS))
+    )
+    return getattr(result, "rowcount", 0) == 1
 
 
 async def _store_message_id(session: AsyncSession, row: Outbox, message_id: str) -> None:
@@ -82,11 +117,6 @@ async def _store_message_id(session: AsyncSession, row: Outbox, message_id: str)
     message = await session.get(Message, int(mid))
     if message is not None:
         message.channel_message_id = message_id
-
-
-def _dialect(session: AsyncSession) -> str:
-    bind = session.get_bind()
-    return getattr(bind.dialect, "name", "")
 
 
 def _now() -> datetime:

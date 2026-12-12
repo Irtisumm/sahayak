@@ -105,3 +105,58 @@ tests/           # unit tests + telegram fixtures
 ```
 
 See `AGENTS.md` for the conventions agents must follow.
+
+## Troubleshooting
+
+### `docker` command not found (Windows)
+
+If Docker Desktop's engine runs but the CLI is missing from your shell's PATH,
+prepend its `resources/bin` folder and verify:
+
+```bash
+export PATH="/c/Program Files/Docker/Docker/resources/bin:$PATH"   # Git Bash
+docker --version && docker compose version && docker info
+```
+
+If only `C:\Program Files\Docker\Docker.staging` exists (no
+`resources\bin\docker.exe`), the installer never finished — re-run the Docker
+Desktop installer to completion, then retry the PATH fix above.
+
+### `Telegram API conflict (409)` / bot answers twice
+
+Exactly **one** consumer may call `getUpdates`. In LITE MODE a
+`data/sahayak.lock` PID lock refuses a second `run_lite`; in Docker only one
+`telegram-poller` service must run (check with `docker compose ps`). If a
+webhook was ever set, the poller deletes it at startup (polling and webhooks
+are mutually exclusive). The outbox uses an atomic `pending → sending` claim,
+so two dispatchers cannot double-send a reply.
+
+### `no such column: outbox.locked_until` (LITE MODE)
+
+`create_all` never ALTERs existing tables. If your Lite DB predates the
+atomic-claim schema, `run_lite` now **rebuilds the disposable SQLite DB
+automatically** (`lite.schema_rebuild` in the logs). Lite data is ephemeral;
+for durable Postgres use `alembic upgrade head` (migration `0003`).
+
+### `[fake]` replies although Ollama is running
+
+`LLM_MODE=auto` probes Ollama (`GET /api/tags`) before each completion; if the
+probe fails, FakeLLM answers. Keep Ollama running, and use
+`LLM_MODEL_FAST/SMART = ollama_chat/qwen3:4b` (the `ollama_chat/` prefix —
+plain `ollama/` can return empty content). The first reply after model load can
+take ~60–80 s on CPU (`LLM_TIMEOUT_SECONDS=180` covers it); warm replies are
+fast.
+
+### qwen3 answers contain `<think>…</think>` reasoning
+
+The installed Ollama build ignores `think:false` for qwen3 and fuses
+chain-of-thought into `message.content`; the router strips `<think>…</think>`
+blocks, but if reasoning still leaks, save a non-thinking variant:
+
+```
+ollama run qwen3:4b
+/set parameter think false
+/save qwen3:4b-nothink
+```
+
+then set `LLM_MODEL_FAST/SMART=ollama_chat/qwen3:4b-nothink`.

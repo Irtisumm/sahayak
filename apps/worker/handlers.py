@@ -215,14 +215,17 @@ async def _status(deps: Deps, session: AsyncSession) -> str:
     )
     uptime = int(time.monotonic() - deps.started_at)
 
-    return (
-        f"সহায়ক v{_VERSION}\n"
-        f"আপটাইম: {uptime}s\n"
-        f"ডাটাবেস: {'ঠিক আছে' if db_ok else 'সমস্যা'}\n"
-        f"কিউ: {deps.settings.queue_backend}\n"
-        f"LLM মোড: {mode} (সক্রিয়: {model})\n"
-        f"আজকের বার্তা: {messages_today or 0}"
-    )
+    lines = [
+        f"সহায়ক v{_VERSION}",
+        f"আপটাইম: {uptime}s",
+        f"ডাটাবেস: {'ঠিক আছে' if db_ok else 'সমস্যা'}",
+        f"কিউ: {deps.settings.queue_backend}",
+        f"LLM মোড: {mode} (সক্রিয়: {model})",
+        f"আজকের বার্তা: {messages_today or 0}",
+    ]
+    if deps.llm.last_error:
+        lines.append(f"শেষ ত্রুটি: {deps.llm.last_error[:120]}")
+    return "\n".join(lines)
 
 
 async def _record_usage(session: AsyncSession, result: Any) -> None:

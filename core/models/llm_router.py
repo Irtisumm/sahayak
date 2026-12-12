@@ -8,6 +8,7 @@ is unreachable.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any, Literal
 
@@ -20,6 +21,11 @@ from core.config import Settings
 log = structlog.get_logger("core.models.llm_router")
 
 _Alias = Literal["fast", "smart"]
+
+# Ollama can be slow to answer /api/tags while it loads a model into memory;
+# a too-tight probe window here causes false "local unavailable" readings and
+# then FakeLLM replies even though the model works (observed live 2026-12-12).
+_TAGS_TIMEOUT_SECONDS = 5.0
 
 
 class LLMResult(BaseModel):
@@ -35,7 +41,8 @@ class LLMClient:
         self.settings = settings
         self._local_ok: bool | None = None
         self._local_checked_at: float = 0.0
-        self._warned_fallback = False
+        self._warned: set[str] = set()
+        self.last_error: str | None = None
 
     async def complete(
         self,
@@ -79,9 +86,10 @@ class LLMClient:
         for provider in providers:
             try:
                 return await self._retry(provider, alias, messages, max_tokens)
-            except Exception:
+            except Exception as exc:
                 if provider != "fake":
-                    self._warn_once("llm.provider_failed", provider=provider)
+                    self.last_error = str(exc)
+                    self._warn_once("llm.fallback", reason=str(exc))
         return self._fake(messages)
 
     async def _complete_provider(
@@ -96,17 +104,29 @@ class LLMClient:
     async def _complete_local(
         self, alias: _Alias, messages: list[dict[str, Any]], max_tokens: int
     ) -> tuple[str, str, int, int]:
-        import litellm
-
+        # Direct Ollama /api/chat call (not LiteLLM): Ollama's ``think`` flag for
+        # qwen3 is top-level in the request body, which LiteLLM's ollama provider
+        # does not forward via extra_body. ``think=False`` keeps chain-of-thought
+        # out of the visible answer (it can otherwise consume the whole budget).
         model = self.settings.llm_model_fast if alias == "fast" else self.settings.llm_model_smart
-        response = await litellm.acompletion(
-            model=model,
-            messages=messages,
-            api_base="http://localhost:11434",
-            max_tokens=max_tokens,
-            timeout=self.settings.llm_timeout_seconds,
-        )
-        return _from_response(response)
+        ollama_model = model.removeprefix("ollama_chat/").removeprefix("ollama/")
+        payload = {
+            "model": ollama_model,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "options": {"num_predict": max_tokens},
+        }
+        url = f"{self.settings.ollama_base_url.rstrip('/')}/api/chat"
+        async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
+            response = await client.post(url, json=payload)
+        response.raise_for_status()
+        data = response.json()
+        message = data.get("message") or {}
+        text = _strip_thinking(str(message.get("content") or ""))
+        input_tokens = int(data.get("prompt_eval_count") or 0)
+        output_tokens = int(data.get("eval_count") or 0)
+        return model, text, input_tokens, output_tokens
 
     async def _complete_cloud(
         self, messages: list[dict[str, Any]], max_tokens: int
@@ -151,8 +171,8 @@ class LLMClient:
             return bool(self._local_ok)
         self._local_checked_at = now
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                response = await client.get("http://localhost:11434/api/tags")
+            async with httpx.AsyncClient(timeout=_TAGS_TIMEOUT_SECONDS) as client:
+                response = await client.get(f"{self.settings.ollama_base_url}/api/tags")
             self._local_ok = response.status_code == 200
         except Exception:
             self._local_ok = False
@@ -164,9 +184,9 @@ class LLMClient:
         return bool(self.settings.llm_model_cloud and self.settings.openrouter_api_key)
 
     def _warn_once(self, event: str, **kwargs: Any) -> None:
-        if not self._warned_fallback:
+        if event not in self._warned:
+            self._warned.add(event)
             log.warning(event, **kwargs)
-            self._warned_fallback = True
 
 
 def _last_user_text(messages: list[dict[str, Any]]) -> str:
@@ -176,9 +196,28 @@ def _last_user_text(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+_THINK_BLOCK = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+
+
+def _strip_thinking(text: str) -> str:
+    """Remove qwen3 ``<think>…</think>`` reasoning blocks from a completion.
+
+    Thinking models can leak their chain-of-thought into the visible ``content``
+    field. Each ``<think>…</think>`` block — plus any whitespace/newline that
+    trails it — is dropped before returning the text.
+    """
+    return _THINK_BLOCK.sub("", text).strip()
+
+
 def _from_response(response: Any) -> tuple[str, str, int, int]:
     choice = response.choices[0]
-    text = (choice.message.content or "").strip()
+    message = choice.message
+    text = _strip_thinking(getattr(message, "content", None) or "")
+    if not text:
+        # Safety net: some thinking models return the answer in reasoning fields
+        # when `think` was on. Never send an empty reply.
+        fallback = getattr(message, "reasoning_content", None) or getattr(message, "thinking", None)
+        text = _strip_thinking(str(fallback or ""))
     usage = getattr(response, "usage", None)
     input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
     output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)

@@ -7,13 +7,17 @@ layer falls back to FakeLLM when no local/cloud model is available.
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 import structlog
+from sqlalchemy import Connection, inspect
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.telegram_poller import run_poller
 from apps.worker import handlers
 from core.config import Settings
+from core.db.base import Base
 from core.db.session import create_all
 from core.deps import Deps
 from core.gateway.outbox import dispatch_outbox as gateway_dispatch
@@ -31,6 +35,75 @@ def lite_settings() -> Settings:
     )
 
 
+_LOCK_FILE = Path("data") / "sahayak.lock"
+
+
+def acquire_single_instance_lock() -> Path | None:
+    """Create ``data/sahayak.lock`` atomically; return it, or None if held.
+
+    A second instance must not start: if the lock already exists and belongs to
+    a different PID we log a clear message and return None so the caller exits.
+    """
+    try:
+        fd = os.open(_LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            other_pid = int(_LOCK_FILE.read_text(encoding="utf-8").strip() or "0")
+        except (OSError, ValueError):
+            other_pid = 0
+        if other_pid != os.getpid():
+            log.error(
+                "lite.already_running",
+                lock_file=str(_LOCK_FILE),
+                pid=other_pid,
+                own_pid=os.getpid(),
+            )
+        else:
+            log.error("lite.lock_exists", lock_file=str(_LOCK_FILE))
+        return None
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    log.info("lite.lock_acquired", lock_file=str(_LOCK_FILE), pid=os.getpid())
+    return _LOCK_FILE
+
+
+def release_single_instance_lock(lock_file: Path | None) -> None:
+    if lock_file is None:
+        return
+    try:
+        lock_file.unlink()
+    except OSError:
+        log.warning("lite.lock_remove_failed", lock_file=str(lock_file))
+
+
+async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None:
+    """Create tables, rebuilding the disposable Lite DB if the schema is outdated.
+
+    ``create_all`` only creates missing tables; it never ALTERs existing ones, so
+    a Lite DB created before a column was added (e.g. ``outbox.locked_until``)
+    would otherwise crash the dispatcher. Lite data is ephemeral, so a rebuild is
+    the pragmatic fix — use Alembic (Docker/Postgres) for durable upgrades.
+    """
+    async with factory() as session:
+        conn = await session.connection()
+
+        def _outbox_missing_locked_until(sync_conn: Connection) -> bool:
+            insp = inspect(sync_conn)
+            if not insp.has_table("outbox"):
+                return False
+            columns = {c["name"] for c in insp.get_columns("outbox")}
+            return "locked_until" not in columns
+
+        outdated = await conn.run_sync(_outbox_missing_locked_until)
+
+    if outdated:
+        log.warning("lite.schema_rebuild", reason="outbox.locked_until missing; rebuilding")
+        engine = factory.kw["bind"]
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+    await create_all(factory)
+
+
 async def dispatcher_loop(deps: Deps) -> None:
     while True:
         try:
@@ -43,33 +116,41 @@ async def dispatcher_loop(deps: Deps) -> None:
 
 
 async def _main() -> None:
-    verify_constitution()
-    settings = lite_settings()
-    deps = Deps(settings)
+    lock_file = acquire_single_instance_lock()
+    if lock_file is None:
+        raise SystemExit(1)  # already running; message already logged
+    try:
+        verify_constitution()
+        settings = lite_settings()
+        deps = Deps(settings)
 
-    await create_all(deps.session_factory)
+        await _ensure_lite_schema(deps.session_factory)
 
-    if deps.settings.owner_telegram_id:
-        async with deps.session_factory() as session:
-            await deps.auth.ensure_owner(session, telegram_id=deps.settings.owner_telegram_id)
-            await session.commit()
+        if deps.settings.owner_telegram_id:
+            async with deps.session_factory() as session:
+                await deps.auth.ensure_owner(session, telegram_id=deps.settings.owner_telegram_id)
+                await session.commit()
 
-    # Inline queue backed by the real handlers, so lite mode exercises the same
-    # process_event / dispatch_outbox code path as the arq worker.
-    deps.queue = InlineQueue(
-        {
-            "process_event": lambda *, event_id: handlers.process_event(deps, event_id=event_id),
-            "dispatch_outbox": lambda **kwargs: handlers.dispatch_outbox(deps),
-        }
-    )
+        # Inline queue backed by the real handlers, so lite mode exercises the same
+        # process_event / dispatch_outbox code path as the arq worker.
+        deps.queue = InlineQueue(
+            {
+                "process_event": lambda *, event_id: handlers.process_event(
+                    deps, event_id=event_id
+                ),
+                "dispatch_outbox": lambda **kwargs: handlers.dispatch_outbox(deps),
+            }
+        )
 
-    log.info(
-        "lite.started",
-        database=deps.settings.database_url,
-        llm_mode=deps.settings.llm_mode,
-        telegram_mode=deps.settings.telegram_mode,
-    )
-    await asyncio.gather(run_poller(deps), dispatcher_loop(deps))
+        log.info(
+            "lite.started",
+            database=deps.settings.database_url,
+            llm_mode=deps.settings.llm_mode,
+            telegram_mode=deps.settings.telegram_mode,
+        )
+        await asyncio.gather(run_poller(deps), dispatcher_loop(deps))
+    finally:
+        release_single_instance_lock(lock_file)
 
 
 if __name__ == "__main__":

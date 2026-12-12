@@ -238,6 +238,10 @@ class TelegramAdapter(ChannelAdapter):
     async def delete_webhook(self) -> None:
         await self._request("deleteWebhook", {"drop_pending_updates": False})
 
+    async def get_webhook_info(self) -> dict[str, Any]:
+        result = (await self._request("getWebhookInfo", {}))["result"]
+        return result if isinstance(result, dict) else {}
+
     async def get_updates(self, offset: int, long_poll_timeout: int = 30) -> list[dict[str, Any]]:
         body = await self._request(
             "getUpdates",
@@ -246,15 +250,22 @@ class TelegramAdapter(ChannelAdapter):
                 "timeout": long_poll_timeout,
                 "allowed_updates": ["message", "callback_query"],
             },
+            timeout=httpx.Timeout(long_poll_timeout + 15.0, connect=10.0),
         )
         return body.get("result") or []
 
     async def answer_callback(self, callback_query_id: str) -> None:
         await self._request("answerCallbackQuery", {"callback_query_id": callback_query_id})
 
-    async def _request(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+    async def _request(
+        self,
+        method: str,
+        data: dict[str, Any],
+        *,
+        timeout: httpx.Timeout | None = None,  # noqa: ASYNC109
+    ) -> dict[str, Any]:
         client = self._client_for()
-        response = await client.post(self._path(method), json=data)
+        response = await client.post(self._path(method), json=data, timeout=timeout)
         return self._handle(method, response)
 
     async def _call(self, method: str, data: dict[str, Any]) -> str:
@@ -277,6 +288,12 @@ class TelegramAdapter(ChannelAdapter):
                 retryable=True,
                 retry_after=retry_after,
                 status_code=429,
+            )
+        if response.status_code == 409:
+            raise TelegramAPIError(
+                f"telegram {method} conflict ({response.text[:200]})",
+                retryable=False,
+                status_code=409,
             )
         if response.status_code in (400, 403):
             raise TelegramAPIError(

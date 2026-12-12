@@ -409,7 +409,10 @@ class Secret(Base):
 class Outbox(Base):
     __tablename__ = "outbox"
     __table_args__ = (
-        CheckConstraint("status IN ('pending', 'sent', 'failed', 'dead')", name="ck_outbox_status"),
+        CheckConstraint(
+            "status IN ('pending', 'sending', 'sent', 'failed', 'dead')",
+            name="ck_outbox_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
@@ -422,6 +425,7 @@ class Outbox(Base):
     next_try_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Setting(Base):
