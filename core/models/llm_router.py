@@ -27,6 +27,11 @@ _Alias = Literal["fast", "smart"]
 # then FakeLLM replies even though the model works (observed live 2026-12-12).
 _TAGS_TIMEOUT_SECONDS = 5.0
 
+# Thinking models spend part of num_predict on reasoning; the answer still
+# gets its full budget on top (qwen3:4b live: ~1k thinking tokens for a
+# one-line Bengali answer).
+_THINK_TOKEN_HEADROOM = 512
+
 
 class LLMResult(BaseModel):
     text: str
@@ -37,8 +42,11 @@ class LLMResult(BaseModel):
 
 
 class LLMClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self, settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None
+    ) -> None:
         self.settings = settings
+        self._transport = transport
         self._local_ok: bool | None = None
         self._local_checked_at: float = 0.0
         self._warned: set[str] = set()
@@ -104,22 +112,32 @@ class LLMClient:
     async def _complete_local(
         self, alias: _Alias, messages: list[dict[str, Any]], max_tokens: int
     ) -> tuple[str, str, int, int]:
-        # Direct Ollama /api/chat call (not LiteLLM): Ollama's ``think`` flag for
-        # qwen3 is top-level in the request body, which LiteLLM's ollama provider
-        # does not forward via extra_body. ``think=False`` keeps chain-of-thought
-        # out of the visible answer (it can otherwise consume the whole budget).
+        # Direct Ollama /api/chat call (not LiteLLM). Live-verified 2026-12-12 on
+        # Ollama 0.40.22 + qwen3:4b: ``think:false`` is BROKEN for this model —
+        # it fuses the English reasoning into ``content`` without <think> tags,
+        # so the bot replied with full reasoning (STEP 02B known issue). With
+        # ``think:true`` the server separates reasoning into a ``thinking``
+        # field and keeps ``content`` clean, so we request thinking and discard
+        # that field — the router must never send reasoning to the user.
+        # Thinking tokens count against num_predict, hence the answer headroom.
         model = self.settings.llm_model_fast if alias == "fast" else self.settings.llm_model_smart
         ollama_model = model.removeprefix("ollama_chat/").removeprefix("ollama/")
-        payload = {
+        payload: dict[str, Any] = {
             "model": ollama_model,
             "messages": messages,
             "stream": False,
-            "think": False,
-            "options": {"num_predict": max_tokens},
+            "think": True,
+            "options": {"num_predict": max_tokens + _THINK_TOKEN_HEADROOM},
         }
         url = f"{self.settings.ollama_base_url.rstrip('/')}/api/chat"
-        async with httpx.AsyncClient(timeout=self.settings.llm_timeout_seconds) as client:
+        async with httpx.AsyncClient(
+            timeout=self.settings.llm_timeout_seconds, transport=self._transport
+        ) as client:
             response = await client.post(url, json=payload)
+            if response.status_code == 400 and "think" in response.text.lower():
+                # Non-thinking local model (e.g. gemma3): retry without the flag.
+                payload.pop("think")
+                response = await client.post(url, json=payload)
         response.raise_for_status()
         data = response.json()
         message = data.get("message") or {}
@@ -171,7 +189,9 @@ class LLMClient:
             return bool(self._local_ok)
         self._local_checked_at = now
         try:
-            async with httpx.AsyncClient(timeout=_TAGS_TIMEOUT_SECONDS) as client:
+            async with httpx.AsyncClient(
+                timeout=_TAGS_TIMEOUT_SECONDS, transport=self._transport
+            ) as client:
                 response = await client.get(f"{self.settings.ollama_base_url}/api/tags")
             self._local_ok = response.status_code == 200
         except Exception:

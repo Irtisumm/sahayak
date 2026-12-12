@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from types import SimpleNamespace
+
+import httpx
 
 from core.models.llm_router import LLMClient, _from_response, _strip_thinking
 
@@ -67,3 +71,87 @@ async def test_dispatch_records_last_error_and_falls_back_to_fake(settings, monk
     assert "[fake]" in result.text
     assert client.last_error == "kaboom"
     assert "llm.fallback" in client._warned
+
+
+def _ollama_mock(handler: Callable[[int], httpx.Response], settings):
+    """Build an LLMClient over a scripted Ollama transport, capturing chat payloads.
+
+    ``handler`` is invoked once per POST /api/chat (1-based). The GET /api/tags
+    availability probe is answered automatically with 200 so that
+    ``_local_available`` succeeds and the chat call is reached.
+    """
+    chat_payloads: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"models": [{"name": "qwen3:4b"}]})
+        chat_payloads.append(json.loads(request.read().decode("utf-8")))
+        return handler(len(chat_payloads))
+
+    client = LLMClient(settings, transport=httpx.MockTransport(_handler))
+    return client, chat_payloads
+
+
+async def test_local_completion_requests_thinking_and_discards_reasoning(settings) -> None:
+    """Regression (2026-12-12 live bug): this Ollama build returns reasoning in
+    a separate ``thinking`` field only when ``think:true`` is requested — with
+    ``think:false`` it fused untagged reasoning into ``content`` and the bot
+    replied with English reasoning. The router must ask for thinking, then
+    return ONLY ``content``."""
+
+    def handler(n: int) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3:4b",
+                "message": {
+                    "role": "assistant",
+                    "content": "আমি সাহায়ক।",
+                    "thinking": "Okay, the user asked who I am. Reply in Bengali briefly.",
+                },
+                "done_reason": "stop",
+                "prompt_eval_count": 11,
+                "eval_count": 24,
+            },
+        )
+
+    client, requests = _ollama_mock(handler, settings)
+    result = await client.complete(
+        "fast", [{"role": "user", "content": "তুমি কে?"}], mode_override="local"
+    )
+
+    assert len(requests) == 1
+    assert requests[0]["think"] is True
+    assert requests[0]["options"]["num_predict"] == 800 + 512  # answer headroom
+    assert result.text == "আমি সাহায়ক।"  # never the reasoning
+    assert "Okay" not in result.text
+    assert result.model == settings.llm_model_fast
+
+
+async def test_local_completion_retries_without_think_flag_when_rejected(settings) -> None:
+    """A non-thinking local model (e.g. gemma3) answers 400 to ``think:true``;
+    the router must retry without the flag instead of failing over to fake."""
+
+    def handler(n: int) -> httpx.Response:
+        if n == 1:
+            return httpx.Response(400, json={"error": "model does not support thinking"})
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemma3:4b",
+                "message": {"role": "assistant", "content": "নমস্কার!"},
+                "done_reason": "stop",
+                "prompt_eval_count": 8,
+                "eval_count": 4,
+            },
+        )
+
+    client, requests = _ollama_mock(handler, settings)
+    result = await client.complete(
+        "fast", [{"role": "user", "content": "হ্যালো"}], mode_override="local"
+    )
+
+    assert len(requests) == 2
+    assert requests[0].get("think") is True
+    assert "think" not in requests[1]
+    assert result.text == "নমস্কার!"

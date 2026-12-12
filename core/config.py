@@ -51,8 +51,8 @@ class Settings(BaseSettings):
     # `ollama_chat` (not `ollama`) routes to Ollama's /api/chat endpoint, which keeps
     # qwen3's ``<think>`` reasoning out of the visible content. The plain ``ollama``
     # provider (/api/generate) can return empty content on thinking models.
-    llm_model_fast: str = "ollama_chat/qwen3:4b"  # alias "fast"
-    llm_model_smart: str = "ollama_chat/qwen3:4b"  # alias "smart"
+    llm_model_fast: str = "ollama_chat/gemma3:4b"  # alias "fast" (non-thinking: fast on CPU)
+    llm_model_smart: str = "ollama_chat/gemma3:4b"  # alias "smart"
     llm_model_cloud: str | None = None  # e.g. "openrouter/<id>"; used only with a key
     llm_timeout_seconds: float = Field(default=180.0, gt=0)  # cold model load on CPU can exceed 60s
     # Local Ollama server (Chat/Generate API). Defaults to the standard localhost port.

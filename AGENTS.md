@@ -92,8 +92,11 @@ conflict.
   ids use the `ollama_chat/` prefix; `LLM_TIMEOUT_SECONDS=180` (cold CPU load
   of qwen3:4b takes 60–80 s). The `/api/tags` health probe allows 5 s — a
   2 s probe produced live false "local unavailable" readings → `[fake]`.
-- **qwen3 on Ollama 0.40.22 ignores `think:false`** and fuses reasoning into
-  `message.content` (no separate `thinking` field). The router strips
-  `<think>…</think>` blocks as a safety net; the durable fix is an owner-side
-  non-thinking model variant (see README Troubleshooting). Known issue, not a
-  code bug.
+- **qwen3 on Ollama 0.40.22: never send `think:false`** — it fuses untagged
+  reasoning into `message.content` (live bug 2026-12-12: the bot replied with
+  full English reasoning). The router always sends `think:true` (this build
+  then separates reasoning into `message.thinking`), **discards that field**,
+  and adds +512 answer-token headroom to `num_predict`; `_strip_thinking`
+  stays as a safety net and a 400 ("does not support thinking") retries
+  without the flag for non-thinking models. Keep this contract for any new
+  local-model path.

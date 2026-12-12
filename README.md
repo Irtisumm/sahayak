@@ -142,21 +142,22 @@ for durable Postgres use `alembic upgrade head` (migration `0003`).
 
 `LLM_MODE=auto` probes Ollama (`GET /api/tags`) before each completion; if the
 probe fails, FakeLLM answers. Keep Ollama running, and use
-`LLM_MODEL_FAST/SMART = ollama_chat/qwen3:4b` (the `ollama_chat/` prefix —
-plain `ollama/` can return empty content). The first reply after model load can
-take ~60–80 s on CPU (`LLM_TIMEOUT_SECONDS=180` covers it); warm replies are
-fast.
+`LLM_MODEL_FAST/SMART = ollama_chat/gemma3:4b` (the `ollama_chat/` prefix —
+plain `ollama/` can return empty content). Prefer **non-thinking** models on
+CPU: thinking models (qwen3) spend minutes reasoning per reply. The first
+reply after model load can take ~60–80 s (`LLM_TIMEOUT_SECONDS=180` covers
+it); warm replies are fast.
 
-### qwen3 answers contain `<think>…</think>` reasoning
+### qwen3 answers contain chain-of-thought reasoning (fixed in code)
 
-The installed Ollama build ignores `think:false` for qwen3 and fuses
-chain-of-thought into `message.content`; the router strips `<think>…</think>`
-blocks, but if reasoning still leaks, save a non-thinking variant:
-
-```
-ollama run qwen3:4b
-/set parameter think false
-/save qwen3:4b-nothink
-```
-
-then set `LLM_MODEL_FAST/SMART=ollama_chat/qwen3:4b-nothink`.
+Ollama 0.40.22 is **broken for `think:false`** on qwen3: it fuses the English
+reasoning into `message.content` *without* `<think>` tags, so nothing can
+strip it (live bug 2026-12-12: the bot replied with full reasoning). With
+`think:true` the same build behaves correctly — reasoning lands in a separate
+`message.thinking` field and `content` stays clean. The router therefore
+always requests `think:true` (plus +512 answer-token headroom, since thinking
+counts against `num_predict`) and **discards the `thinking` field**;
+`_strip_thinking` remains as a safety net. A model that rejects the flag
+(e.g. gemma3, HTTP 400) is retried once without it. No Modelfile workaround
+exists on this build (`PARAMETER think` is rejected; `/set nothink` needs a
+TTY) — upgrading Ollama is optional, the code path is version-independent.
