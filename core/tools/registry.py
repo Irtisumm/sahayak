@@ -19,12 +19,23 @@ _PROTOCOL_TEMPLATE = """You can use tools for real-time information. When a tool
 Available tools:
 {tool_lines}
 Rules:
-- Use get_current_time for anything about today/date/time/day-of-week.
-- Use web_search for prices, news and current facts you cannot know.
+- Use get_current_time for anything about today/date/time/day-of-week. NEVER answer day/date/time from memory — you have no clock.
+- Use web_search for prices, news and current facts you cannot know. NEVER invent prices.
 - Use get_weather for weather at a place.
 - Use run_code for arithmetic and calculations (code must print the result).
 - If no tool is needed, answer directly in Bengali — never output JSON then.
-- After you receive a tool result, answer the user in Bengali using it; never show the JSON or the raw result text."""
+- After you receive a tool result, answer the user in Bengali using it; never show the JSON or the raw result text.
+Examples:
+User: আজকে কী বার?
+Assistant: {{"tool": "get_current_time", "arguments": {{}}}}
+User: ঢাকায় আবহাওয়া কেমন?
+Assistant: {{"tool": "get_weather", "arguments": {{"location": "Dhaka"}}}}
+User: Bitcoin-এর দাম কত?
+Assistant: {{"tool": "web_search", "arguments": {{"query": "Bitcoin price USD"}}}}
+User: 123 * 456 কত?
+Assistant: {{"tool": "run_code", "arguments": {{"code": "print(123 * 456)"}}}}
+User: তুমি কে?
+Assistant: আমি সহায়ক, আপনার ব্যক্তিগত সহকারী।"""
 
 
 class ToolRegistry:

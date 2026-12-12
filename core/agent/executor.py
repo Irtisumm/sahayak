@@ -40,6 +40,44 @@ log = structlog.get_logger("core.agent.executor")
 _MAX_TOOL_ROUNDS = 3
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
+# Live failure 2026-12-12: gemma3:4b answered "আজকে কী বার?" with an invented
+# weekday and "Bitcoin-এর দাম কত?" with "I can't use tools" — it ignored the
+# system-prompt protocol entirely (no tool.call logged). As a safety net,
+# real-time-flavoured questions get ONE corrective retry when the model
+# answered directly. Pure guidance, not enforcement — the model still decides.
+_HINTS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"কী বার|কোন বার|আজকের তারিখ|আজ কত|কয়টায়|সময় ক|what time|what day|today'?s date", re.I
+        ),
+        "get_current_time",
+    ),
+    (
+        re.compile(
+            r"দাম কত|দাম কেমন|মূল্য|রেট কত|আজকের .* (খবর|সংবাদ)|সর্বশেষ|latest|current price|price of|worth",
+            re.I,
+        ),
+        "web_search",
+    ),
+    (re.compile(r"আবহাওয়া|weather", re.I), "get_weather"),
+    (re.compile(r"\d\s*[+\-*/x×]\s*\d|গুণফল|যোগফল|বিয়োগফল|ভাগফল|কত হয়|calculate", re.I), "run_code"),
+]
+
+
+def realtime_hint(user_text: str) -> str | None:
+    """Suggested tool for real-time-flavoured questions; None for plain chat."""
+    for pattern, tool in _HINTS:
+        if pattern.search(user_text):
+            return tool
+    return None
+
+
+def _last_user_content(messages: list[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            return str(message.get("content") or "")
+    return ""
+
 
 def parse_tool_call(text: str, registry: ToolRegistry) -> tuple[str, dict[str, Any]] | None:
     """Extract a JSON tool call from an LLM reply; None when it's a plain answer.
@@ -89,6 +127,39 @@ async def chat_with_tools(
     total_input += result.input_tokens
     total_output += result.output_tokens
 
+    # Safety net: a real-time question answered with no tool call at all gets
+    # ONE corrective retry (live-verified failure mode on gemma3:4b).
+    if parse_tool_call(result.text, registry) is None:
+        hint = realtime_hint(_last_user_content(messages))
+        if hint is not None:
+            user_text = _last_user_content(messages)
+            if hint == "web_search":
+                example = json.dumps({"query": user_text[:80]}, ensure_ascii=False)
+            elif hint == "run_code":
+                example = '{"code": "print(<expression>)"}'
+            elif hint == "get_weather":
+                example = '{"location": "Dhaka"}'
+            else:
+                example = "{}"
+            log.warning("tool.hint_retry", suggested=hint, reply=result.text[:80])
+            result = await llm.complete(
+                "smart",
+                [
+                    *messages,
+                    {"role": "assistant", "content": result.text},
+                    {
+                        "role": "user",
+                        "content": "ভুল হয়েছে — এই তথ্য তোমার মাথা থেকে আনা যাবে না। "
+                        "আগে টুল ব্যবহার করো: শুধু এই JSON টুল-কল দাও → "
+                        f'{{"tool": "{hint}", "arguments": {example}}}। '
+                        "ফলাফল পেলে তারপর বাংলায় উত্তর দাও।",
+                    },
+                ],
+                mode_override=mode_override,
+            )
+            total_input += result.input_tokens
+            total_output += result.output_tokens
+
     for round_index in range(_MAX_TOOL_ROUNDS):
         call = parse_tool_call(result.text, registry)
         if call is None:
@@ -133,4 +204,4 @@ async def chat_with_tools(
     )
 
 
-__all__ = ["Tool", "ToolRegistry", "chat_with_tools", "parse_tool_call"]
+__all__ = ["Tool", "ToolRegistry", "chat_with_tools", "parse_tool_call", "realtime_hint"]

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from core.agent.executor import chat_with_tools, parse_tool_call
+from core.agent.executor import chat_with_tools, parse_tool_call, realtime_hint
 from core.models.llm_router import LLMResult
 from core.tools.base import run_sandboxed
 from core.tools.builtin import (
@@ -317,3 +317,55 @@ async def test_loop_respects_mode_override() -> None:
         spy, build_default_registry(), [{"role": "user", "content": "হ্যালো"}], mode_override="local"
     )
     assert seen_modes == ["local"]
+
+
+# ── realtime hint + corrective retry (2026-12-12 live failure) ─────────────
+
+
+def test_realtime_hint_matches_time_price_math_weather() -> None:
+    assert realtime_hint("আজকে কী বার?") == "get_current_time"
+    assert realtime_hint("আজ কয়টায় বাজে?") == "get_current_time"
+    assert realtime_hint("Bitcoin-এর দাম কত?") == "web_search"
+    assert realtime_hint("What time is it?") == "get_current_time"
+    assert realtime_hint("ঢাকায় আবহাওয়া কেমন?") == "get_weather"
+    assert realtime_hint("123 * 456 কত হয়?") == "run_code"
+    assert realtime_hint("তুমি কে?") is None
+    assert realtime_hint("ধন্যবাদ!") is None
+
+
+async def test_loop_retries_with_correction_when_model_skips_tool() -> None:
+    """Regression: gemma3 answered 'আজকে কী বার?' directly (invented weekday);
+    the loop must detect the direct answer on a hinted question, send ONE
+    corrective message, and then run the tool."""
+
+    class _RetryLLM(_StubLLM):
+        async def complete(self, alias, messages, **kwargs):
+            self.calls.append([dict(m) for m in messages])
+            if len(self.calls) == 1:
+                text = self.replies.pop(0)  # hallucinated direct answer
+            elif len(self.calls) == 2:
+                last = messages[-1]["content"]
+                assert "ভুল হয়েছে" in last and "get_current_time" in last
+                text = '{"tool": "get_current_time", "arguments": {}}'
+            else:
+                last = messages[-1]["content"]
+                assert "টুল ফলাফল" in last
+                text = self.replies.pop(0)  # final Bengali answer
+            return LLMResult(text=text, model="stub", input_tokens=2, output_tokens=1, latency_ms=1)
+
+    llm = _RetryLLM(replies=["আজ বুধবার।", "আজ শনিবার, ১২ ডিসেম্বর ২০২৬।"], calls=[])
+    result = await chat_with_tools(
+        llm, build_default_registry(), [{"role": "user", "content": "আজকে কী বার?"}]
+    )
+    assert "শনিবার" in result.text
+    assert len(llm.calls) == 3  # direct attempt -> correction -> tool run -> final
+    assert result.input_tokens == 6  # 3 calls x 2
+
+
+async def test_loop_no_retry_without_hint() -> None:
+    llm = _StubLLM(replies=["আমি সহায়ক।"], calls=[])
+    result = await chat_with_tools(
+        llm, build_default_registry(), [{"role": "user", "content": "তুমি কে?"}]
+    )
+    assert result.text == "আমি সহায়ক।"
+    assert len(llm.calls) == 1  # no corrective round for plain chat
