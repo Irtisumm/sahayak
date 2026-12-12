@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     short_term_messages: int = Field(default=20, ge=1)
     bot_reply_language: str = "bn"
     owner_name: str = "মালিক"
+    # Owner's local timezone used by get_current_time and the system prompt
+    local_timezone: str = "Asia/Dhaka"
 
     # Model / security secrets.
     openrouter_api_key: str = ""

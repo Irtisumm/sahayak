@@ -7,17 +7,20 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import structlog
 import yaml
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.agent.executor import chat_with_tools
 from core.channels.schema import UnifiedMessage
 from core.db.models import Conversation, Event, Message, Outbox
 from core.db.settings import get_setting, set_setting
 from core.gateway import inbox
 from core.memory.short_term import load_recent
+from core.tools.registry import build_default_registry
 
 if TYPE_CHECKING:
     from core.deps import Deps
@@ -154,7 +157,9 @@ async def _chat_reply(
         context_reset_at=conversation.context_reset_at if conversation else None,
     )
     messages = [{"role": "system", "content": render_system_prompt(deps.settings)}, *recent]
-    result = await deps.llm.complete("smart", messages, mode_override=override)
+    registry = build_default_registry()
+    messages[0]["content"] += "\n\n" + registry.protocol_prompt()
+    result = await chat_with_tools(deps.llm, registry, messages, mode_override=override)
     await _record_usage(session, result)
     return result.text
 
@@ -242,6 +247,10 @@ def render_system_prompt(settings: Any) -> str:
     template = yaml.safe_load((_REPO / "prompts" / "chat_system.yaml").read_text(encoding="utf-8"))[
         "template"
     ]
-    now = now_utc().strftime("%Y-%m-%d %H:%M:%S")
-    body = template.format(owner_name=settings.owner_name, now=now, timezone="UTC")
+    try:
+        zone = ZoneInfo(getattr(settings, "local_timezone", None) or "Asia/Dhaka")
+    except Exception:
+        zone = ZoneInfo("Asia/Dhaka")
+    now = datetime.now(zone).strftime("%Y-%m-%d %H:%M:%S")
+    body = template.format(owner_name=settings.owner_name, now=now, timezone=str(zone))
     return f"{constitution}\n\n{body}"

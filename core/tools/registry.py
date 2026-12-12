@@ -1,7 +1,64 @@
-"""Tool registry (Roadmap Phase 2+).
+"""Tool registry (PROJECT_PLAN.md 4.4, C13).
 
-Each tool declares name, schema, ``risk`` and timeout. A small set of general
-tools (bash, python.run, file.*, grep, web.*, browser.*, http.request, memory.*,
-skill.run, task.spawn, schedule.create, notify.user) follows the "code mode"
-philosophy (PROJECT_PLAN.md 4.4.7).
+Holds the available tools, resolves a parsed tool call to a :class:`Tool` and
+renders the prompt-side protocol the LLM uses for prompt-based tool calling
+(gemma3:4b has no native function-calling template in Ollama, so the system
+prompt declares the tools and the model answers with a JSON tool call).
 """
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from core.tools.base import Tool
+from core.tools.builtin import build_default_tools
+
+_PROTOCOL_TEMPLATE = """You can use tools for real-time information. When a tool is needed, reply with ONLY one JSON object and nothing else:
+{{"tool": "<tool name>", "arguments": {{...}}}}
+Available tools:
+{tool_lines}
+Rules:
+- Use get_current_time for anything about today/date/time/day-of-week.
+- Use web_search for prices, news and current facts you cannot know.
+- Use get_weather for weather at a place.
+- Use run_code for arithmetic and calculations (code must print the result).
+- If no tool is needed, answer directly in Bengali — never output JSON then.
+- After you receive a tool result, answer the user in Bengali using it; never show the JSON or the raw result text."""
+
+
+class ToolRegistry:
+    def __init__(self, tools: list[Tool]) -> None:
+        self._tools: dict[str, Tool] = {tool.name: tool for tool in tools}
+        if len(self._tools) != len(tools):
+            raise ValueError("duplicate tool names in registry")
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(str(name).strip())
+
+    def protocol_prompt(self) -> str:
+        tool_lines = "\n".join(
+            f"- {tool.name}: {tool.description} arguments: "
+            f"{json.dumps(tool.parameters.get('properties', {}), ensure_ascii=False)}"
+            for tool in self._tools.values()
+        )
+        return _PROTOCOL_TEMPLATE.format(tool_lines=tool_lines)
+
+    def describe(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": t.name,
+                "description": t.description,
+                "risk": t.risk,
+                "timeout": t.timeout_seconds,
+            }
+            for t in self._tools.values()
+        ]
+
+
+def build_default_registry() -> ToolRegistry:
+    return ToolRegistry(build_default_tools())
