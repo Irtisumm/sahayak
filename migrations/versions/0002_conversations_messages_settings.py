@@ -5,11 +5,17 @@ Revises: 0001
 Create Date: 2026-12-12
 
 Postgres-only (the SQLite LITE MODE path uses ``Base.metadata.create_all`` and
-never runs this migration). The PK renames are guarded by a dialect check as
-required.
+never runs this migration). The PK renames are guarded by a dialect check and
+are **inspect-based**: every actual constraint name is read before renaming, so
+a database whose keys already carry the ``pk_<table>`` convention names (what
+0001 produces) is left untouched — a blind rename can never fail with
+``constraint ... does not exist`` again. The downgrade does **not** rename
+anything: 0001 natively produces ``pk_<table>``, so it only verifies the names
+and hard-errors on anything unexpected.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Protocol
 
 import sqlalchemy as sa
 from alembic import op
@@ -21,8 +27,12 @@ depends_on: str | Sequence[str] | None = None
 
 postgresql = sa.dialects.postgresql
 
-# Tables created by 0001 with an auto-named ``<table>_pkey`` that must be
-# renamed to the naming-convention ``pk_<table>``.
+# Tables created by 0001 whose primary keys must carry the naming-convention
+# name ``pk_<table>`` (``core/db/base.py``). Alembic already applies this
+# convention from ``target_metadata``, so on a database migrated by 0001 every
+# name here is already correct and this step is a no-op — it exists purely as
+# an inspect-first safety net for databases whose PKs were auto-named
+# ``<table>_pkey`` by other tooling.
 _PK_TABLES = [
     "users",
     "channel_identities",
@@ -46,14 +56,79 @@ _PK_TABLES = [
 ]
 
 
+class _PKInspector(Protocol):
+    """Minimal surface of ``sqlalchemy.Inspector`` used by ``_rename_pk_constraints``."""
+
+    def get_pk_constraint(self, table_name: str) -> Mapping[str, Any]: ...
+
+
+def _rename_pk_constraints(
+    inspector: _PKInspector,
+    execute: Callable[[str], None],
+    tables: Sequence[str],
+) -> None:
+    """Upgrade: rename PK constraints to ``pk_<table>``, inspecting each actual
+    name first.
+
+    A blind ``RENAME CONSTRAINT <table>_pkey`` crashed on databases where 0001
+    already produced conventionally named keys (``constraint "users_pkey" for
+    table "users" does not exist``). Each table is therefore:
+
+    - skipped when it already carries ``pk_<table>`` (no-op),
+    - renamed when it carries ``<table>_pkey``,
+    - a hard error when the primary key is missing or has an unexpected name —
+      never a blind rename.
+    """
+    for table in tables:
+        constraint = inspector.get_pk_constraint(table) or {}
+        current = constraint.get("name")
+        expected = f"pk_{table}"
+        legacy = f"{table}_pkey"
+        if current == expected:
+            continue
+        if current is None:
+            raise RuntimeError(
+                f"table '{table}' has no primary key constraint; expected "
+                f"'{expected}' or '{legacy}' — cannot reconcile PK names"
+            )
+        if current != legacy:
+            raise RuntimeError(
+                f"table '{table}' has primary key '{current}'; expected "
+                f"'{expected}' or '{legacy}' — refusing to blind-rename; fix the "
+                f"constraint name before migrating"
+            )
+        execute(f"ALTER TABLE {table} RENAME CONSTRAINT {legacy} TO {expected}")
+
+
+def _verify_pk_names(inspector: _PKInspector, tables: Sequence[str]) -> None:
+    """Downgrade: verify-only no-op.
+
+    0001 natively creates ``pk_<table>`` primary keys and the upgrade path
+    converts any legacy ``<table>_pkey`` names, so a database at revision 0001
+    must carry ``pk_<table>`` everywhere. Re-inventing ``<table>_pkey`` names
+    on downgrade would leave the schema in a state 0001 never produced, so
+    nothing is renamed here — any other name is an inconsistent database and
+    fails loudly instead.
+    """
+    for table in tables:
+        current = (inspector.get_pk_constraint(table) or {}).get("name")
+        expected = f"pk_{table}"
+        if current != expected:
+            raise RuntimeError(
+                f"table '{table}' has primary key '{current}'; expected "
+                f"'{expected}' — downgrade refuses to invent '{table}_pkey'; "
+                f"fix the constraint name before downgrading"
+            )
+
+
 def _reconcile_pk_names(backwards: bool = False) -> None:
     if op.get_context().dialect.name != "postgresql":
         return
-    for table in _PK_TABLES:
-        old, new = (
-            ("pk_" + table, table + "_pkey") if backwards else (table + "_pkey", "pk_" + table)
-        )
-        op.execute(f"ALTER TABLE {table} RENAME CONSTRAINT {old} TO {new}")
+    inspector = sa.inspect(op.get_bind())
+    if backwards:
+        _verify_pk_names(inspector, _PK_TABLES)
+    else:
+        _rename_pk_constraints(inspector, op.execute, _PK_TABLES)
 
 
 def upgrade() -> None:
