@@ -60,6 +60,10 @@ class Settings(BaseSettings):
 
     # Chat / memory.
     short_term_messages: int = Field(default=20, ge=1)
+    # Step 4: how many recent turns are injected into the LLM prompt (context)
+    memory_context_messages: int = Field(default=10, ge=1)
+    # Step 4: how many recent turns are retained per conversation (storage)
+    memory_max_messages: int = Field(default=20, ge=1)
     bot_reply_language: str = "bn"
     owner_name: str = "মালিক"
     # Owner's local timezone used by get_current_time and the system prompt

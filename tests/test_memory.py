@@ -1,0 +1,164 @@
+"""Step 4 memory: preference learning/recall, history pruning, prompt injection."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from types import SimpleNamespace
+
+from sqlalchemy import func, select
+
+from apps.memory import (
+    extract_preferences,
+    format_preferences,
+    load_preferences,
+    prune_messages,
+    save_preferences,
+)
+from apps.worker import handlers
+from core.db.models import Conversation, Message
+from tests.conftest import SpyingQueue, bootstrap_owner
+
+# ── preference extraction ───────────────────────────────────────────────────
+
+
+def test_extract_name() -> None:
+    assert extract_preferences("আমার নাম রহিম") == {"নাম": "রহিম"}
+    assert extract_preferences("আমার নাম হলো রহিম") == {"নাম": "রহিম"}
+
+
+def test_extract_city() -> None:
+    assert extract_preferences("আমি ঢাকায় থাকি") == {"শহর": "ঢাকা"}
+    assert extract_preferences("আমার শহর ঢাকা") == {"শহর": "ঢাকা"}
+
+
+def test_extract_both_name_and_city() -> None:
+    assert extract_preferences("আমার নাম রহিম, আমি ঢাকায় থাকি") == {"নাম": "রহিম", "শহর": "ঢাকা"}
+
+
+def test_extract_questions_are_not_saves() -> None:
+    assert extract_preferences("আমার নাম কী?") == {}
+    assert extract_preferences("আমি কোথায় থাকি?") == {}
+    assert extract_preferences("তুমি কে?") == {}
+
+
+# ── persistence ─────────────────────────────────────────────────────────────
+
+
+async def test_save_and_load_preferences_upsert(fake_deps) -> None:
+    await bootstrap_owner(fake_deps)
+    owner_id = await _owner_id(fake_deps)
+
+    async with fake_deps.session_factory() as session:
+        await save_preferences(session, owner_id, {"নাম": "রহিম", "শহর": "ঢাকা"})
+        await session.commit()
+    async with fake_deps.session_factory() as session:
+        assert await load_preferences(session, owner_id) == {"নাম": "রহিম", "শহর": "ঢাকা"}
+        # upsert overwrite keeps the other key intact
+        await save_preferences(session, owner_id, {"নাম": "করিম"})
+        await session.commit()
+    async with fake_deps.session_factory() as session:
+        prefs = await load_preferences(session, owner_id)
+        assert prefs["নাম"] == "করিম"
+        assert prefs["শহর"] == "ঢাকা"
+
+
+async def _owner_id(deps) -> uuid.UUID:
+    from core.db.models import User
+
+    async with deps.session_factory() as session:
+        uid = await session.scalar(select(User.id))
+    if not isinstance(uid, uuid.UUID):
+        raise AssertionError("owner user not found")
+    return uid
+
+
+def test_format_preferences() -> None:
+    assert format_preferences({"নাম": "রহিম", "শহর": "ঢাকা"}) == "User info: নাম=রহিম, শহর=ঢাকা"
+
+
+# ── pruning ─────────────────────────────────────────────────────────────────
+
+
+async def test_prune_keeps_last_20(fake_deps) -> None:
+    await bootstrap_owner(fake_deps)
+    async with fake_deps.session_factory() as session:
+        conv_id = uuid.uuid4()
+        session.add(Conversation(id=conv_id, channel="telegram", chat_id="12345"))
+        await session.flush()
+        for i in range(25):
+            session.add(
+                Message(
+                    conversation_id=conv_id,
+                    direction="in" if i % 2 == 0 else "out",
+                    role="user" if i % 2 == 0 else "assistant",
+                    text=f"msg-{i}",
+                    content={"text": f"msg-{i}"},
+                )
+            )
+        await session.commit()
+
+        removed = await prune_messages(session, conv_id, keep=20)
+        await session.commit()
+
+    assert removed == 5
+    async with fake_deps.session_factory() as session:
+        count = (
+            await session.execute(
+                select(func.count()).select_from(Message).where(Message.conversation_id == conv_id)
+            )
+        ).scalar_one()
+        first = await session.scalar(
+            select(Message.text).where(Message.conversation_id == conv_id).order_by(Message.id)
+        )
+    assert count == 20
+    assert first == "msg-5"  # oldest five (msg-0..4) pruned
+
+
+# ── prompt injection through the handler ────────────────────────────────────
+
+
+async def test_chat_reply_injects_preferences_into_system_prompt(fake_deps, monkeypatch) -> None:
+    """Regression: preferences learned earlier must appear in the next
+    system prompt so the model can answer 'আমার নাম কী?' from memory."""
+    await bootstrap_owner(fake_deps)
+    captured: list[list[dict]] = []
+
+    async def _fake_complete(alias, messages, **kwargs):
+        captured.append([dict(m) for m in messages])
+        return SimpleNamespace(
+            text="আপনার নাম রহিম।", model="stub", input_tokens=1, output_tokens=1, latency_ms=1
+        )
+
+    monkeypatch.setattr(fake_deps.llm, "complete", _fake_complete)
+
+    # First turn: learn the name.
+    await _ingest_and_process(fake_deps, "আমার নাম রহিম")
+    # Second turn: recall.
+    await _ingest_and_process(fake_deps, "আমার নাম কী?")
+
+    system = captured[-1][0]["content"]
+    assert "User info: নাম=রহিম" in system
+    # The recalled preference renders with the owner's exact example shape.
+    assert "নাম=রহিম" in system
+
+
+async def _ingest_and_process(deps, text: str) -> None:
+    spy = SpyingQueue()
+    deps.queue = spy
+    await deps.gateway.ingest("telegram", _owner_message(text))
+    event_id = spy.enqueued[0][1]["event_id"]
+    await handlers.process_event(deps, event_id=event_id)
+
+
+def _owner_message(text: str) -> dict:
+    return {
+        "update_id": int(uuid.uuid4().int % 2_000_000_000),
+        "message": {
+            "message_id": int(uuid.uuid4().int % 2_000_000_000),
+            "from": {"id": 12345, "first_name": "Test"},
+            "chat": {"id": 12345, "type": "private"},
+            "date": int(datetime.now().timestamp()),
+            "text": text,
+        },
+    }

@@ -449,3 +449,24 @@ class AuditLog(Base):
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+
+class UserPreference(Base):
+    """Learned per-user preferences (Step 4): ``আমার নাম X``, ``আমি Y-এ থাকি``.
+
+    Key/value, one row per (user, key); the chat system prompt renders these as
+    ``User info: নাম=রহিম, শহর=ঢাকা``. Strictly user-scoped (no cross-user access).
+    """
+
+    __tablename__ = "user_prefs"
+    __table_args__ = (UniqueConstraint("user_id", "key", name="uq_user_prefs_user_key"),)
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    key: Mapped[str] = mapped_column(Text, nullable=False)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

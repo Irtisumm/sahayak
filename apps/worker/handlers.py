@@ -14,6 +14,13 @@ import yaml
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.memory import (
+    extract_preferences,
+    format_preferences,
+    load_preferences,
+    prune_messages,
+    save_preferences,
+)
 from core.agent.executor import chat_with_tools
 from core.channels.schema import UnifiedMessage
 from core.db.models import Conversation, Event, Message, Outbox
@@ -77,6 +84,15 @@ async def process_event(deps: Deps, event_id: str) -> None:
 
             reply = await _route(deps, session, inbound, unified)
             await _enqueue_reply(session, inbound.conversation_id, unified.chat_id, reply, event.id)
+            # Keep only the most recent turns per conversation (failure-tolerant).
+            try:
+                await prune_messages(
+                    session,
+                    inbound.conversation_id,
+                    keep=deps.settings.memory_max_messages,
+                )
+            except Exception:
+                log.warning("memory.prune_failed", exc_info=True)
             event.status = "processed"
         except Exception:
             log.exception("process_event.failed", event_id=event_id)
@@ -150,13 +166,29 @@ async def _chat_reply(
 ) -> str:
     override = await get_setting(session, "llm.mode")
     conversation = await session.get(Conversation, inbound.conversation_id)
+
+    # Learn and recall per-user preferences (failure-tolerant: see Step 4).
+    prefs: dict[str, str] = {}
+    user_id = conversation.user_id if conversation else None
+    if user_id is not None:
+        try:
+            learned = extract_preferences(unified.text or "")
+            if learned:
+                await save_preferences(session, user_id, learned)
+                await session.flush()
+            prefs = await load_preferences(session, user_id)
+        except Exception:
+            log.warning("memory.unavailable", exc_info=True)
+
     recent = await load_recent(
         session,
         inbound.conversation_id,
-        limit=deps.settings.short_term_messages,
+        limit=deps.settings.memory_context_messages,
         context_reset_at=conversation.context_reset_at if conversation else None,
     )
     messages = [{"role": "system", "content": render_system_prompt(deps.settings)}, *recent]
+    if prefs:
+        messages[0]["content"] += "\n\n" + format_preferences(prefs)
     registry = build_default_registry()
     messages[0]["content"] += "\n\n" + registry.protocol_prompt()
     result = await chat_with_tools(deps.llm, registry, messages, mode_override=override)
