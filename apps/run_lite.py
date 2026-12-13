@@ -96,14 +96,22 @@ async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None
 
         outdated = await conn.run_sync(_outbox_missing_locked_until)
 
-        def _add_prefs_provenance(sync_conn: Connection) -> list[str]:
+        def _missing_drift_columns(sync_conn: Connection) -> list[tuple[str, str]]:
+            """Column drift for Phase 01/01B: (table, column) pairs to ALTER in."""
             insp = inspect(sync_conn)
-            if not insp.has_table("user_prefs"):
-                return []
-            existing = {c["name"] for c in insp.get_columns("user_prefs")}
-            return [col for col in ("source_text", "confidence") if col not in existing]
+            plan: list[tuple[str, str]] = []
+            wanted = {
+                "user_prefs": ("source_text", "confidence", "forgotten_before_at"),
+                "events": ("claim_token", "claimed_at"),
+            }
+            for table, cols in wanted.items():
+                if not insp.has_table(table):
+                    continue
+                existing = {c["name"] for c in insp.get_columns(table)}
+                plan.extend((table, col) for col in cols if col not in existing)
+            return plan
 
-        missing_cols = await conn.run_sync(_add_prefs_provenance)
+        drift_cols = await conn.run_sync(_missing_drift_columns)
 
     if outdated:
         log.warning("lite.schema_rebuild", reason="outbox.locked_until missing; rebuilding")
@@ -111,12 +119,14 @@ async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
     else:
-        for col in missing_cols:
-            log.warning("lite.schema_migrate", column=f"user_prefs.{col}")
+        for table, col in drift_cols:
+            log.warning("lite.schema_migrate", table=table, column=col)
 
-            def _add_column(column_name: str = col) -> Callable[[Connection], None]:
+            def _add_column(
+                _table: str = table, _column: str = col
+            ) -> Callable[[Connection], None]:
                 def _runner(c: Connection) -> None:
-                    c.execute(text(f"ALTER TABLE user_prefs ADD COLUMN {column_name} TEXT"))
+                    c.execute(text(f"ALTER TABLE {_table} ADD COLUMN {_column} TEXT"))
 
                 return _runner
 

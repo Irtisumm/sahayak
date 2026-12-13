@@ -25,11 +25,11 @@ import structlog
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.db.models import MemoryChunk, Message, UserPreference
+from core.db.models import ForgottenFact, MemoryChunk, Message, UserPreference
 
 log = structlog.get_logger("apps.memory")
 
-_WH_STOPS = {"কী", "কি", "কোথায়", "কোথা", "কাকে", "কেউ", "কোন", "কখন"}
+_WH_STOPS = {"কী", "কি", "কোথায়", "কোথা", "কাকে", "কেউ", "কোন", "কখন", "not", "never", "না", "নয়"}
 _LOCATIVE_RE = re.compile(r"(য়|এ|তে|ে)$")
 
 _NAME_RES = [
@@ -60,9 +60,162 @@ def _normalize_location(loc: str) -> str:
     return _LOCATIVE_RE.sub("", loc.strip())
 
 
-def extract_preferences(text: str) -> dict[str, str]:
-    """Deterministically learn facts from a statement; ``{}`` for questions."""
+# ── general facts (Phase 01 Task B): arbitrary key/value learning ──────────
+
+_FACT_KEY_STOPS = {"is", "my", "the", "a", "an", "of", "and", "now", "also"}
+
+
+def normalize_fact_key(key: str) -> str:
+    """Stable fact-key form: trimmed, ASCII lowercased, ``_``-joined tokens."""
+    tokens = re.findall(r"[A-Za-z0-9]+|[\u0980-\u09FF]+", key.strip())
+    normalized = "_".join(t.lower() if t.isascii() else t for t in tokens if t)
+    return normalized[:60]
+
+
+_GENERAL_FACT_RES = [
+    # "My favorite fruit is mango" / "My codename is Nilpakhi-729"
+    re.compile(
+        r"my\s+(?:favourite|favorite)?\s*([a-z][a-z \-']{1,40}?)\s+is\s+([^.,?!।\n]{1,80})",
+        re.I,
+    ),
+    # "আমার প্রিয় ফল আম" / "আমার প্রকল্পের কোডনেম X"
+    re.compile(
+        r"আমার\s+((?:প্রিয়|পছন্দের)?\s*[\u0980-\u09FF]+(?:\s+[\u0980-\u09FF]+){0,2})"
+        r"\s+(?:হলো|হল|হচ্ছে)?\s*([^\s,।?\n]{1,60})"
+    ),
+]
+
+_FORGET_RES = [
+    re.compile(
+        r"(?:forget|delete|remove|erase)\s+(?:about\s+)?(?:my\s+)?(.{2,60}?)[.?!]*\s*$", re.I
+    ),
+    re.compile(r"ভুলে\s+যাও\s*(?:যে\s*)?(.{2,60}?)[।.?!]*\s*$"),
+    re.compile(r"(.{2,60}?)\s+ভুলে\s+যাও[।.?!]*\s*$"),
+]
+_FORGET_EVERYTHING = re.compile(r"\b(everything|all|sob|সব)\b", re.I)
+
+
+def _fact_candidates(text: str) -> dict[str, str]:
+    """Generic ``key -> value`` facts beyond the curated categories."""
+    facts: dict[str, str] = {}
+    for pattern in _GENERAL_FACT_RES:
+        match = pattern.search(text)
+        if not match:
+            continue
+        raw_key = (match.group(1) or "").strip()
+        value = (match.group(2) or "").strip().rstrip("।.")
+        # Temporal particles ("now" / "এখন") belong to the statement, not the value.
+        value = re.sub(r"^(now|এখন)\s+", "", value, flags=re.IGNORECASE)
+        # A negated value ("My favorite fruit is not mango") is a denial, not a fact.
+        if _NEGATED_VALUE_RE.match(value):
+            continue
+        if not raw_key or not value or value.lower() in _WH_STOPS:
+            continue
+        raw_key_clean = raw_key.replace("'", "")
+        key_tokens_list = [
+            tok
+            for tok in re.findall(r"[A-Za-z]+|[\u0980-\u09FF]+", raw_key_clean)
+            if len(tok) > 1 and tok.lower() not in _FACT_KEY_STOPS
+        ]
+        if not key_tokens_list:
+            continue
+        # The trailing tokens carry the specific noun ("project codename",
+        # "favorite fruit"); the key is compacted to at most the last two.
+        key_tokens_list = key_tokens_list[-2:]
+        key = normalize_fact_key(" ".join(key_tokens_list))
+        if len(key) < 2:
+            continue
+        facts[key] = value
+    return facts
+
+
+def key_tokens(key: str) -> set[str]:
+    return {t.lower() for t in re.findall(r"[A-Za-z0-9]+|[\u0980-\u09FF]+", key.lower()) if t}
+
+
+def detect_forget_intent(text: str) -> str | None:
+    """Return the *target phrase* of a forget request, or None.
+
+    ``সব/everything`` is refused upstream (never wipe the whole memory).
+    """
+    for pattern in _FORGET_RES:
+        match = pattern.search(text)
+        if match:
+            target = match.group(1).strip()
+            if not target or _FORGET_EVERYTHING.search(target):
+                return None
+            return target
+    return None
+
+
+def forget_all_requested(text: str) -> bool:
+    """True for "forget everything/সব" — refused upstream (never wipe all)."""
+    for pattern in _FORGET_RES:
+        match = pattern.search(text)
+        if match and _FORGET_EVERYTHING.search(match.group(1)):
+            return True
+    return False
+
+
+def _match_pref_key(target: str, keys: list[str]) -> str | None:
+    """Best existing fact key for a forget/recall phrase (token overlap)."""
+    target_tokens = key_tokens(target)
+    if not target_tokens:
+        return None
+    best, best_score = None, 0.0
+    for key in keys:
+        key_tok = key_tokens(key)
+        if not key_tok:
+            continue
+        overlap = len(target_tokens & key_tok) / len(key_tok)
+        if overlap > best_score:
+            best, best_score = key, overlap
+    return best if best_score >= 0.5 else None
+
+
+# Statements that must NEVER be stored as the owner's confirmed facts
+# (Phase 01 review): negations, quotes, hypotheticals.
+_QUOTES_RE = re.compile(r'[“”"‘’]')
+_HYPOTHETICAL_RE = re.compile(
+    r"\b(if|suppose|imagine|example|e\.g\.)\b|যদি|ধরো|ধরি|যেমন|উদাহরণ|মনে\s+করো", re.I
+)
+_LOCATION_NEGATED_RE = re.compile(r"থাকি\s*(?:না|নাই)")
+_NEGATED_VALUE_RE = re.compile(r"^(not|never|isn'?t|aren'?t|don'?t|without)\b", re.I)
+
+
+def _is_storable_statement(text: str) -> bool:
+    """Reject questions, quoted speech, hypotheticals and negated locations."""
     if "?" in text:
+        return False
+    if _QUOTES_RE.search(text):
+        return False
+    if _HYPOTHETICAL_RE.search(text):
+        return False
+    if _LOCATION_NEGATED_RE.search(text):
+        return False
+    return True
+
+
+def personal_fact_query(text: str) -> str | None:
+    """Candidate personal-fact key phrase for a question, else None.
+
+    Matches ``what is my X`` / ``what's my X`` / ``আমার X কী`` shapes — used to
+    answer unknown personal facts honestly instead of letting the LLM
+    fabricate an answer.
+    """
+    en = re.search(r"what(?:'s| is) my ([a-z][a-z \-']{1,40})", text, re.I)
+    if en:
+        return en.group(1).strip()
+    bn = re.search(r"আমার\s+(.{1,40}?)\s*(?:কী|কি)\s*[?।]*\s*$", text)
+    if bn:
+        return bn.group(1).strip()
+    return None
+
+
+def extract_preferences(text: str) -> dict[str, str]:
+    """Deterministically learn facts from a statement; ``{}`` for questions,
+    quotes, hypotheticals and negated statements."""
+    if not _is_storable_statement(text):
         return {}
     prefs: dict[str, str] = {}
 
@@ -108,14 +261,63 @@ def extract_preferences(text: str) -> dict[str, str]:
                 prefs["পছন্দ"] = value.strip()
             break
 
+    # General facts (arbitrary keys) — never override or duplicate the curated
+    # categories: a generic candidate whose FIRST token matches an already-set
+    # curated key's first token (e.g. "নাম_হলো" next to "নাম") is dropped.
+    curated_roots: set[str] = set()
+    for learned_key in prefs:
+        curated_roots |= key_tokens(learned_key.split("_", 1)[0])
+    for key, value in _fact_candidates(text).items():
+        if key_tokens(key.split("_", 1)[0]) & curated_roots:
+            continue
+        prefs.setdefault(key, value)
+
     return prefs
+
+
+def is_recall_query(text: str) -> bool:
+    """True when the message ASKS about a fact (not states one).
+
+    General fact recall must only answer questions — a statement like
+    ``আমার নাম রহিম`` is a learning turn and must reach the normal pipeline.
+    """
+    if "?" in text:
+        return True
+    return bool(
+        re.search(
+            r"কী\b|কি\b|কেন|কিভাবে|কোথায়|what|which|who\b|when|where|how"
+            r"|tell\s+me|remind|জানাও|বলো\s+তো|মনে\s+করিয়ে",
+            text,
+            re.I,
+        )
+    )
 
 
 async def save_preferences(
     session: AsyncSession, user_id: object, prefs: dict[str, str], source_text: str | None = None
 ) -> None:
-    """Upsert ``{key: value}``; empty value deletes the key; records provenance."""
+    """Upsert ``{key: value}``; empty value deletes the key; records provenance.
+
+    Learning a key explicitly RELEARNS it: any forget tombstone for that key is
+    cleared, and its ``forgotten_at`` instant is preserved on the fact row as a
+    ``forgotten_before_at`` boundary so pre-boundary historical lines (old
+    values) stay excluded from retrieval (Phase 01B Task B).
+    """
     for key, value in prefs.items():
+        boundary_at = None
+        if value != "":
+            tombstone = await session.scalar(
+                select(ForgottenFact).where(
+                    ForgottenFact.user_id == user_id, ForgottenFact.key == key
+                )
+            )
+            if tombstone is not None:
+                boundary_at = tombstone.forgotten_at
+            await session.execute(
+                delete(ForgottenFact).where(
+                    ForgottenFact.user_id == user_id, ForgottenFact.key == key
+                )
+            )
         row = await session.scalar(
             select(UserPreference).where(
                 UserPreference.user_id == user_id, UserPreference.key == key
@@ -128,13 +330,23 @@ async def save_preferences(
         if row is None:
             session.add(
                 UserPreference(
-                    user_id=user_id, key=key, value=value, source_text=source_text, confidence=1.0
+                    user_id=user_id,
+                    key=key,
+                    value=value,
+                    source_text=source_text,
+                    confidence=1.0,
+                    forgotten_before_at=boundary_at,
                 )
             )
-        elif row.value != value:
-            row.value = value
-            row.source_text = source_text
-            row.confidence = 1.0
+        else:
+            if boundary_at is not None and (
+                row.forgotten_before_at is None or row.forgotten_before_at < boundary_at
+            ):
+                row.forgotten_before_at = boundary_at
+            if row.value != value:
+                row.value = value
+                row.source_text = source_text
+                row.confidence = 1.0
 
 
 async def load_preferences(session: AsyncSession, user_id: object) -> dict[str, str]:
@@ -151,6 +363,140 @@ async def load_preferences(session: AsyncSession, user_id: object) -> dict[str, 
 def format_preferences(prefs: dict[str, str]) -> str:
     joined = ", ".join(f"{key}={value}" for key, value in prefs.items())
     return f"User info: {joined}"
+
+
+# ── forgetting + general fact recall (Phase 01 Tasks A/B) ───────────────────
+
+
+async def load_forgotten_keys(session: AsyncSession, user_id: object) -> set[str]:
+    rows = (
+        (await session.execute(select(ForgottenFact.key).where(ForgottenFact.user_id == user_id)))
+        .scalars()
+        .all()
+    )
+    return set(rows)
+
+
+async def forget_fact(session: AsyncSession, user_id: object, target_phrase: str) -> str:
+    """Forget a personal fact, owner-scoped. Returns an outcome for honest replies.
+
+    - ``deleted``:   the fact existed in the structured profile and was removed.
+    - ``suppressed``: no structured row existed, but a tombstone now suppresses
+      the topic in every retrieval path (old messages/chunks/summaries).
+    - ``unknown``:   nothing matched — the caller must NOT claim success.
+
+    The tombstone stores only the normalized KEY, never the forgotten value.
+    """
+    keys = (
+        (await session.execute(select(UserPreference.key).where(UserPreference.user_id == user_id)))
+        .scalars()
+        .all()
+    )
+    matched = _match_pref_key(target_phrase, list(keys))
+
+    deleted = False
+    if matched is not None:
+        await session.execute(
+            delete(UserPreference).where(
+                UserPreference.user_id == user_id, UserPreference.key == matched
+            )
+        )
+        deleted = True
+
+    # Tombstone under the matched key (or the normalized target phrase itself)
+    # so retrieval suppression works even when no structured row existed.
+    tomb_key = matched or normalize_fact_key(target_phrase)
+    if tomb_key:
+        await session.execute(
+            delete(ForgottenFact).where(
+                ForgottenFact.user_id == user_id, ForgottenFact.key == tomb_key
+            )
+        )
+        session.add(ForgottenFact(user_id=user_id, key=tomb_key))
+
+    # Purge derived chunks that carry the forgotten topic (derived data — safe
+    # to delete; the raw transcript is never rewritten).
+    tokens = key_tokens(tomb_key)
+    chunks = (
+        (await session.execute(select(MemoryChunk).where(MemoryChunk.user_id == user_id)))
+        .scalars()
+        .all()
+    )
+    for chunk in chunks:
+        haystack = f"{chunk.content} {chunk.keywords or ''}".lower()
+        if tokens and any(tok in haystack for tok in tokens):
+            await session.delete(chunk)
+
+    if deleted:
+        return "deleted"
+    return "suppressed"
+
+
+def _mentions_forgotten(text: str, forgotten: set[str]) -> bool:
+    if not forgotten:
+        return False
+    lowered = text.lower()
+    for key in forgotten:
+        for tok in key_tokens(key):
+            if len(tok) > 1 and tok in lowered:
+                return True
+    return False
+
+
+def sanitize_memory_text(text: str, prefs: dict[str, str], forgotten: set[str]) -> str:
+    """Line-level memory integrity filter (Phase 01B Task B).
+
+    Drops lines that (a) mention a forgotten fact key, or (b) discuss an ACTIVE
+    fact while carrying a value that is not the current one (superseded
+    history). Applied to RAG chunks, summaries and recent-turn injection so
+    stale values can never re-enter the prompt after update/relearn.
+    """
+    kept: list[str] = []
+    for line in text.splitlines():
+        if _mentions_forgotten(line, forgotten):
+            continue
+        superseded = False
+        lowered = line.lower()
+        for key, value in prefs.items():
+            key_tok = key_tokens(key)
+            if key_tok and (key_tok & key_tokens(line)) and value.lower() not in lowered:
+                superseded = True
+                break
+        if not superseded:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+async def find_fact_answer(session: AsyncSession, user_id: object, text: str) -> str | None:
+    """Deterministic recall for ARBITRARY facts ("what is my favorite fruit?").
+
+    Returns the value when known, an honest forgotten notice when tombstoned,
+    and None when nothing matches (caller must not fabricate).
+    """
+    keys = (
+        (await session.execute(select(UserPreference.key).where(UserPreference.user_id == user_id)))
+        .scalars()
+        .all()
+    )
+    forgotten = await load_forgotten_keys(session, user_id)
+
+    # Best key whose tokens appear in the question itself.
+    matched = _match_pref_key(text, list(keys))
+    if matched is not None:
+        value = await session.scalar(
+            select(UserPreference.value).where(
+                UserPreference.user_id == user_id, UserPreference.key == matched
+            )
+        )
+        display = matched.replace("_", " ")
+        return f"{display}: {value}"
+
+    # Tombstoned topic → honest "forgotten" (never the stale value).
+    for key in forgotten:
+        for tok in key_tokens(key):
+            if len(tok) > 1 and tok in text.lower():
+                return "আমি সেটা আপনার অনুরোধে ভুলে গিয়েছি।"
+    return None
 
 
 # ── deterministic recall ────────────────────────────────────────────────────
@@ -297,12 +643,33 @@ async def add_memory_chunk(
     )
 
 
+async def load_fact_boundaries(session: AsyncSession, user_id: object) -> dict[str, datetime]:
+    """Per-key forgetting boundaries (``forgotten_before_at``) for active facts.
+
+    Durable metadata set when a key is relearned after a forget: historical
+    content created BEFORE the boundary must not re-enter retrieval even when
+    its text still matches the key or the (same) value.
+    """
+    rows = (
+        await session.execute(
+            select(UserPreference.key, UserPreference.forgotten_before_at).where(
+                UserPreference.user_id == user_id,
+                UserPreference.forgotten_before_at.is_not(None),
+            )
+        )
+    ).all()
+    return {key: ts for key, ts in rows if ts is not None}
+
+
 async def retrieve_chunks(
     session: AsyncSession, user_id: object, query: str, limit: int = 3
 ) -> list[str]:
     query_tokens = tokenize(query)
     if not query_tokens:
         return []
+    forgotten = await load_forgotten_keys(session, user_id)
+    prefs = await load_preferences(session, user_id)
+    boundaries = await load_fact_boundaries(session, user_id)
     rows = (
         await session.execute(
             select(MemoryChunk.content, MemoryChunk.keywords, MemoryChunk.created_at)
@@ -312,11 +679,50 @@ async def retrieve_chunks(
         )
     ).all()
     scored = sorted(
-        ((keyword_score(query_tokens, kw), content) for content, kw, _ in rows),
-        key=lambda pair: pair[0],
+        ((keyword_score(query_tokens, kw), content, created) for content, kw, created in rows),
+        key=lambda triple: triple[0],
         reverse=True,
     )
-    return [content for score, content in scored if score > 0][:limit]
+    results = []
+    for score, content, created in scored:
+        if score <= 0 or _mentions_forgotten(content, forgotten):
+            continue
+        # Durable forgetting boundary (durable metadata, not value-matching):
+        # a chunk CREATED BEFORE the key's boundary is pre-boundary history -
+        # suppressed regardless of value; chunks created after the boundary
+        # (carrying the relearned/current value) pass through.
+        if _before_boundary(content, created, boundaries):
+            continue
+        # Superseded-value lines (old values of active facts) must not surface.
+        sanitized = sanitize_memory_text(content, prefs, forgotten)
+        if sanitized.strip():
+            results.append(sanitized)
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _before_boundary(
+    content: str, created: datetime | None, boundaries: dict[str, datetime]
+) -> bool:
+    """True when ``content`` is pre-boundary history for any forgotten key.
+
+    A chunk is pre-boundary only when its ``created_at`` is strictly earlier
+    than a matching key's ``forgotten_before_at``. Chunks created at/after the
+    boundary carry the relearned value and must remain retrievable. Missing
+    timestamps are treated as pre-boundary (conservative: suppress rather than
+    risk resurfacing forgotten history).
+    """
+    content_tokens = key_tokens(content)
+    for key, boundary in boundaries.items():
+        if boundary is None:
+            continue
+        kt = key_tokens(key)
+        if not (kt and (kt & content_tokens)):
+            continue
+        if created is None or created < boundary:
+            return True
+    return False
 
 
 async def prune_messages(
@@ -373,11 +779,31 @@ async def summarize_old_turns(
             .limit(recent_keep + 50)
         )
     ).all()
-    older = [(direction, text) for direction, text, _ in rows[recent_keep:]]
+    older = [(direction, text, created) for direction, text, created in rows[recent_keep:]]
     if not older:
         return None
+    forgotten = await load_forgotten_keys(session, user_id)
+    prefs = await load_preferences(session, user_id)
+    boundaries = await load_fact_boundaries(session, user_id)
     older.reverse()
-    lines = [f"{'[User]' if d == 'in' else '[Bot]'}: {t}" for d, t in older if t]
+    # Forgotten topics, forgetting boundaries and superseded values must not
+    # be resurrected through summaries (Phase 01 A + 01B Task B).
+    lines = []
+    for direction, text, created in older:
+        if not text:
+            continue
+        line = f"{'[User]' if direction == 'in' else '[Bot]'}: {text}"
+        boundary_violation = any(
+            created is not None and created < before and (key_tokens(key) & key_tokens(line))
+            for key, before in boundaries.items()
+        )
+        if boundary_violation:
+            continue
+        sanitized = sanitize_memory_text(line, prefs, forgotten)
+        if sanitized.strip():
+            lines.append(sanitized)
+    if not lines:
+        return None
     content = "সংক্ষিপ্ত অতীত কথোপকথন:\n" + "\n".join(lines[-40:])
     await add_memory_chunk(session, user_id, content, chunk_type="conversation")
     return content

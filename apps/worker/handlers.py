@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from datetime import UTC, datetime
@@ -12,26 +13,36 @@ from zoneinfo import ZoneInfo
 import structlog
 import yaml
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.bridge import (
     _OLLAMA_DOWN_NOTICE,
     assemble_context_block,
-    deterministic_reply,
+    deterministic_local_answer,
+    deterministic_recall_answer,
+    deterministic_tool_answer,
+    is_compound_request,
     render_memory_status,
 )
 from apps.memory import (
     answer_memory_query,
+    detect_forget_intent,
     detect_memory_query,
     extract_preferences,
+    find_fact_answer,
+    forget_all_requested,
+    forget_fact,
+    is_recall_query,
     load_preferences,
+    personal_fact_query,
     prune_messages,
     save_preferences,
     summarize_old_turns,
 )
 from core.agent.executor import chat_with_tools
 from core.channels.schema import UnifiedMessage
-from core.db.models import Conversation, Event, Message, Outbox
+from core.db.models import Conversation, Message, Outbox
 from core.db.settings import get_setting, set_setting
 from core.gateway import inbox
 from core.memory.short_term import load_recent
@@ -42,6 +53,10 @@ if TYPE_CHECKING:
     from core.deps import Deps
 
 log = structlog.get_logger("apps.worker.handlers")
+
+# Serializes event processing within one process (LITE MODE is single-process;
+# cross-process duplicate deliveries are prevented by the PID file lock).
+_EVENT_PROCESS_LOCK = asyncio.Lock()
 
 _REPO = Path(__file__).resolve().parents[2]
 _VERSION = "0.1.0"
@@ -71,63 +86,114 @@ async def process_event(deps: Deps, event_id: str) -> None:
         log.error("process_event.bad_id", event_id=event_id)
         return
 
-    async with deps.session_factory() as session:
-        event = await session.get(Event, uid)
-        if event is None or event.status != "pending":
-            return  # idempotent
+    from core.gateway.events import claim_event
 
-        inbound: Message | None = None
+    # TX-1 (short): claim the event with a durable lease token, then load the
+    # inbound message. NO slow work (LLM, tools, network) happens inside a
+    # transaction - a SQLite write lock held across an LLM call caused live
+    # "database is locked" errors (Phase 01B Task A).
+    async with deps.session_factory() as session:
+        token = await claim_event(session, uid, lease_seconds=600)
+        if token is None:
+            return  # not pending, or another worker holds a live lease
+        inbound = await _inbound_message(session, uid)
+        if inbound is None:
+            from core.gateway.events import finalize_event
+
+            await finalize_event(session, uid, token, status="processed")
+            return
+        content = dict(inbound.content or {})
+        conversation_id = inbound.conversation_id
+        await session.commit()
+    # Transaction closed - everything below runs with NO database lock held.
+    # If this worker crashes, lease recovery clears the abandoned claim.
+    # A per-process lock additionally serializes duplicate deliveries (the
+    # PID lock prevents cross-process duplicates).
+    async with _EVENT_PROCESS_LOCK:
+        started = time.monotonic()
         unified: UnifiedMessage | None = None
         try:
-            inbound = await _inbound_message(session, event.id)
-            if inbound is None:
-                event.status = "processed"
-                await session.commit()
-                return
-
-            unified = UnifiedMessage.model_validate(inbound.content)
+            unified = UnifiedMessage.model_validate(content)
             if unified.type == "text":
                 try:
                     await deps.adapters["telegram"].send_typing(unified.chat_id)
                 except Exception:
-                    log.debug("typing_indicator_failed", event_id=event.id)
+                    log.debug("typing_indicator_failed", event_id=uid)
 
-            reply = await _route(deps, session, inbound, unified)
-            await _enqueue_reply(session, inbound.conversation_id, unified.chat_id, reply, event.id)
-            # Compress old turns into an episodic chunk, then keep only the
-            # most recent ones per conversation (all failure-tolerant).
-            try:
-                conversation = await session.get(Conversation, inbound.conversation_id)
-                if conversation is not None and conversation.user_id is not None:
-                    await summarize_old_turns(
-                        session,
-                        conversation.user_id,
-                        inbound.conversation_id,
-                        recent_keep=deps.settings.memory_max_messages,
-                    )
-                await prune_messages(
-                    session,
-                    inbound.conversation_id,
-                    keep=deps.settings.memory_max_messages,
-                )
-            except Exception:
-                log.warning("memory.prune_failed", exc_info=True)
-            event.status = "processed"
+            reply = await _route(deps, inbound, unified)
+        except asyncio.CancelledError:
+            # Shutdown/cancellation mid-brain: release the lease (event stays
+            # pending) so a later run can process it. No error reply - the
+            # message is not lost. Re-raise so cancellation propagates.
+            log.warning("process_event.cancelled", event_id=event_id)
+            from core.gateway.events import release_event
+
+            async with deps.session_factory() as session:
+                await release_event(session, uid, token)
+                await session.commit()
+            raise
         except Exception:
             log.exception("process_event.failed", event_id=event_id)
-            event.status = "failed"
-            if inbound is not None and unified is not None:
+            # Terminal failure is deliberate: LLM unavailability is already
+            # handled inside _chat_reply (deterministic fallback / notice) and
+            # never raises here, so a generic exception signals a defect rather
+            # than a transient hiccup. Auto-retrying it would spam the user
+            # with repeated error notices; instead we finalize the event and
+            # deliver ONE honest error reply. A true crash (no exception
+            # handling) leaves the event pending with a live lease, and recovery
+            # re-enqueues it once the lease expires.
+            from core.gateway.events import finalize_event
+
+            async with deps.session_factory() as session:
+                finalized = await finalize_event(session, uid, token, status="failed")
+                if finalized and unified is not None:
+                    try:
+                        await _enqueue_reply(
+                            session, conversation_id, unified.chat_id, _ERROR_REPLY, uid
+                        )
+                    except Exception:
+                        log.exception("error_reply_failed", event_id=event_id)
+                await session.commit()
+        else:
+            # TX-2 (short): ATOMIC finalization - the reply/outbox entry, the
+            # history compression and the event completion commit together.
+            # Finalizing requires our own lease token: a stale worker whose
+            # claim expired cannot finalize (zero rows match) and its result
+            # is discarded with the rolled-back transaction.
+            from core.gateway.events import finalize_event
+
+            async with deps.session_factory() as session:
+                finalized = await finalize_event(
+                    session, uid, token, status="processed", commit=False
+                )
+                if not finalized:
+                    await session.rollback()
+                    log.warning("process_event.claim_expired", event_id=event_id)
+                    return
+                await _enqueue_reply(session, conversation_id, unified.chat_id, reply, uid)
                 try:
-                    await _enqueue_reply(
+                    conversation = await session.get(Conversation, conversation_id)
+                    if conversation is not None and conversation.user_id is not None:
+                        await summarize_old_turns(
+                            session,
+                            conversation.user_id,
+                            conversation_id,
+                            recent_keep=deps.settings.memory_max_messages,
+                        )
+                    await prune_messages(
                         session,
-                        inbound.conversation_id,
-                        unified.chat_id,
-                        _ERROR_REPLY,
-                        event.id,
+                        conversation_id,
+                        keep=deps.settings.memory_max_messages,
                     )
                 except Exception:
-                    log.exception("error_reply_failed", event_id=event_id)
-        await session.commit()
+                    log.warning("memory.prune_failed", exc_info=True)
+                await session.commit()
+        # Lightweight latency metric (no message content logged).
+        log.info(
+            "turn.metrics",
+            event_id=event_id,
+            total_ms=int((time.monotonic() - started) * 1000),
+        )
 
     await deps.queue.enqueue("dispatch_outbox")
 
@@ -156,78 +222,173 @@ async def _enqueue_reply(
     text: str,
     event_id: object,
 ) -> None:
-    outbound = await inbox.insert_outbound_message(session, conversation_id, text, event_id)
-    session.add(
-        Outbox(
-            channel="telegram",
-            chat_id=chat_id,
-            payload={"text": text, "_message_id": outbound.id},
-            dedupe_key=f"reply:{event_id}",
-        )
-    )
-    await session.flush()
+    # SAVEPOINT guard: if two concurrent workers process the same event, the
+    # outbox dedupe_key UNIQUE constraint rejects the loser here instead of
+    # poisoning the whole session (Phase 01 Task C - no duplicate replies).
+    try:
+        async with session.begin_nested():
+            # Dedupe key carries an ATTEMPT number. Concurrent same-event
+            # workers collide on the same key (one reply wins, the loser's
+            # SAVEPOINT is rolled back instead of poisoning the session), while
+            # a replay of the SAME event (e.g. an expired-lease reclaim after a
+            # crash) gets a fresh key rather than tripping the UNIQUE constraint.
+            prior = await session.execute(
+                select(func.count())
+                .select_from(Outbox)
+                .where(Outbox.dedupe_key.like(f"reply:{event_id}:%"))
+            )
+            attempt = (prior.scalar_one() or 0) + 1
+            outbound = await inbox.insert_outbound_message(session, conversation_id, text, event_id)
+            session.add(
+                Outbox(
+                    channel="telegram",
+                    chat_id=chat_id,
+                    payload={"text": text, "_message_id": outbound.id},
+                    dedupe_key=f"reply:{event_id}:{attempt}",
+                )
+            )
+            await session.flush()
+    except IntegrityError:
+        log.info("reply.duplicate_skipped", event_id=str(event_id))
 
 
-async def _route(
-    deps: Deps, session: AsyncSession, inbound: Message, unified: UnifiedMessage
-) -> str:
+async def _route(deps: Deps, inbound: Message, unified: UnifiedMessage) -> str:
     if unified.type == "command" and unified.command:
-        return await _handle_command(deps, session, inbound, unified)
+        # Commands are fast database operations - one short transaction.
+        async with deps.session_factory() as session:
+            reply = await _handle_command(deps, session, inbound, unified)
+            await session.commit()
+        return reply
     if unified.type == "callback":
         return _CALLBACK_REPLY
     if unified.type == "text":
-        return await _chat_reply(deps, session, inbound, unified)
+        return await _chat_reply(deps, inbound, unified)
     return _UNSUPPORTED_REPLY
 
 
-async def _chat_reply(
-    deps: Deps, session: AsyncSession, inbound: Message, unified: UnifiedMessage
-) -> str:
-    override = await get_setting(session, "llm.mode")
-    conversation = await session.get(Conversation, inbound.conversation_id)
-    text = unified.text or ""
-    registry = build_default_registry()
+async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> str:
+    """Short-transaction chat pipeline (Phase 01B Task A).
 
-    # 1. Deterministic fact extraction runs BEFORE any LLM call (even if the
-    #    model later times out, the fact is already persisted).
-    prefs: dict[str, str] = {}
-    user_id = conversation.user_id if conversation else None
-    if user_id is not None:
+    TX-A performs every fast database operation (preference learning, forget,
+    deterministic recall, context assembly) and COMMITS before the LLM call.
+    The LLM/tool/network work then runs with NO database lock held; a short
+    TX-B records usage afterwards.
+    """
+    text = unified.text or ""
+    registry = build_default_registry(deps.settings.local_timezone)
+    deterministic_reply_text: str | None = None
+
+    # TX-A (short): all fast database work.
+    async with deps.session_factory() as session:
+        override = await get_setting(session, "llm.mode")
+        conversation = await session.get(Conversation, inbound.conversation_id)
+        user_id = conversation.user_id if conversation else None
+
+        # Deterministic fact extraction runs BEFORE any LLM call (even if the
+        # model later times out, the fact is already persisted). Learning a key
+        # explicitly clears its forget tombstone (intentional relearn).
+        prefs: dict[str, str] = {}
         try:
             learned = extract_preferences(text)
-            if learned:
+            if learned and user_id is not None:
                 await save_preferences(session, user_id, learned, source_text=text)
                 await session.flush()
-            prefs = await load_preferences(session, user_id)
+            if user_id is not None:
+                prefs = await load_preferences(session, user_id)
         except Exception:
             log.warning("memory.unavailable", exc_info=True)
 
-    # 2. Direct "show me my memory" intent (no LLM round-trip).
-    if "মেমোরি দেখাও" in text and user_id is not None:
-        return await render_memory_status(deps, session, user_id)
+        # Forget intent - handled deterministically, with honest outcomes only.
+        forget_target = detect_forget_intent(text)
+        if forget_all_requested(text) and user_id is not None:
+            deterministic_reply_text = "সব মেমোরি একসাথে মুছে ফেলা যাবে না — নির্দিষ্ট করে বলুন কী ভুলতে চান।"
+        elif forget_target is not None and user_id is not None:
+            outcome = await forget_fact(session, user_id, forget_target)
+            if outcome == "deleted":
+                deterministic_reply_text = (
+                    "ঠিক আছে, সেই তথ্যটি আমি মুছে ফেলেছি। এখন থেকে আর মনে রাখব না।"
+                )
+            elif outcome == "suppressed":
+                deterministic_reply_text = (
+                    "এই বিষয়টি আলাদা করে সংরক্ষিত ছিল না, তবে এখন থেকে আমার সব প্রসঙ্গ থেকে সরিয়ে দিয়েছি।"
+                )
+            else:
+                deterministic_reply_text = (
+                    "এমন কোনো তথ্য আমি আলাদা করে মনে রাখিনি, তাই ভুলে যাওয়ার কিছু নেই।"
+                )
 
-    # 3. Deterministic memory recall — answered straight from SQLite (100%
-    #    accurate, and works even when Ollama is down).
-    category = detect_memory_query(text)
-    if category is not None and user_id is not None:
-        ground_truth = await answer_memory_query(
-            session, user_id, inbound.conversation_id, category
-        )
-        if ground_truth is not None:
-            return ground_truth
+        # Direct "show me my memory" intent (no LLM round-trip).
+        if deterministic_reply_text is None and "মেমোরি দেখাও" in text and user_id is not None:
+            deterministic_reply_text = await render_memory_status(deps, session, user_id)
 
-    # 3. Assemble context: [Profile] + [RAG] + [Recent], then call the brain.
-    recent = await load_recent(
-        session,
-        inbound.conversation_id,
-        limit=deps.settings.memory_context_messages,
-        context_reset_at=conversation.context_reset_at if conversation else None,
-    )
-    context_block = (
-        await assemble_context_block(session, user_id, prefs, text, recent)
-        if user_id is not None
-        else ""
-    )
+        # Deterministic memory recall - fixed categories, then arbitrary facts.
+        # Skipped for compound messages (memory + clock, etc.): a shortcut here
+        # would answer only the memory half and silently drop the rest. Compound
+        # requests reach the normal pipeline instead.
+        if (
+            deterministic_reply_text is None
+            and user_id is not None
+            and not is_compound_request(text)
+        ):
+            category = detect_memory_query(text)
+            if category is not None:
+                ground_truth = await answer_memory_query(
+                    session, user_id, inbound.conversation_id, category
+                )
+                if ground_truth is not None:
+                    deterministic_reply_text = ground_truth
+            if deterministic_reply_text is None and is_recall_query(text):
+                general_fact = await find_fact_answer(session, user_id, text)
+                if general_fact is not None:
+                    deterministic_reply_text = general_fact
+                # A direct personal-fact question with no stored fact and no
+                # tombstone gets an honest refusal - it must NOT fall through
+                # to an LLM that could fabricate an answer.
+                elif personal_fact_query(text) is not None:
+                    deterministic_reply_text = (
+                        "এই তথ্যটি এখনো আমার জানা নেই। একবার বলে দিলে আমি মনে রাখব।"
+                    )
+
+        # Deterministic LOCAL fast-path (clock / arithmetic) — answered with NO
+        # LLM inference and NO RAG retrieval. The clock is read at execution
+        # time, so consecutive requests always return their own fresh value
+        # (Phase 01B time-routing hotfix). Pure-local, safe inside this TX.
+        if deterministic_reply_text is None:
+            local_fast = await deterministic_local_answer(text, registry)
+            if local_fast is not None:
+                deterministic_reply_text = local_fast
+
+        # Assemble context: [Profile] + [RAG] + [Recent]. Skipped entirely when a
+        # deterministic answer already applies (time/arithmetic/memory) so an
+        # unambiguous clock or arithmetic query performs NO RAG retrieval and NO
+        # LLM inference (Phase 01B time-routing hotfix).
+        recent: list[dict[str, Any]] = []
+        context_block = ""
+        if deterministic_reply_text is None:
+            recent = await load_recent(
+                session,
+                inbound.conversation_id,
+                limit=deps.settings.memory_context_messages,
+                context_reset_at=conversation.context_reset_at if conversation else None,
+            )
+            context_block = (
+                await assemble_context_block(session, user_id, prefs, text, recent)
+                if user_id is not None
+                else ""
+            )
+        await session.commit()
+    # TX-A closed - the LLM call below holds NO database lock.
+
+    if deterministic_reply_text is not None:
+        return deterministic_reply_text
+
+    # Deterministic tool fast-path (Phase 01B performance gate): unambiguous
+    # weather-with-location is answered WITHOUT any LLM inference. (Clock and
+    # arithmetic are handled earlier, inside TX-A.) Ambiguous or compound
+    # requests still fall through to the normal agent pipeline.
+    fast = await deterministic_tool_answer(text, registry)
+    if fast is not None:
+        return fast
 
     messages = [{"role": "system", "content": render_system_prompt(deps.settings)}, *recent]
     if context_block:
@@ -236,21 +397,22 @@ async def _chat_reply(
 
     try:
         result = await chat_with_tools(deps.llm, registry, messages, mode_override=override)
-        await _record_usage(session, result)
-        return result.text
     except LLMUnavailable:
-        # 4. Safety-net: never surface the test-only FakeLLM echo to a user.
-        fallback = (
-            await deterministic_reply(
-                deps, session, user_id, inbound.conversation_id, text, registry
-            )
-            if user_id is not None
-            else None
-        )
+        # Safety-net: never surface the test-only FakeLLM echo to a user.
+        log.warning("chat.deterministic_fallback", reason=deps.llm.last_error)
+        async with deps.session_factory() as session:
+            fallback = await deterministic_recall_answer(
+                session, user_id, inbound.conversation_id, text
+            ) or await deterministic_tool_answer(text, registry)
         if fallback:
-            log.warning("chat.deterministic_fallback", reason=deps.llm.last_error)
             return fallback
         return _OLLAMA_DOWN_NOTICE
+
+    # TX-B (short): record token usage.
+    async with deps.session_factory() as session:
+        await _record_usage(session, result)
+        await session.commit()
+    return result.text
 
 
 async def _handle_command(

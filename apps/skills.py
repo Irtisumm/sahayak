@@ -52,7 +52,7 @@ DEFAULT_SKILLS: tuple[SkillDef, ...] = (
         name="code_calculation",
         description="গণিত/হিসাব",
         trigger_patterns=(r"\d\s*[+\-*/x×]\s*\d", "গুণফল", "যোগফল", "হিসাব", "calculate"),
-        steps_or_tools=("run_code",),
+        steps_or_tools=("calculator",),
     ),
 )
 

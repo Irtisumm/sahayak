@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -18,6 +19,16 @@ from core.config import get_settings
 _engines: dict[str, AsyncEngine] = {}
 _factories: dict[str, async_sessionmaker[AsyncSession]] = {}
 
+# SQLite concurrency hardening (Phase 01 Task C): the live bot runs poller +
+# process_event + a 1-second outbox dispatcher against one file, which produced
+# real "database is locked" errors. WAL lets readers proceed during writes and
+# busy_timeout makes contending writers WAIT instead of failing instantly.
+_SQLITE_PRAGMAS = (
+    "PRAGMA journal_mode=WAL",
+    "PRAGMA busy_timeout=5000",
+    "PRAGMA synchronous=NORMAL",
+)
+
 
 def build_engine(url: str) -> AsyncEngine:
     """Return (and cache) an async engine for ``url`` (asyncpg or aiosqlite)."""
@@ -27,8 +38,22 @@ def build_engine(url: str) -> AsyncEngine:
             kwargs["poolclass"] = StaticPool
         elif not url.startswith("sqlite"):
             kwargs["pool_pre_ping"] = True
-        _engines[url] = create_async_engine(url, **kwargs)
+        engine = create_async_engine(url, **kwargs)
+        if url.startswith("sqlite") and ":memory:" not in url:
+            _attach_sqlite_pragmas(engine)
+        _engines[url] = engine
     return _engines[url]
+
+
+def _attach_sqlite_pragmas(engine: AsyncEngine) -> None:
+    """Run the concurrency pragmas on every new file-DB connection."""
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _set_pragmas(dbapi_connection: object, _record: object) -> None:
+        cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
+        for pragma in _SQLITE_PRAGMAS:
+            cursor.execute(pragma)
+        cursor.close()
 
 
 def build_session_factory(url: str) -> async_sessionmaker[AsyncSession]:

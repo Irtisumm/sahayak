@@ -97,6 +97,12 @@ class Event(Base):
     channel_message_id: Mapped[str] = mapped_column(Text, nullable=False)
     payload: Mapped[Any] = mapped_column(_JSON, nullable=False)
     status: Mapped[str | None] = mapped_column(Text, default="pending")
+    # Durable processing claim (Phase 01B Task A): a lease token written
+    # atomically while a worker processes this event. A pending event whose
+    # token is null or whose lease has expired is re-enqueued by recovery; the
+    # token is retained so a stale worker cannot finalize a reassigned claim.
+    claim_token: Mapped[str | None] = mapped_column(Text)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     received_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -470,8 +476,34 @@ class UserPreference(Base):
     # Provenance: which user message this fact came from, and how sure we are.
     source_text: Mapped[str | None] = mapped_column(Text)
     confidence: Mapped[float | None] = mapped_column(default=1.0)
+    # Forgetting boundary (Phase 01B Task B): when this key was last forgotten
+    # and then relearned, historical content created BEFORE this instant that
+    # mentions the key is treated as superseded and filtered from retrieval.
+    forgotten_before_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class ForgottenFact(Base):
+    """Deletion marker (tombstone) for forgotten personal facts (Phase 01).
+
+    Stores ONLY the normalized fact key — never the forgotten value — so old
+    messages, chunks and summaries can be suppressed from retrieval while the
+    forgotten information itself is not retained. Cleared when the owner
+    explicitly relearns the fact.
+    """
+
+    __tablename__ = "forgotten_facts"
+    __table_args__ = (UniqueConstraint("user_id", "key", name="uq_forgotten_facts_user_key"),)
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    key: Mapped[str] = mapped_column(Text, nullable=False)
+    forgotten_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
     )
 
 

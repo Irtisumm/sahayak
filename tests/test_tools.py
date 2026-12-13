@@ -20,6 +20,7 @@ from core.agent.executor import chat_with_tools, parse_tool_call, realtime_hint
 from core.models.llm_router import LLMResult
 from core.tools.base import run_sandboxed
 from core.tools.builtin import (
+    calculator,
     format_local_time,
     get_current_time,
     get_weather,
@@ -146,6 +147,8 @@ async def test_web_search_bing_first() -> None:
     assert "Bitcoin price today" in out
     assert "$100,000" in out
     assert "সার্চ ফলাফল" in out
+    assert "(source: https://a)" in out  # per-result source attribution
+    assert "retrieved" in out  # retrieval timestamp
     assert out.count("- ") == 2
 
 
@@ -174,31 +177,46 @@ async def test_web_search_no_results_is_message_not_error() -> None:
     assert out == "কোনো ফলাফল পাওয়া যায়নি।"
 
 
-# ── run_code ────────────────────────────────────────────────────────────────
+# ── run_code (disabled) + calculator (restricted) — Phase 01 Task D ────────
 
 
-async def test_run_code_arithmetic() -> None:
+async def test_run_code_is_denied_by_policy() -> None:
+    """Unrestricted host code execution is disabled in production."""
+    assert run_code.enabled is False
     out = await run_sandboxed(run_code, code="print(123 * 456)")
+    assert "নিষ্ক্রিয়" in out
+    assert "56088" not in out
+
+
+async def test_unknown_tool_is_denied_by_default() -> None:
+    hostile = dataclasses_replace(run_code, name="shell_exec", enabled=True)
+    out = await run_sandboxed(hostile, code="print('pwned')")
+    assert "নিষ্ক্রিয়" in out
+    assert "pwned" not in out
+
+
+async def test_calculator_arithmetic() -> None:
+    out = await run_sandboxed(calculator, expression="123 * 456")
     assert "56088" in out
 
 
-async def test_run_code_bengali_digits_normalised() -> None:
-    out = await run_sandboxed(run_code, code="print(১২৩ * ৪৫৬)")
+async def test_calculator_bengali_digits_normalised() -> None:
+    out = await run_sandboxed(calculator, expression="১২৩ * ৪৫৬")
     assert "56088" in out
 
 
-async def test_run_code_error_returns_stderr_not_crash() -> None:
-    out = await run_sandboxed(run_code, code="1/0")
-    assert out.startswith("কোডে ত্রুটি")
+async def test_calculator_rejects_non_arithmetic() -> None:
+    out = await run_sandboxed(calculator, expression="__import__('os').system('dir')")
+    assert "অনুমোদিত নয়" in out or "সংখ্যা" in out
+    assert "ফলাফল" not in out
 
 
-async def test_run_code_timeout_kills_process() -> None:
-    fast = dataclasses_replace(run_code, timeout_seconds=1.0)
-    out = await run_sandboxed(fast, code="while True: pass")
+async def test_calculator_division_error_is_error_string() -> None:
+    out = await run_sandboxed(calculator, expression="1/0")
     assert out.startswith("ত্রুটি")
 
 
-async def test_tool_timeout_cap_enforced() -> None:
+async def test_run_code_timeout_cap_enforced() -> None:
     with pytest.raises(ValueError, match="cap"):
         dataclasses_replace(run_code, timeout_seconds=60.0)
 
@@ -228,12 +246,26 @@ def test_parse_tool_call_plain_bengali_is_none() -> None:
     assert parse_tool_call("নমস্কার! আমি সহায়ক। {not json}", build_default_registry()) is None
 
 
-def test_registry_protocol_lists_all_four_tools() -> None:
+def test_registry_protocol_lists_enabled_tools_only() -> None:
     registry = build_default_registry()
     prompt = registry.protocol_prompt()
-    for name in ("get_current_time", "get_weather", "web_search", "run_code"):
+    for name in ("get_current_time", "get_weather", "web_search", "calculator"):
         assert name in prompt
-    assert set(registry.names) == {"get_current_time", "get_weather", "web_search", "run_code"}
+    # run_code stays registered but policy-disabled: hidden from the model.
+    assert set(registry.names) == {
+        "get_current_time",
+        "get_weather",
+        "web_search",
+        "calculator",
+        "run_code",
+    }
+    assert "run_code" not in prompt
+    assert {t.name for t in registry.enabled_tools()} == {
+        "get_current_time",
+        "get_weather",
+        "web_search",
+        "calculator",
+    }
 
 
 # ── executor loop ───────────────────────────────────────────────────────────
@@ -253,7 +285,7 @@ class _StubLLM:
 async def test_loop_runs_tool_and_returns_final_bengali() -> None:
     llm = _StubLLM(
         replies=[
-            '{"tool": "run_code", "arguments": {"code": "print(123*456)"}}',
+            '{"tool": "calculator", "arguments": {"expression": "123*456"}}',
             "১২৩ × ৪৫৬ = ৫৬০৮৮।",
         ],
         calls=[],
@@ -328,7 +360,7 @@ def test_realtime_hint_matches_time_price_math_weather() -> None:
     assert realtime_hint("Bitcoin-এর দাম কত?") == "web_search"
     assert realtime_hint("What time is it?") == "get_current_time"
     assert realtime_hint("ঢাকায় আবহাওয়া কেমন?") == "get_weather"
-    assert realtime_hint("123 * 456 কত হয়?") == "run_code"
+    assert realtime_hint("123 * 456 কত হয়?") == "calculator"
     assert realtime_hint("তুমি কে?") is None
     assert realtime_hint("ধন্যবাদ!") is None
 

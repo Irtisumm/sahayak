@@ -55,7 +55,7 @@ ignore = ["E501"]
 # Bengali script, the multiplication sign (×) and similar marks are intentional
 # across this Bengali-first codebase — RUF001 (ambiguous unicode) is a false
 # positive here by design.
-"*.py" = ["RUF001", "RUF002"]
+"*.py" = ["RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["apps", "core"]

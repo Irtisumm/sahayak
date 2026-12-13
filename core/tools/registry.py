@@ -22,7 +22,7 @@ Rules:
 - Use get_current_time for anything about today/date/time/day-of-week. NEVER answer day/date/time from memory — you have no clock.
 - Use web_search for prices, news and current facts you cannot know. NEVER invent prices.
 - Use get_weather for weather at a place.
-- Use run_code for arithmetic and calculations (code must print the result).
+- Use calculator for arithmetic and calculations (numbers and + - * / only).
 - If no tool is needed, answer directly in Bengali — never output JSON then.
 - After you receive a tool result, answer the user in Bengali using it; never show the JSON or the raw result text.
 Examples:
@@ -33,7 +33,7 @@ Assistant: {{"tool": "get_weather", "arguments": {{"location": "Dhaka"}}}}
 User: Bitcoin-এর দাম কত?
 Assistant: {{"tool": "web_search", "arguments": {{"query": "Bitcoin price USD"}}}}
 User: 123 * 456 কত?
-Assistant: {{"tool": "run_code", "arguments": {{"code": "print(123 * 456)"}}}}
+Assistant: {{"tool": "calculator", "arguments": {{"expression": "123 * 456"}}}}
 User: তুমি কে?
 Assistant: আমি সহায়ক, আপনার ব্যক্তিগত সহকারী।"""
 
@@ -51,11 +51,17 @@ class ToolRegistry:
     def get(self, name: str) -> Tool | None:
         return self._tools.get(str(name).strip())
 
+    def enabled_tools(self) -> list[Tool]:
+        """Only policy-enabled tools (disabled ones are hidden from the model)."""
+        from core.tools.policy import is_tool_enabled
+
+        return [t for t in self._tools.values() if t.enabled and is_tool_enabled(t.name)]
+
     def protocol_prompt(self) -> str:
         tool_lines = "\n".join(
             f"- {tool.name}: {tool.description} arguments: "
             f"{json.dumps(tool.parameters.get('properties', {}), ensure_ascii=False)}"
-            for tool in self._tools.values()
+            for tool in self.enabled_tools()
         )
         return _PROTOCOL_TEMPLATE.format(tool_lines=tool_lines)
 
@@ -66,10 +72,11 @@ class ToolRegistry:
                 "description": t.description,
                 "risk": t.risk,
                 "timeout": t.timeout_seconds,
+                "enabled": t.enabled,
             }
             for t in self._tools.values()
         ]
 
 
-def build_default_registry() -> ToolRegistry:
-    return ToolRegistry(build_default_tools())
+def build_default_registry(local_timezone: str = "Asia/Dhaka") -> ToolRegistry:
+    return ToolRegistry(build_default_tools(local_timezone))

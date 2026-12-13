@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -66,8 +66,27 @@ class Settings(BaseSettings):
     memory_max_messages: int = Field(default=20, ge=1)
     bot_reply_language: str = "bn"
     owner_name: str = "মালিক"
-    # Owner's local timezone used by get_current_time and the system prompt
+    # Owner's local timezone used by get_current_time and the system prompt.
+    # Validated as an IANA zone at construction — an invalid value fails fast
+    # with a clear message instead of breaking the clock tool at runtime.
     local_timezone: str = "Asia/Dhaka"
+
+    @field_validator("local_timezone")
+    @classmethod
+    def _validate_iana_timezone(cls, value: str) -> str:
+        from zoneinfo import ZoneInfo
+
+        candidate = value.strip()
+        if not candidate:
+            raise ValueError("LOCAL_TIMEZONE খালি রাখা যাবে না (যেমন: Asia/Dhaka)")
+        try:
+            ZoneInfo(candidate)
+        except Exception as exc:
+            raise ValueError(
+                f"LOCAL_TIMEZONE='{value}' একটি বৈধ IANA টাইমজোন নয় "
+                f"(যেমন: Asia/Dhaka, Asia/Kolkata) — {exc}"
+            ) from exc
+        return candidate
 
     # Model / security secrets.
     openrouter_api_key: str = ""

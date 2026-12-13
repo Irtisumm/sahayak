@@ -1,4 +1,4 @@
-"""Schema tests: 23 tables registered, and create_all works on SQLite (LITE MODE)."""
+"""Schema tests: 26 tables registered, and create_all works on SQLite (LITE MODE)."""
 
 from __future__ import annotations
 
@@ -34,11 +34,12 @@ _EXPECTED_TABLES = {
     "user_prefs",
     "memory_chunks",
     "procedural_skills",
+    "forgotten_facts",
 }
 
 
-def test_metadata_has_25_tables() -> None:
-    assert len(Base.metadata.tables) == 25
+def test_metadata_has_26_tables() -> None:
+    assert len(Base.metadata.tables) == 26
     assert _EXPECTED_TABLES == set(Base.metadata.tables)
 
 

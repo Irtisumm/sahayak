@@ -100,3 +100,64 @@ conflict.
   stays as a safety net and a 400 ("does not support thinking") retries
   without the flag for non-thinking models. Keep this contract for any new
   local-model path.
+
+## Multi-agent engineering protocol (standing instruction, Phase 01B)
+
+The Lead Engineer (main session) coordinates sub-agents for Sahayak work:
+
+- Discover ACTUAL available sub-agents before each phase; report real usage.
+  Never fabricate delegation - if dispatch fails (provider errors observed),
+  fall back to sequential Lead execution and disclose it.
+- Decompose work into file-disjoint workstreams with a task-to-file ownership
+  matrix; shared files are edited sequentially by the Lead.
+- Every delegation specifies: task ID, objective, allowed files, prohibited
+  modifications, deliverables, tests, and reporting format.
+- Independent verification (QA) is delegated to a different agent than the
+  implementer whenever the agent infrastructure is available.
+- Time budgets are planning targets, not permission to skip tests/security.
+- Delegation never expands authorization: no deploy/restart/commit/push/
+  production-DB changes/migrations without explicit owner approval.
+
+Apply to every future phase alongside the hard rules above.
+
+## Permanent engineering policy (standing instruction, Phase 01B closure)
+
+Applies to all future work. These principles do NOT authorize an immediate
+refactor — they constrain how changes are made, not a mandate to rewrite.
+
+### Architecture
+
+- Modular, **provider-agnostic** design. LLM, memory, tool, cloud, communication
+  and runtime integrations are **replaceable adapters** behind stable interfaces;
+  no core logic may hard-depend on one vendor.
+- Prefer **incremental extensibility**: add capability without unnecessary
+  infrastructure changes (no new brokers/containers/services unless approved).
+- **Backward compatibility** for existing memory and skills: schema and data
+  changes must migrate safely and must not lose personal facts.
+- Cloud integrations (e.g. Cloudflare) are **optional** and off by default.
+- **Free-first** provider evaluation; any paid provider needs a configurable
+  cost limit and explicit owner approval.
+
+### Process
+
+- Independent review whenever an independent agent is available; when it is not,
+  the Lead performs the verification and **discloses** that the sign-off was not
+  independent.
+- Sub-agent delegation carries clear task ownership, a time budget, and explicit
+  acceptance criteria (see the multi-agent protocol above).
+- **No unrestricted self-modification** and **no untrusted host execution**:
+  `run_code` stays disabled; the tool policy stays deny-by-default.
+- **No major infrastructure changes without owner approval** (databases, queues,
+  hosts, network exposure, CI/CD, dependencies).
+
+### Pre-deployment checklist (mandatory for every future deployment)
+
+1. Versioned source checkpoint (a tagged, reproducible revision).
+2. A **verified runnable snapshot of the previous build** kept aside for rollback.
+3. Dependency and configuration manifest **without secrets**.
+4. Fresh database backup taken immediately before the change, integrity-verified.
+5. A verified rollback procedure that has been tested, not merely described.
+6. Post-deployment acceptance tests defined in advance, run against the new build.
+
+If any item cannot be satisfied, stop and report before deploying, and obtain
+explicit owner acceptance of the residual risk.

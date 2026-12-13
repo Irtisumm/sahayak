@@ -22,7 +22,8 @@ async def load_recent(
     limit: int = 20,
     context_reset_at: datetime | None = None,
     max_chars: int = 24_000,  # ≈ 6000 tokens at 4 chars/token
-) -> list[dict[str, str]]:
+    include_created: bool = False,
+) -> list[dict[str, Any]]:
     stmt = (
         select(Message)
         .where(
@@ -39,15 +40,20 @@ async def load_recent(
     rows = list((await session.execute(stmt)).scalars().all())
     rows.reverse()  # oldest first
 
-    items: list[dict[str, str]] = [
-        {"role": "assistant" if row.role == "assistant" else "user", "content": row.text or ""}
-        for row in rows
-    ]
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        item: dict[str, Any] = {
+            "role": "assistant" if row.role == "assistant" else "user",
+            "content": row.text or "",
+        }
+        if include_created:
+            item["created_at"] = row.created_at
+        items.append(item)
 
-    total = sum(len(item["content"]) for item in items)
+    total = sum(len(str(item["content"])) for item in items)
     while items and total > max_chars:
         removed = items.pop(0)
-        total -= len(removed["content"])
+        total -= len(str(removed["content"]))
     return items
 
 

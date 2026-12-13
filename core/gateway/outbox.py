@@ -11,7 +11,7 @@ matched a row (``rowcount == 1``) proceeds to send it.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from sqlalchemy import func, select, update
@@ -31,9 +31,33 @@ _CLAIM_TIMEOUT_SECONDS = 60
 
 
 async def dispatch_outbox(deps: Deps) -> int:
-    """Send every due pending outbox row; returns the number sent this run."""
+    """Send every due pending outbox row; returns the number sent this run.
+
+    Phase 01B (short transactions): the Telegram network call happens with NO
+    open database transaction. Phase 1 claims rows and commits; phase 2 sends;
+    phase 3 records the outcome in short per-row transactions. Crash between
+    send and record → the claim expires → the row is resent (at-least-once
+    delivery — exactly-once is NOT guaranteed for external Telegram sends).
+    """
     sent = 0
+
+    # Phase 1 — claim due rows (short transaction). Also re-enqueues any
+    # pending event that is currently claimable (a crashed worker's expired
+    # lease, or an event released on cancellation), so unprocessed events are
+    # never stranded (Phase 01B Task A). Recovery is read-only: tokens are
+    # retained and re-claimability comes from the lease-expiry predicate.
+    claimed: list[dict[str, Any]] = []
     async with deps.session_factory() as session:
+        from core.gateway.events import recover_stale_event_claims
+
+        for recovered_id in await recover_stale_event_claims(session):
+            log.info("event.recovered_claimable", event_id=str(recovered_id))
+            try:
+                await deps.queue.enqueue("process_event", event_id=str(recovered_id))
+            except Exception:
+                # Not stranding: the event stays pending+claimable, so the next
+                # sweep returns it again (no token was cleared).
+                log.exception("event.recovery_reenqueue_failed", event_id=str(recovered_id))
         await _recover_expired_claims(session)
         pending_ids = await _due_pending_ids(session)
         for oid in pending_ids:
@@ -42,41 +66,65 @@ async def dispatch_outbox(deps: Deps) -> int:
             row = await session.get(Outbox, oid)
             if row is None:
                 continue
-            adapter = deps.adapters.get(row.channel or "")
-            if adapter is None:
+            if deps.adapters.get(row.channel or "") is None:
                 log.error("outbox.missing_adapter", channel=row.channel)
                 row.status = "dead"
                 continue
-            try:
-                reply = OutgoingMessage.model_validate(row.payload)
-                message_id = await adapter.send(row.chat_id or "", reply)
+            claimed.append(
+                {
+                    "id": row.id,
+                    "channel": row.channel,
+                    "chat_id": row.chat_id or "",
+                    "payload": dict(row.payload or {}),
+                }
+            )
+        await session.commit()
+
+    # Phase 2 — send (no database transaction held during network I/O).
+    for item in claimed:
+        outcome: tuple[str, str]
+        try:
+            reply = OutgoingMessage.model_validate(item["payload"])
+            adapter = deps.adapters.get(item["channel"] or "")
+            if adapter is None:
+                outcome = ("dead", "missing adapter")
+            else:
+                message_id = await adapter.send(item["chat_id"], reply)
+                outcome = ("sent", message_id)
+        except TelegramAPIError as exc:
+            outcome = ("retryable_error", str(exc)) if exc.retryable else ("dead", str(exc))
+        except Exception as exc:
+            outcome = ("error", str(exc))
+
+        # Phase 3 — record the outcome (short per-row transaction).
+        async with deps.session_factory() as session:
+            row = await session.get(Outbox, item["id"])
+            if row is None:
+                continue
+            if outcome[0] == "sent":
                 row.status = "sent"
-                await _store_message_id(session, row, message_id)
+                await _store_message_id(session, row, outcome[1])
                 sent += 1
-            except TelegramAPIError as exc:
-                if exc.retryable:
-                    row.attempts = (row.attempts or 0) + 1
-                    if row.attempts >= _MAX_ATTEMPTS:
-                        row.status = "dead"
-                        log.error("outbox.dead_after_retries", id=row.id, attempts=row.attempts)
-                    else:
-                        backoff = min(2**row.attempts, 300)
-                        row.next_try_at = _now() + timedelta(seconds=backoff)
-                        row.status = "pending"
-                        log.info("outbox.retry_scheduled", id=row.id, backoff=backoff)
-                else:
-                    row.status = "dead"
-                    log.error("outbox.non_retryable", id=row.id, error=str(exc))
-            except Exception:
+            elif outcome[0] == "retryable_error" or outcome[0] == "error":
                 row.attempts = (row.attempts or 0) + 1
                 if row.attempts >= _MAX_ATTEMPTS:
                     row.status = "dead"
+                    if outcome[0] == "retryable_error":
+                        log.error("outbox.dead_after_retries", id=row.id, attempts=row.attempts)
+                    else:
+                        log.exception("outbox.error", id=row.id)
                 else:
                     backoff = min(2**row.attempts, 300)
                     row.next_try_at = _now() + timedelta(seconds=backoff)
                     row.status = "pending"
-                log.exception("outbox.error", id=row.id)
-        await session.commit()
+                    if outcome[0] == "retryable_error":
+                        log.info("outbox.retry_scheduled", id=row.id, backoff=backoff)
+                    else:
+                        log.exception("outbox.error", id=row.id)
+            else:  # dead
+                row.status = "dead"
+                log.error("outbox.non_retryable", id=row.id, error=outcome[1])
+            await session.commit()
     return sent
 
 

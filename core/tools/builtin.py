@@ -10,15 +10,20 @@ the full Docker sandbox arrives with the executor work (PROJECT_PLAN 4.4.8).
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import base64
+import html
 import re
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from dataclasses import replace as dataclasses_replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -117,27 +122,36 @@ get_current_time = Tool(
 
 _GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+# Bengali locative suffix ("ঢাকায়"/"চট্টগ্রামে" → "ঢাকা"/"চট্টগ্রাম"): Open-Meteo
+# geocoding only knows the base name, so strip it before the lookup.
+_BN_LOCATIVE_RE = re.compile(r"(য়|এ|তে|ে)$")
 
 
 async def _run_weather(location: str, *, transport: httpx.AsyncBaseTransport | None = None) -> str:
-    place = to_ascii_digits(str(location)).strip()
-    if not place:
+    raw = to_ascii_digits(str(location)).strip()
+    if not raw:
         raise ValueError("লোকেশন খালি")
+    stripped = _BN_LOCATIVE_RE.sub("", raw).strip()
+    candidates = [stripped, raw] if stripped and stripped != raw else [raw]
     # Split the 10s tool cap: 4s for geocoding, 5s for the forecast, with one
     # fast retry on the forecast so a transient Open-Meteo blip fails rarely.
     async with httpx.AsyncClient(timeout=_TIMEOUT, transport=transport) as client:
-        geo = (
-            await client.get(
-                _GEOCODE_URL,
-                params={"name": place, "count": 1, "language": "bn"},
-                timeout=httpx.Timeout(4.0, connect=4.0),
-            )
-        ).json()
-        results = geo.get("results") or []
-        if not results:
-            return f"ত্রুটি: '{place}' নামের কোনো জায়গা খুঁজে পাইনি।"
-        hit = results[0]
-        lat, lon, name = hit["latitude"], hit["longitude"], hit.get("name", place)
+        hit = None
+        for place in candidates:
+            geo = (
+                await client.get(
+                    _GEOCODE_URL,
+                    params={"name": place, "count": 1, "language": "bn"},
+                    timeout=httpx.Timeout(4.0, connect=4.0),
+                )
+            ).json()
+            results = geo.get("results") or []
+            if results:
+                hit = results[0]
+                break
+        if hit is None:
+            return f"ত্রুটি: '{raw}' নামের কোনো জায়গা খুঁজে পাইনি।"
+        lat, lon, name = hit["latitude"], hit["longitude"], hit.get("name", raw)
 
         forecast: dict[str, Any] = {}
         params = {
@@ -166,7 +180,10 @@ async def _run_weather(location: str, *, transport: httpx.AsyncBaseTransport | N
         f"আর্দ্রতা {to_ascii_digits(str(current.get('relative_humidity_2m')))}%",
         f"বাতাস {to_ascii_digits(str(current.get('wind_speed_10m')))} কিমি/ঘ",
     ]
-    return "। ".join(parts) + "।"
+    # Visible source attribution (owner requirement): the observation instant
+    # Open-Meteo reports (UTC) so the user can judge freshness.
+    observed = to_ascii_digits(str(current.get("time") or "—"))
+    return "। ".join(parts) + f"। (তথ্যসূত্র: Open-Meteo, পর্যবেক্ষণ {observed} UTC)"
 
 
 get_weather = Tool(
@@ -194,8 +211,9 @@ _TAG_RE = re.compile(r"<[^>]+>")
 # DDG lite result rows (kept as last resort; DDG serves a bot challenge 202
 # on many networks — live-verified 2026-12-12 — hence the fallback chain).
 _DDG_RESULT_RE = re.compile(
-    r'<a[^>]+class="result-link"[^>]*>(?P<title>.*?)</a>.*?'
-    r'class="result-snippet"[^>]*>(?P<snippet>.*?)</td>',
+    r"<a(?=[^>]*class=[\"']result-link[\"'])(?=[^>]*href=\"(?P<url>[^\"]+)\")[^>]*>"
+    r"(?P<title>.*?)</a>.*?"
+    r"class=[\"']result-snippet[\"'][^>]*>(?P<snippet>.*?)</td>",
     re.DOTALL,
 )
 _BING_TITLE_RE = re.compile(
@@ -204,6 +222,37 @@ _BING_TITLE_RE = re.compile(
 _BING_SNIPPET_RE = re.compile(r'<p class="b_lineclamp[^"]*"[^>]*>(?P<snippet>.*?)</p>', re.DOTALL)
 _RSS_ITEM_RE = re.compile(r"<item>.*?</item>", re.DOTALL)
 _RSS_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.DOTALL)
+_RSS_LINK_RE = re.compile(r"<link>(.*?)</link>", re.DOTALL)
+
+
+def _unwrap_redirect(href: str) -> str:
+    """Resolve search-engine redirect links to their real destination URL.
+
+    Bing wraps results as ``/ck/a?...&u=a1<base64url>``; DuckDuckGo lite uses
+    ``//duckduckgo.com/l/?uddg=<urlencoded>``. Plain URLs pass through. Returns
+    the original href unchanged when it cannot be decoded (never raises).
+    """
+    href = html.unescape(href).strip()
+    if not href:
+        return ""
+    if href.startswith("//"):
+        href = "https:" + href
+    try:
+        query = parse_qs(urlparse(href).query)
+        target = (query.get("u") or [""])[0]
+        if target.startswith("a1"):
+            padded = target[2:] + "=" * (-len(target[2:]) % 4)
+            return base64.urlsafe_b64decode(padded).decode("utf-8", "replace")
+        if query.get("uddg"):
+            return query["uddg"][0]
+    except Exception:
+        return href
+    return href
+
+
+def _source_suffix(url: str) -> str:
+    resolved = _unwrap_redirect(url)
+    return f" (source: {resolved})" if resolved else ""
 
 
 def _parse_ddg_lite(html: str, limit: int = 5) -> list[str]:
@@ -212,26 +261,26 @@ def _parse_ddg_lite(html: str, limit: int = 5) -> list[str]:
         title = _TAG_RE.sub("", match.group("title")).strip()
         snippet = _TAG_RE.sub("", match.group("snippet")).strip()
         if title:
-            found.append(f"- {title}: {snippet[:220]}")
+            url = match.groupdict().get("url") or ""
+            found.append(f"- {title}: {snippet[:220]}{_source_suffix(url)}")
         if len(found) >= limit:
             break
     return found
 
 
 def _parse_bing(html: str, limit: int = 5) -> list[str]:
-    titles = [
-        _TAG_RE.sub("", match.group("title")).strip() for match in _BING_TITLE_RE.finditer(html)
-    ]
+    matches = list(_BING_TITLE_RE.finditer(html))
     snippets = [
         _TAG_RE.sub("", match.group("snippet")).strip() for match in _BING_SNIPPET_RE.finditer(html)
     ]
     found: list[str] = []
-    for index, title in enumerate(titles[:limit]):
+    for index, match in enumerate(matches[:limit]):
+        title = _TAG_RE.sub("", match.group("title")).strip()
         if not title:
             continue
         snippet = snippets[index] if index < len(snippets) else ""
         line = f"- {title}: {snippet[:220]}" if snippet else f"- {title}"
-        found.append(line)
+        found.append(line + _source_suffix(match.group("url")))
     return found
 
 
@@ -239,10 +288,13 @@ def _parse_news_rss(xml: str, limit: int = 5) -> list[str]:
     found: list[str] = []
     for item in _RSS_ITEM_RE.finditer(xml):
         match = _RSS_TITLE_RE.search(item.group(0))
-        if match:
-            title = _TAG_RE.sub("", match.group(1)).strip()
-            if title and not title.startswith("Google News"):
-                found.append(f"- (news) {title}")
+        if not match:
+            continue
+        title = _TAG_RE.sub("", match.group(1)).strip()
+        if title and not title.startswith("Google News"):
+            link = _RSS_LINK_RE.search(item.group(0))
+            url = html.unescape(link.group(1).strip()) if link else ""
+            found.append(f"- (news) {title}{_source_suffix(url) if url else ''}")
         if len(found) >= limit:
             break
     return found
@@ -276,7 +328,12 @@ async def _run_web_search(query: str, *, transport: httpx.AsyncBaseTransport | N
                     response = await client.post(_DDG_LITE_URL, data={"q": q})
                 results = parser(response.text)
                 if results:
-                    return prefix + ":\n" + "\n".join(results)
+                    retrieved = datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M UTC")
+                    # Honest framing (owner requirement): these are UNVERIFIED
+                    # search snippets with their source URLs and retrieval time,
+                    # never presented as confirmed figures.
+                    header = f"{prefix} (retrieved {retrieved}; যাচাইকৃত নয় — সূত্র মিলিয়ে নিন):"
+                    return header + "\n" + "\n".join(results)
                 failures.append(f"{name}: empty")
             except Exception as exc:
                 failures.append(f"{name}: {type(exc).__name__}")
@@ -299,7 +356,128 @@ web_search = Tool(
 )
 
 
-# ── run_code ────────────────────────────────────────────────────────────────
+# ── calculator (restricted arithmetic, Phase 01 Task D) ────────────────────
+
+_ALLOWED_AST_NODES = (
+    ast.Expression,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.Constant,
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.Pow,
+    ast.USub,
+    ast.UAdd,
+)
+
+
+_MAX_EXPR_LENGTH = 200
+_MAX_AST_NODES = 100
+_MAX_AST_DEPTH = 20
+_MAX_LITERAL = 10**15
+_MAX_EXPONENT = 1000
+_MAX_INTERMEDIATE = 10**18
+
+
+def _bounded_eval(node: ast.AST, depth: int, state: dict[str, int]) -> float:
+    """Manually evaluate a whitelisted arithmetic AST with hard limits."""
+    state["nodes"] += 1
+    if state["nodes"] > _MAX_AST_NODES:
+        raise ValueError("expression অতিরিক্ত বড়")
+    if depth > _MAX_AST_DEPTH:
+        raise ValueError("expression অতিরিক্ত গভীর")
+    if isinstance(node, ast.Expression):
+        return _bounded_eval(node.body, depth + 1, state)
+    if isinstance(node, ast.Constant):
+        value = node.value
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise ValueError("শুধু সংখ্যা ব্যবহার করা যাবে")
+        if abs(value) > _MAX_LITERAL:
+            raise ValueError("সংখ্যা খুব বড়")
+        return value
+    if isinstance(node, ast.UnaryOp):
+        operand = _bounded_eval(node.operand, depth + 1, state)
+        result = -operand if isinstance(node.op, ast.USub) else +operand
+    elif isinstance(node, ast.BinOp):
+        left = _bounded_eval(node.left, depth + 1, state)
+        right = _bounded_eval(node.right, depth + 1, state)
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > _MAX_EXPONENT or abs(left) > 1000:
+                raise ValueError("ঘাত (exponent) খুব বড়")
+            result = left**right
+        elif isinstance(node.op, ast.Add):
+            result = left + right
+        elif isinstance(node.op, ast.Sub):
+            result = left - right
+        elif isinstance(node.op, ast.Mult):
+            result = left * right
+        elif isinstance(node.op, ast.Div):
+            result = left / right
+        elif isinstance(node.op, ast.FloorDiv):
+            result = left // right
+        elif isinstance(node.op, ast.Mod):
+            result = left % right
+        else:
+            raise ValueError(f"অনুমোদিত নয়: {type(node.op).__name__}")
+    else:
+        raise ValueError(f"অনুমোদিত নয়: {type(node).__name__}")
+    if abs(result) > _MAX_INTERMEDIATE:
+        raise ValueError("মধ্যবর্তী ফলাফল খুব বড়")
+    return result
+
+
+def safe_arithmetic(expression: str) -> str:
+    """Evaluate arithmetic via a bounded AST walk — no arbitrary execution.
+
+    Only numbers and ``+ - * / // % **`` with parentheses are allowed; length,
+    node count, AST depth, literal size, exponents and intermediate results
+    are all capped (Phase 01 review hardening).
+    """
+    source = to_ascii_digits(str(expression)).strip()
+    if not source:
+        raise ValueError("expression খালি")
+    if len(source) > _MAX_EXPR_LENGTH:
+        raise ValueError("expression খুব লম্বা")
+    if re.search(r"\({10,}", source) or re.search(r"\){10,}", source):
+        raise ValueError("বন্ধনী অতিরিক্ত গভীর")
+    tree = ast.parse(source, mode="eval")
+    for node in ast.walk(tree):
+        if not isinstance(node, _ALLOWED_AST_NODES):
+            raise ValueError(f"অনুমোদিত নয়: {type(node).__name__}")
+        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)):
+            raise ValueError("শুধু সংখ্যা ব্যবহার করা যাবে")
+    state = {"nodes": 0}
+    result = _bounded_eval(tree, 0, state)
+    return str(result)
+
+
+async def _run_calculator(expression: str) -> str:
+    value = safe_arithmetic(expression)
+    return f"ফলাফল: {value}"
+
+
+calculator = Tool(
+    name="calculator",
+    description=(
+        "Evaluate an arithmetic expression (numbers, + - * / // % ** and "
+        "parentheses only). Use for calculations instead of guessing."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "expression": {"type": "string", "description": "Arithmetic expression, e.g. 123*456"}
+        },
+        "required": ["expression"],
+    },
+    run=_run_calculator,
+)
+
+
+# ── run_code (DISABLED in production — Phase 01 Task D) ────────────────────
 
 _STDOUT_CAP = 2000
 
@@ -354,8 +532,8 @@ def _cleanup(workdir: Path) -> None:
 run_code = Tool(
     name="run_code",
     description=(
-        "Execute a short Python snippet and return its stdout. Use for "
-        "arithmetic and calculations (the code must print the result)."
+        "Execute a short Python snippet on the host. DISABLED by the tool "
+        "permission policy until a verified isolated execution provider exists."
     ),
     parameters={
         "type": "object",
@@ -365,19 +543,38 @@ run_code = Tool(
         "required": ["code"],
     },
     run=_run_code,
+    enabled=False,
 )
 
 
-def build_default_tools() -> list[Tool]:
-    return [get_current_time, get_weather, web_search, run_code]
+def build_default_tools(local_timezone: str = "Asia/Dhaka") -> list[Tool]:
+    """Build the tool set; ``run_code`` is present but policy-disabled.
+
+    The clock tool defaults to ``local_timezone`` (validated IANA name from
+    settings) when the model does not pass an explicit timezone.
+    """
+    time_tool = dataclasses_replace(
+        get_current_time,
+        run=_make_time_runner(local_timezone),
+    )
+    return [time_tool, get_weather, web_search, calculator, run_code]
+
+
+def _make_time_runner(default_timezone: str) -> Callable[..., Any]:
+    async def _run(timezone: str | None = None) -> str:
+        return await _run_current_time(timezone or default_timezone)
+
+    return _run
 
 
 __all__ = [
     "build_default_tools",
+    "calculator",
     "format_local_time",
     "get_current_time",
     "get_weather",
     "run_code",
+    "safe_arithmetic",
     "to_ascii_digits",
     "web_search",
 ]

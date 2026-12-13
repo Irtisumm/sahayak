@@ -4,7 +4,10 @@ __pycache__/
 
 .venv/
 venv/
+# secrets: never track environment files; keep the placeholder example only
 .env
+.env.*
+!.env.example
 
 .pytest_cache/
 .mypy_cache/
