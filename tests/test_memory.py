@@ -16,7 +16,7 @@ from apps.memory import (
     save_preferences,
 )
 from apps.worker import handlers
-from core.db.models import Conversation, Message
+from core.db.models import Conversation, Message, Outbox
 from tests.conftest import SpyingQueue, bootstrap_owner
 
 # ── preference extraction ───────────────────────────────────────────────────
@@ -118,9 +118,11 @@ async def test_prune_keeps_last_20(fake_deps) -> None:
 # ── prompt injection through the handler ────────────────────────────────────
 
 
-async def test_chat_reply_injects_preferences_into_system_prompt(fake_deps, monkeypatch) -> None:
-    """Regression: preferences learned earlier must appear in the next
-    system prompt so the model can answer 'আমার নাম কী?' from memory."""
+async def test_chat_reply_injects_preferences_and_recalls_deterministically(
+    fake_deps, monkeypatch
+) -> None:
+    """Profile lands in the context block, and recall is answered directly from
+    SQLite (no second LLM round-trip, so it's hallucination-proof)."""
     await bootstrap_owner(fake_deps)
     captured: list[list[dict]] = []
 
@@ -132,15 +134,18 @@ async def test_chat_reply_injects_preferences_into_system_prompt(fake_deps, monk
 
     monkeypatch.setattr(fake_deps.llm, "complete", _fake_complete)
 
-    # First turn: learn the name.
+    # First turn: learn the name (goes through the LLM, ctx includes profile).
     await _ingest_and_process(fake_deps, "আমার নাম রহিম")
-    # Second turn: recall.
-    await _ingest_and_process(fake_deps, "আমার নাম কী?")
+    assert captured and "নাম=রহিম" in captured[0][0]["content"]
 
-    system = captured[-1][0]["content"]
-    assert "User info: নাম=রহিম" in system
-    # The recalled preference renders with the owner's exact example shape.
-    assert "নাম=রহিম" in system
+    # Second turn: recall must NOT call the LLM — deterministic ground truth.
+    calls_before = len(captured)
+    await _ingest_and_process(fake_deps, "আমার নাম কী?")
+    assert len(captured) == calls_before
+
+    async with fake_deps.session_factory() as session:
+        out = (await session.execute(select(Outbox).order_by(Outbox.id.desc()))).scalars().first()
+    assert out is not None and "রহিম" in (out.payload or {}).get("text", "")
 
 
 async def _ingest_and_process(deps, text: str) -> None:

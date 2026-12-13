@@ -1,8 +1,10 @@
-"""LLM routing: LiteLLM + Ollama/cloud with a deterministic FakeLLM fallback.
+"""LLM routing: LiteLLM + Ollama/cloud; FakeLLM is test-only.
 
-The bot must never crash because no LLM is available: the fallback chain is
-local → cloud → fake (auto), and FakeLLM is used whenever the selected provider
-is unreachable.
+The bot must never crash because no LLM is available, but it must ALSO never
+send the ``[fake]`` echo to a real user: under ``auto`` / ``local`` / ``cloud``
+the router raises :class:`LLMUnavailable` when no live provider answers, and
+the caller (chat handler) degrades to a deterministic memory/tool answer or an
+honest Bengali notice. ``FakeLLM`` only runs when ``llm_mode=fake`` (unit tests).
 """
 
 from __future__ import annotations
@@ -22,10 +24,12 @@ log = structlog.get_logger("core.models.llm_router")
 
 _Alias = Literal["fast", "smart"]
 
-# Ollama can be slow to answer /api/tags while it loads a model into memory;
-# a too-tight probe window here causes false "local unavailable" readings and
-# then FakeLLM replies even though the model works (observed live 2026-12-12).
+# Ollama can be slow to answer /api/tags while it loads a model into memory or
+# discovers GPUs (~77 s worst case, live-verified 2026-12-12), so a negative
+# availability reading is cached much more briefly than a positive one.
 _TAGS_TIMEOUT_SECONDS = 5.0
+_POSITIVE_CACHE_SECONDS = 60.0
+_NEGATIVE_CACHE_SECONDS = 15.0
 
 # Thinking models spend part of num_predict on reasoning; the answer still
 # gets its full budget on top (qwen3:4b live: ~1k thinking tokens for a
@@ -39,6 +43,10 @@ class LLMResult(BaseModel):
     input_tokens: int
     output_tokens: int
     latency_ms: int
+
+
+class LLMUnavailable(RuntimeError):
+    """No live model answered; the caller must degrade gracefully (never fake)."""
 
 
 class LLMClient:
@@ -80,25 +88,32 @@ class LLMClient:
                 return "local"
             if self._cloud_configured():
                 return "cloud"
-            return "fake"
+            raise LLMUnavailable("Ollama reachable না এবং cloud কনফিগার করা নেই")
         if mode == "local":
-            return "local" if await self._local_available() else "fake"
+            if await self._local_available():
+                return "local"
+            raise LLMUnavailable(f"Ollama reachable না: {self.settings.ollama_base_url}")
         if mode == "cloud":
-            return "cloud" if self._cloud_configured() else "fake"
-        return "fake"
+            if self._cloud_configured():
+                return "cloud"
+            raise LLMUnavailable("cloud LLM কনফিগার করা নেই")
+        return "fake"  # explicit test mode only
 
     async def _dispatch(
         self, mode: str, alias: _Alias, messages: list[dict[str, Any]], max_tokens: int
     ) -> tuple[str, str, int, int]:
-        providers = {"local": ["local", "fake"], "cloud": ["cloud", "fake"]}.get(mode, ["fake"])
+        if mode == "fake":
+            return self._fake(messages)
+        providers = {"local": ["local"], "cloud": ["cloud"]}.get(mode, [])
+        last_error = "unknown"
         for provider in providers:
             try:
                 return await self._retry(provider, alias, messages, max_tokens)
             except Exception as exc:
-                if provider != "fake":
-                    self.last_error = str(exc)
-                    self._warn_once("llm.fallback", reason=str(exc))
-        return self._fake(messages)
+                self.last_error = str(exc)
+                self._warn_once("llm.fallback", provider=provider, reason=str(exc))
+                last_error = str(exc)
+        raise LLMUnavailable(f"no live provider answered after retries: {last_error}")
 
     async def _complete_provider(
         self, provider: str, alias: _Alias, messages: list[dict[str, Any]], max_tokens: int
@@ -185,8 +200,11 @@ class LLMClient:
 
     async def _local_available(self) -> bool:
         now = time.monotonic()
-        if self._local_checked_at and now - self._local_checked_at < 60:
-            return bool(self._local_ok)
+        if self._local_checked_at:
+            age = now - self._local_checked_at
+            cache_for = _POSITIVE_CACHE_SECONDS if self._local_ok else _NEGATIVE_CACHE_SECONDS
+            if age < cache_for:
+                return bool(self._local_ok)
         self._local_checked_at = now
         try:
             async with httpx.AsyncClient(

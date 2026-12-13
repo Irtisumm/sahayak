@@ -6,12 +6,13 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from itertools import count
 
+import pytest
 from sqlalchemy import func, select
 
 from apps.worker import handlers
 from core.db.models import Conversation, Event, Message, Outbox, Setting, User
 from core.memory.short_term import load_recent
-from core.models.llm_router import LLMClient
+from core.models.llm_router import LLMClient, LLMUnavailable
 from tests.conftest import SpyingQueue, bootstrap_owner
 
 
@@ -135,7 +136,8 @@ async def test_short_term_memory_limit_and_reset(fake_deps) -> None:
         assert [m["content"] for m in recent_after] == ["m3", "m4"]
 
 
-async def test_llm_falls_back_to_fake_when_local_unavailable(settings) -> None:
+async def test_live_mode_raises_llm_unavailable_not_fake(settings) -> None:
+    """Live (auto) mode must NEVER return the ``[fake]`` echo to a user."""
     overridden = settings.model_copy(
         update={"llm_mode": "auto", "llm_model_cloud": None, "openrouter_api_key": ""}
     )
@@ -144,13 +146,10 @@ async def test_llm_falls_back_to_fake_when_local_unavailable(settings) -> None:
     async def _false() -> bool:
         return False
 
-    # Deterministic: force the "local unavailable" branch without touching the
-    # network, so this never attempts a real (slow) Ollama model load.
     client._local_available = _false  # type: ignore[method-assign]
 
-    result = await client.complete("fast", [{"role": "user", "content": "হ্যালো"}])
-    assert result.model == "fake"
-    assert "[fake]" in result.text
+    with pytest.raises(LLMUnavailable):
+        await client.complete("fast", [{"role": "user", "content": "হ্যালো"}])
 
 
 async def test_process_event_rejects_non_uuid(fake_deps) -> None:

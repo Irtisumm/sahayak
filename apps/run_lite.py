@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import structlog
-from sqlalchemy import Connection, inspect
+from sqlalchemy import Connection, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.telegram_poller import run_poller
@@ -77,12 +78,11 @@ def release_single_instance_lock(lock_file: Path | None) -> None:
 
 
 async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None:
-    """Create tables, rebuilding the disposable Lite DB if the schema is outdated.
+    """Create/upgrade tables for LITE MODE.
 
-    ``create_all`` only creates missing tables; it never ALTERs existing ones, so
-    a Lite DB created before a column was added (e.g. ``outbox.locked_until``)
-    would otherwise crash the dispatcher. Lite data is ephemeral, so a rebuild is
-    the pragmatic fix — use Alembic (Docker/Postgres) for durable upgrades.
+    ``create_all`` creates missing tables but never ALTERs existing ones, so a
+    Lite DB from an older step is upgraded in place: the outbox rebuilding fix
+    plus a lightweight column drift migration for ``user_prefs`` provenance.
     """
     async with factory() as session:
         conn = await session.connection()
@@ -96,11 +96,34 @@ async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None
 
         outdated = await conn.run_sync(_outbox_missing_locked_until)
 
+        def _add_prefs_provenance(sync_conn: Connection) -> list[str]:
+            insp = inspect(sync_conn)
+            if not insp.has_table("user_prefs"):
+                return []
+            existing = {c["name"] for c in insp.get_columns("user_prefs")}
+            return [col for col in ("source_text", "confidence") if col not in existing]
+
+        missing_cols = await conn.run_sync(_add_prefs_provenance)
+
     if outdated:
         log.warning("lite.schema_rebuild", reason="outbox.locked_until missing; rebuilding")
         engine = factory.kw["bind"]
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
+    else:
+        for col in missing_cols:
+            log.warning("lite.schema_migrate", column=f"user_prefs.{col}")
+
+            def _add_column(column_name: str = col) -> Callable[[Connection], None]:
+                def _runner(c: Connection) -> None:
+                    c.execute(text(f"ALTER TABLE user_prefs ADD COLUMN {column_name} TEXT"))
+
+                return _runner
+
+            async with factory() as session:
+                conn = await session.connection()
+                await conn.run_sync(_add_column())
+                await session.commit()
     await create_all(factory)
 
 

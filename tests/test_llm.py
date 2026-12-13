@@ -7,8 +7,9 @@ from collections.abc import Callable
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
-from core.models.llm_router import LLMClient, _from_response, _strip_thinking
+from core.models.llm_router import LLMClient, LLMUnavailable, _from_response, _strip_thinking
 
 
 def test_strip_thinking_removes_block_and_trailing_newline() -> None:
@@ -48,7 +49,10 @@ def test_from_response_strips_thinking_blocks() -> None:
     assert (input_tokens, output_tokens) == (17, 9)
 
 
-async def test_dispatch_records_last_error_and_falls_back_to_fake(settings, monkeypatch) -> None:
+async def test_live_failure_raises_unavailable_and_records_last_error(
+    settings, monkeypatch
+) -> None:
+
     overridden = settings.model_copy(
         update={"llm_mode": "fake", "llm_model_cloud": None, "openrouter_api_key": ""}
     )
@@ -63,14 +67,20 @@ async def test_dispatch_records_last_error_and_falls_back_to_fake(settings, monk
     monkeypatch.setattr(client, "_local_available", _true)
     monkeypatch.setattr(client, "_retry", _boom)
 
-    result = await client.complete(
-        "fast", [{"role": "user", "content": "হ্যালো"}], mode_override="local"
-    )
+    with pytest.raises(LLMUnavailable):
+        await client.complete("fast", [{"role": "user", "content": "হ্যালো"}], mode_override="local")
 
-    assert result.model == "fake"
-    assert "[fake]" in result.text
     assert client.last_error == "kaboom"
     assert "llm.fallback" in client._warned
+
+
+async def test_explicit_fake_mode_still_returns_fake(settings) -> None:
+    """``llm_mode=fake`` remains the deterministic unit-test path."""
+    overridden = settings.model_copy(update={"llm_mode": "fake"})
+    client = LLMClient(overridden)
+    result = await client.complete("fast", [{"role": "user", "content": "হ্যালো"}])
+    assert result.model == "fake"
+    assert "[fake]" in result.text
 
 
 def _ollama_mock(handler: Callable[[int], httpx.Response], settings):

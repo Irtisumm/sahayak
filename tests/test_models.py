@@ -32,11 +32,13 @@ _EXPECTED_TABLES = {
     "settings",
     "audit_logs",
     "user_prefs",
+    "memory_chunks",
+    "procedural_skills",
 }
 
 
-def test_metadata_has_23_tables() -> None:
-    assert len(Base.metadata.tables) == 23
+def test_metadata_has_25_tables() -> None:
+    assert len(Base.metadata.tables) == 25
     assert _EXPECTED_TABLES == set(Base.metadata.tables)
 
 

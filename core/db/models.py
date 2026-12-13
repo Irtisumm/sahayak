@@ -467,6 +467,59 @@ class UserPreference(Base):
     )
     key: Mapped[str] = mapped_column(Text, nullable=False)
     value: Mapped[str] = mapped_column(Text, nullable=False)
+    # Provenance: which user message this fact came from, and how sure we are.
+    source_text: Mapped[str | None] = mapped_column(Text)
+    confidence: Mapped[float | None] = mapped_column(default=1.0)
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class MemoryChunk(Base):
+    """Longer-term episodic memory for hybrid RAG (Step 5).
+
+    Important conversation turns, user facts and notes are stored as searchable
+    chunks (keyword-scored offline retrieval — no external vector server).
+    """
+
+    __tablename__ = "memory_chunks"
+    __table_args__ = (
+        CheckConstraint(
+            "chunk_type IN ('conversation', 'fact', 'note', 'doc')",
+            name="ck_memory_chunks_type",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    chunk_type: Mapped[str] = mapped_column(Text, nullable=False, default="conversation")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    keywords: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ProceduralSkill(Base):
+    """Reusable procedural skill (Step 5): trigger → tool steps, learned from use.
+
+    Distinct from the git-versioned ``Skill`` library above — that is *what a
+    skill does when authored as code*, this is a lightweight user routine.
+    """
+
+    __tablename__ = "procedural_skills"
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE")
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    trigger_patterns: Mapped[Any] = mapped_column(_JSON, default=list)
+    steps_or_tools: Mapped[Any] = mapped_column(_JSON, default=list)
+    description: Mapped[str | None] = mapped_column(Text)
+    success_count: Mapped[int | None] = mapped_column(default=0)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
     )

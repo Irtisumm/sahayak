@@ -18,6 +18,7 @@ import tempfile
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -122,26 +123,39 @@ async def _run_weather(location: str, *, transport: httpx.AsyncBaseTransport | N
     place = to_ascii_digits(str(location)).strip()
     if not place:
         raise ValueError("লোকেশন খালি")
+    # Split the 10s tool cap: 4s for geocoding, 5s for the forecast, with one
+    # fast retry on the forecast so a transient Open-Meteo blip fails rarely.
     async with httpx.AsyncClient(timeout=_TIMEOUT, transport=transport) as client:
         geo = (
-            await client.get(_GEOCODE_URL, params={"name": place, "count": 1, "language": "bn"})
+            await client.get(
+                _GEOCODE_URL,
+                params={"name": place, "count": 1, "language": "bn"},
+                timeout=httpx.Timeout(4.0, connect=4.0),
+            )
         ).json()
         results = geo.get("results") or []
         if not results:
             return f"ত্রুটি: '{place}' নামের কোনো জায়গা খুঁজে পাইনি।"
         hit = results[0]
         lat, lon, name = hit["latitude"], hit["longitude"], hit.get("name", place)
-        forecast = (
-            await client.get(
-                _FORECAST_URL,
-                params={
-                    "latitude": lat,
-                    "longitude": lon,
-                    "current": "temperature_2m,apparent_temperature,relative_humidity_2m,"
-                    "weather_code,wind_speed_10m",
-                },
-            )
-        ).json()
+
+        forecast: dict[str, Any] = {}
+        params = {
+            "latitude": lat,
+            "longitude": lon,
+            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,"
+            "weather_code,wind_speed_10m",
+        }
+        for attempt in range(2):
+            try:
+                forecast = (
+                    await client.get(_FORECAST_URL, params=params, timeout=httpx.Timeout(5.0))
+                ).json()
+                break
+            except Exception:
+                if attempt == 0:
+                    continue
+                raise
     current = forecast.get("current") or {}
     if not current:
         raise ValueError("weather payload missing 'current'")

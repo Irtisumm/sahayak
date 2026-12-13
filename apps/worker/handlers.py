@@ -14,12 +14,20 @@ import yaml
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.bridge import (
+    _OLLAMA_DOWN_NOTICE,
+    assemble_context_block,
+    deterministic_reply,
+    render_memory_status,
+)
 from apps.memory import (
+    answer_memory_query,
+    detect_memory_query,
     extract_preferences,
-    format_preferences,
     load_preferences,
     prune_messages,
     save_preferences,
+    summarize_old_turns,
 )
 from core.agent.executor import chat_with_tools
 from core.channels.schema import UnifiedMessage
@@ -27,6 +35,7 @@ from core.db.models import Conversation, Event, Message, Outbox
 from core.db.settings import get_setting, set_setting
 from core.gateway import inbox
 from core.memory.short_term import load_recent
+from core.models.llm_router import LLMUnavailable
 from core.tools.registry import build_default_registry
 
 if TYPE_CHECKING:
@@ -45,6 +54,7 @@ _HELP = (
     "/start — পরিচয়\n"
     "/help — এই তালিকা\n"
     "/status — সিস্টেমের অবস্থা\n"
+    "/memory — আপনার প্রোফাইল, স্কিল ও মেমোরি\n"
     "/model [local|cloud|auto|fake] — LLM মোড\n"
     "/reset — কনটেক্সট রিসেট"
 )
@@ -84,8 +94,17 @@ async def process_event(deps: Deps, event_id: str) -> None:
 
             reply = await _route(deps, session, inbound, unified)
             await _enqueue_reply(session, inbound.conversation_id, unified.chat_id, reply, event.id)
-            # Keep only the most recent turns per conversation (failure-tolerant).
+            # Compress old turns into an episodic chunk, then keep only the
+            # most recent ones per conversation (all failure-tolerant).
             try:
+                conversation = await session.get(Conversation, inbound.conversation_id)
+                if conversation is not None and conversation.user_id is not None:
+                    await summarize_old_turns(
+                        session,
+                        conversation.user_id,
+                        inbound.conversation_id,
+                        recent_keep=deps.settings.memory_max_messages,
+                    )
                 await prune_messages(
                     session,
                     inbound.conversation_id,
@@ -166,34 +185,72 @@ async def _chat_reply(
 ) -> str:
     override = await get_setting(session, "llm.mode")
     conversation = await session.get(Conversation, inbound.conversation_id)
+    text = unified.text or ""
+    registry = build_default_registry()
 
-    # Learn and recall per-user preferences (failure-tolerant: see Step 4).
+    # 1. Deterministic fact extraction runs BEFORE any LLM call (even if the
+    #    model later times out, the fact is already persisted).
     prefs: dict[str, str] = {}
     user_id = conversation.user_id if conversation else None
     if user_id is not None:
         try:
-            learned = extract_preferences(unified.text or "")
+            learned = extract_preferences(text)
             if learned:
-                await save_preferences(session, user_id, learned)
+                await save_preferences(session, user_id, learned, source_text=text)
                 await session.flush()
             prefs = await load_preferences(session, user_id)
         except Exception:
             log.warning("memory.unavailable", exc_info=True)
 
+    # 2. Direct "show me my memory" intent (no LLM round-trip).
+    if "মেমোরি দেখাও" in text and user_id is not None:
+        return await render_memory_status(deps, session, user_id)
+
+    # 3. Deterministic memory recall — answered straight from SQLite (100%
+    #    accurate, and works even when Ollama is down).
+    category = detect_memory_query(text)
+    if category is not None and user_id is not None:
+        ground_truth = await answer_memory_query(
+            session, user_id, inbound.conversation_id, category
+        )
+        if ground_truth is not None:
+            return ground_truth
+
+    # 3. Assemble context: [Profile] + [RAG] + [Recent], then call the brain.
     recent = await load_recent(
         session,
         inbound.conversation_id,
         limit=deps.settings.memory_context_messages,
         context_reset_at=conversation.context_reset_at if conversation else None,
     )
+    context_block = (
+        await assemble_context_block(session, user_id, prefs, text, recent)
+        if user_id is not None
+        else ""
+    )
+
     messages = [{"role": "system", "content": render_system_prompt(deps.settings)}, *recent]
-    if prefs:
-        messages[0]["content"] += "\n\n" + format_preferences(prefs)
-    registry = build_default_registry()
+    if context_block:
+        messages[0]["content"] += "\n\n" + context_block
     messages[0]["content"] += "\n\n" + registry.protocol_prompt()
-    result = await chat_with_tools(deps.llm, registry, messages, mode_override=override)
-    await _record_usage(session, result)
-    return result.text
+
+    try:
+        result = await chat_with_tools(deps.llm, registry, messages, mode_override=override)
+        await _record_usage(session, result)
+        return result.text
+    except LLMUnavailable:
+        # 4. Safety-net: never surface the test-only FakeLLM echo to a user.
+        fallback = (
+            await deterministic_reply(
+                deps, session, user_id, inbound.conversation_id, text, registry
+            )
+            if user_id is not None
+            else None
+        )
+        if fallback:
+            log.warning("chat.deterministic_fallback", reason=deps.llm.last_error)
+            return fallback
+        return _OLLAMA_DOWN_NOTICE
 
 
 async def _handle_command(
@@ -216,6 +273,11 @@ async def _handle_command(
             conversation.context_reset_at = now_utc()
             await session.flush()
         return "নতুন করে শুরু করা হলো। আগের কথা আর মনে থাকবে না।"
+    if command == "memory":
+        conversation = await session.get(Conversation, inbound.conversation_id)
+        if conversation is not None and conversation.user_id is not None:
+            return await render_memory_status(deps, session, conversation.user_id)
+        return "এখনো কোনো মেমোরি নেই।"
     return "এই কমান্ডটি চিনি না। /help দেখুন।"
 
 
