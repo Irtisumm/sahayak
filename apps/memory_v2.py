@@ -174,13 +174,45 @@ async def ingest_turn(
 async def recall(
     session: AsyncSession, user_id: object, query: str, *, limit: int = 5
 ) -> RetrievalResult:
-    """Retrieve structured + episodic memory for a query (tombstone-filtered)."""
+    """Retrieve structured + episodic memory (tombstone + legacy-authority filtered).
+
+    The legacy ``user_prefs`` profile is AUTHORITATIVE for any key it holds: a
+    correction made while the old build was running must not be undone by a stale
+    structured row. This was a demonstrated rollback/roll-forward defect - the
+    Phase 02 retriever resurrected the pre-rollback value.
+    """
     result = await _retriever.retrieve(session, user_id, query, limit=limit * 2)
     blocked = await forgotten_keys(session, user_id)
     if blocked:
         result.items = [i for i in result.items if not (i.key and canonical_key(i.key) in blocked)]
+    legacy = await legacy_values(session, user_id)
+    if legacy:
+        result.items = [
+            i
+            for i in result.items
+            if not (
+                i.kind == "fact"
+                and i.key
+                and canonical_key(i.key) in legacy
+                and i.value != legacy[canonical_key(i.key)]
+            )
+        ]
     result.items = result.items[:limit]
     return result
+
+
+async def legacy_values(session: AsyncSession, user_id: object) -> dict[str, str]:
+    """Current legacy profile as {canonical_key: value} - the authoritative view."""
+    from core.db.models import UserPreference
+
+    rows = (
+        await session.execute(
+            select(UserPreference.key, UserPreference.value).where(
+                UserPreference.user_id == user_id
+            )
+        )
+    ).all()
+    return {canonical_key(k): v for k, v in rows if k}
 
 
 async def knowledge_block(

@@ -263,3 +263,47 @@ async def test_index_user_skips_targets_invalidated_mid_flight(tmp_path: Path) -
 
 def test_explicit_and_inferred_constants_exist() -> None:
     assert EXPLICIT_USER != INFERRED
+
+
+# ── Release-blocking defect: stale structured value after a source rollback ──
+
+
+async def test_legacy_correction_wins_over_stale_structured_value(tmp_path: Path) -> None:
+    """Demonstrated rollback/roll-forward defect.
+
+    If the OLD build corrects a key in ``user_prefs`` while Phase 02 is rolled
+    back, the stale ``memory_facts`` row must not be resurrected on roll-forward.
+    The legacy profile is authoritative for keys it holds.
+    """
+    from apps.memory_v2 import recall as vm2_recall
+    from core.db.models import UserPreference
+
+    deps = await _deps(tmp_path)
+    uid = await _uid(deps)
+    store = build_default_store()
+    async with deps.session_factory() as session:
+        await store.upsert_fact(session, uid, Fact(key="codename", value="STALE-P2"))
+        await session.commit()
+    # Simulate the OLD build correcting the legacy profile (no Phase 02 mirror).
+    async with deps.session_factory() as session:
+        session.add(UserPreference(user_id=uid, key="codename", value="NEW-LEGACY"))
+        await session.commit()
+    async with deps.session_factory() as session:
+        result = await vm2_recall(session, uid, "what is my codename?")
+    values = [i.value for i in result.items]
+    assert "STALE-P2" not in values, values
+
+
+async def test_legacy_authority_does_not_hide_phase02_only_keys(tmp_path: Path) -> None:
+    """A key the legacy profile does NOT hold is still served by Phase 02."""
+    from apps.memory_v2 import recall as vm2_recall
+
+    deps = await _deps(tmp_path)
+    uid = await _uid(deps)
+    store = build_default_store()
+    async with deps.session_factory() as session:
+        await store.upsert_fact(session, uid, Fact(key="project", value="ORION-P2"))
+        await session.commit()
+    async with deps.session_factory() as session:
+        result = await vm2_recall(session, uid, "what is my project?")
+    assert any(i.value == "ORION-P2" for i in result.items)
