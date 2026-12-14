@@ -18,6 +18,14 @@ _ENABLED_TOOLS: frozenset[str] = frozenset(
         "get_weather",
         "web_search",
         "calculator",
+        # Sandboxed productivity tools (apps/productivity.py): every filesystem
+        # operation is confined to the sandbox directory; write tools are
+        # risk="medium" and still run only through run_sandboxed.
+        "generate_markdown",
+        "generate_csv",
+        "list_sandbox_files",
+        "read_sandbox_file",
+        "write_sandbox_file",
     }
 )
 

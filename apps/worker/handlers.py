@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 import uuid
@@ -428,6 +429,22 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
     fast = await deterministic_tool_answer(text, registry)
     if fast is not None:
         return fast
+
+    # Hermes integration (owner-approved): when the bridge is configured,
+    # route the smart path through Hermes → bridge → Token Harbor.
+    # Falls open to the existing chat_with_tools path on any failure.
+    bridge_configured = bool(os.environ.get("SAHAYAK_BRIDGE_TOKEN"))
+    if bridge_configured:
+        try:
+            from apps.hermes_integration import HermesBridgeConfig, HermesIntegration
+
+            hi = HermesIntegration(deps, HermesBridgeConfig.from_env())
+            hermes_reply = await hi.smart_reply(text)
+            if hermes_reply:
+                return hermes_reply
+        except Exception:
+            log.warning("hermes.integration_failed", exc_info=True)
+        # Fall through to chat_with_tools if Hermes fails or returns empty
 
     messages = [{"role": "system", "content": render_system_prompt(deps.settings)}, *recent]
     if context_block:
