@@ -23,6 +23,12 @@ build/
 # runtime artifacts
 data/
 workspace/
+logs/
+var/
+backups/
+*.log
+benchmarks/hermes/*budget*.json
+benchmarks/hermes/*budget*.lock
 
 .idea/
 .vscode/

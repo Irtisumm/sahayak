@@ -1,0 +1,31 @@
+# Extended acceptance worker image dependencies — exact pins only.
+#
+# Installed into /opt/hermes/.venv on top of hermes-worker:zk4417 (the base image
+# is left untouched). Keep every pin exact so the acceptance image is reproducible.
+#
+# PDF + Excel generation (acceptance tasks 3 and 4):
+fpdf2==2.9.0
+openpyxl==3.1.5
+et-xmlfile==2.0.0
+fonttools==4.69.1
+# Native Hermes pdf skill: create with ReportLab and verify/read with pypdf +
+# pdfplumber. Versions match the pinned Hermes documents/documents-pdf extras.
+reportlab==5.1.0
+pypdf==6.21.4
+pdfplumber==0.11.10
+pdfminer-six==20260107
+pypdfium2==5.14.0
+charset-normalizer==3.5.2
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.11
+# Pillow 13.0.0 is already in the base hermes venv; re-pinning documents the
+# exact version fpdf2 resolves against.
+pillow==13.0.0
+# In-container test execution for the multi-step coding task (task 5):
+pytest==9.2.0
+iniconfig==2.3.1
+pluggy==1.7.0
+pygments==2.21.0
+# Already present in the base venv; pinned so pytest's packaging>=24 is exact.
+packaging==26.3

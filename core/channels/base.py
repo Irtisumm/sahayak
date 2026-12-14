@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 
 from core.channels.schema import OutgoingMessage, UnifiedMessage
@@ -22,6 +23,10 @@ class ChannelAdapter(ABC):
     @abstractmethod
     async def send(self, chat_id: str, reply: OutgoingMessage) -> str:
         """Send a message; return the platform message id."""
+
+    async def send_document(self, chat_id: str, path: Path, *, caption: str | None = None) -> str:
+        """Send a local document; return the platform message id when supported."""
+        raise NotImplementedError(f"{self.name} does not support document delivery")
 
     @abstractmethod
     async def edit(self, chat_id: str, message_id: str, reply: OutgoingMessage) -> None:

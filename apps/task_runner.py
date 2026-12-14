@@ -8,7 +8,7 @@ it asynchronously through the SAME reply pipeline a normal chat turn uses
       -> in-memory TaskRecord (pending -> running -> completed/failed/cancelled)
       -> progress updates: caller callback + durable Outbox -> Telegram message
       -> handlers._chat_reply(deps, inbound, UnifiedMessage)   # no inference in fake mode
-      -> artifacts rendered as Telegram messages through the outbox
+      -> file artifacts delivered as Telegram documents through the outbox
       -> final reply stored as an outbound Message + Outbox row
       -> failures: honest error message via outbox, status = failed
       -> cancellation: task cancelled, cancellation notice via outbox
@@ -18,17 +18,20 @@ user-visible update is first written as an ``Outbox`` row, then dispatched with
 the existing claim-based dispatcher. Progress/artifact messages are not written
 into conversation history; the final reply is, because it is an assistant turn.
 
-Live Telegram wiring is intentionally NOT included here (this module is added
-alongside the existing pipeline without modifying it). See the report for the
-small set of hooks that remain: routing a task command/callback to
-``submit``/``cancel``, registering a queue job in LITE/worker mode, and
-eventually replacing text-path artifacts with a document upload capability.
+Live Telegram task-command routing is intentionally NOT included here (this
+module is added alongside the existing pipeline without modifying it). Routing
+a task command/callback to ``submit``/``cancel`` and registering a queue job in
+LITE/worker mode remain integration hooks; artifact documents use the existing
+outbox dispatcher.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import shutil
+import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -93,7 +96,7 @@ class Artifact:
     def from_path(
         cls, path: str | Path, *, name: str | None = None, caption: str | None = None
     ) -> Artifact:
-        """An artifact backed by a local file; delivered as a path message."""
+        """An artifact backed by a local file or directory, sent as a document."""
         resolved = Path(path)
         return cls(name=name or resolved.name, path=resolved, caption=caption)
 
@@ -120,6 +123,27 @@ class Artifact:
             return "\n".join(lines)
         lines.append(self.content if self.content is not None else "")
         return "\n".join(lines)
+
+
+def _zip_directory(directory: Path) -> Path:
+    """Zip a directory into the temp folder using a stable, collision-resistant name."""
+    digest = hashlib.sha256(str(directory).encode("utf-8")).hexdigest()[:16]
+    label = directory.name[:64].rstrip(". ") or "artifact"
+    archive = Path(tempfile.gettempdir()).resolve() / f"sahayak-{label}-{digest}.zip"
+    shutil.make_archive(str(archive.with_suffix("")), "zip", root_dir=directory)
+    return archive
+
+
+def _document_path(artifact: Artifact) -> Path:
+    """Resolve a path artifact, archiving directories before outbox enqueue."""
+    if artifact.path is None:  # pragma: no cover - guarded by the caller
+        raise ValueError("document artifact requires a path")
+    source = artifact.path.expanduser().resolve(strict=True)
+    if source.is_dir():
+        return _zip_directory(source)
+    if not source.is_file():
+        raise ValueError(f"artifact path is not a file: {source}")
+    return source
 
 
 @dataclass(slots=True)
@@ -433,7 +457,18 @@ class TaskRunner:
     async def _deliver_artifacts(self, record: TaskRecord) -> None:
         for index, artifact in enumerate(record.artifacts):
             self._check_cancelled(record)
-            await self._deliver_text(record, artifact.render(), kind=f"artifact:{index}")
+            kind = f"artifact:{index}"
+            if artifact.path is not None:
+                path = await asyncio.to_thread(_document_path, artifact)
+                await self._deliver_document(
+                    record,
+                    path,
+                    caption=artifact.caption or artifact.name,
+                    kind=kind,
+                )
+            else:
+                # Text-only artifacts have no file to upload; retain their existing message.
+                await self._deliver_text(record, artifact.render(), kind=kind)
 
     async def _deliver_result(
         self, record: TaskRecord, reply: str, conversation_id: uuid.UUID
@@ -446,6 +481,21 @@ class TaskRunner:
             store_history=True,
         )
 
+    async def _deliver_document(
+        self,
+        record: TaskRecord,
+        path: Path,
+        *,
+        caption: str | None,
+        kind: str,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "type": "document",
+            "path": str(path),
+            "caption": caption,
+        }
+        await self._deliver_payload(record, payload, kind=kind)
+
     async def _deliver_text(
         self,
         record: TaskRecord,
@@ -455,9 +505,20 @@ class TaskRunner:
         conversation_id: uuid.UUID | None = None,
         store_history: bool = False,
     ) -> None:
-        payload: dict[str, Any] = {"text": text}
+        history = (conversation_id, text) if store_history and conversation_id is not None else None
+        await self._deliver_payload(record, {"text": text}, kind=kind, history=history)
+
+    async def _deliver_payload(
+        self,
+        record: TaskRecord,
+        payload: dict[str, Any],
+        *,
+        kind: str,
+        history: tuple[uuid.UUID, str] | None = None,
+    ) -> None:
         async with self.deps.session_factory() as session:
-            if store_history and conversation_id is not None:
+            if history is not None:
+                conversation_id, text = history
                 outbound = await inbox.insert_outbound_message(session, conversation_id, text, None)
                 payload["_message_id"] = outbound.id
             session.add(

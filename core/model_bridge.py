@@ -133,7 +133,7 @@ def handle_chat(
         + (len(json.dumps(tools)) // 3 if tools else 0),
     )
     try:
-        config.budget.reserve(
+        reservation = config.budget.reserve(
             route.upstream_model,
             est_input_tokens=est_input,
             max_output_tokens=max_tokens,
@@ -153,7 +153,18 @@ def handle_chat(
     actual_input = int(usage.get("prompt_tokens", 0) or 0)
     if actual_input:
         config.budget.reconcile_input(
-            route.upstream_model, reserved_input=est_input, actual_input=actual_input
+            route.upstream_model,
+            reserved_input=est_input,
+            actual_input=actual_input,
+            reservation_id=reservation.reservation_id,
+        )
+    actual_output = int(usage.get("completion_tokens", 0) or 0)
+    if actual_output > 0:
+        config.budget.reconcile_output(
+            route.upstream_model,
+            reserved_output=reservation.output_tokens,
+            actual_output=actual_output,
+            reservation_id=reservation.reservation_id,
         )
 
     return {
@@ -337,6 +348,14 @@ class BridgeServer:
                     return
                 auth = self.headers.get("Authorization", "")
                 if not _token_ok(config.token, auth.removeprefix("Bearer ").strip()):
+                    # Consume a bounded body before closing; unread POST data can
+                    # make Windows reset the connection before the 401 is read.
+                    try:
+                        rejected_length = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        rejected_length = 0
+                    if 0 < rejected_length <= MAX_REQUEST_BYTES:
+                        self.rfile.read(rejected_length)
                     self._send(401, {"error": {"message": "unauthorized"}})
                     return
                 length = int(self.headers.get("Content-Length") or 0)

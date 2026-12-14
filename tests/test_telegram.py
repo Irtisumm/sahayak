@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from apps import deliver_artifact
 from core.channels.schema import OutgoingMessage, parse_command
 from core.channels.telegram import TelegramAPIError, split_text
 
@@ -77,6 +78,29 @@ async def test_send_splits_long_messages(mock) -> None:
 async def test_send_returns_message_id(mock) -> None:
     message_id = await mock.adapter.send("1", OutgoingMessage(text="hi"))
     assert message_id.isdigit()
+    assert mock.sent_documents == []
+
+
+async def test_send_document_uses_multipart_document_field(mock, tmp_path: Path) -> None:
+    path = tmp_path / "report.pdf"
+    content = b"%PDF-1.4\nmock report\n%%EOF"
+    path.write_bytes(content)
+
+    message_id = await mock.adapter.send_document("12345", path, caption="Quarterly report")
+
+    assert message_id.isdigit()
+    assert mock.sent == []
+    assert len(mock.sent_documents) == 1
+    request = mock.sent_documents[0]
+    assert request["content_type"].startswith("multipart/form-data; boundary=")
+    body = request["body"]
+    assert b'name="chat_id"' in body
+    assert b"\r\n\r\n12345\r\n" in body
+    assert b'name="caption"' in body
+    assert b"\r\n\r\nQuarterly report\r\n" in body
+    assert b'name="document"; filename="report.pdf"' in body
+    assert b"Content-Type: application/pdf" in body
+    assert content in body
 
 
 async def test_429_is_retryable_with_retry_after(mock) -> None:
@@ -100,3 +124,56 @@ async def test_403_is_non_retryable(mock) -> None:
     from tests.conftest import TOKEN
 
     assert TOKEN not in str(excinfo.value)
+
+
+def test_deliver_artifact_cli_reads_dotenv_without_printing_credentials(
+    monkeypatch, capsys, tmp_path: Path
+) -> None:
+    token = "cli-secret-token"
+    chat_id = "cli-secret-chat-id"
+    env_file = tmp_path / "production.env"
+    env_file.write_text(
+        f"TELEGRAM_BOT_TOKEN={token}\nOWNER_TELEGRAM_ID={chat_id}\n",
+        encoding="utf-8",
+    )
+    path = tmp_path / "artifact.pdf"
+    path.write_bytes(b"mock artifact")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("OWNER_TELEGRAM_ID", raising=False)
+    calls: dict[str, object] = {}
+
+    class FakeAdapter:
+        def __init__(self, received_token: str, api_base: str) -> None:
+            calls["token"] = received_token
+            calls["api_base"] = api_base
+
+        async def send_document(
+            self, received_chat_id: str, received_path: Path, *, caption: str | None = None
+        ) -> str:
+            calls["chat_id"] = received_chat_id
+            calls["path"] = received_path
+            calls["caption"] = caption
+            return "2001"
+
+        async def aclose(self) -> None:
+            calls["closed"] = True
+
+    monkeypatch.setattr(deliver_artifact, "TelegramAdapter", FakeAdapter)
+
+    exit_code = deliver_artifact.main([str(path), "--caption", "Demo", "--env-file", str(env_file)])
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert exit_code == 0
+    assert token not in output
+    assert chat_id not in output
+    assert f"present (length {len(token)})" in output
+    assert f"present (length {len(chat_id)})" in output
+    assert calls == {
+        "token": token,
+        "api_base": "https://api.telegram.org",
+        "chat_id": chat_id,
+        "path": path.resolve(),
+        "caption": "Demo",
+        "closed": True,
+    }

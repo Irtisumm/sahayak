@@ -7,6 +7,8 @@ mocked Telegram transport — no real inference, no network, no production state
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -144,7 +146,9 @@ async def test_progress_updates_reach_callback_and_outbox(fake_deps, mock) -> No
     assert sent[2] == record.result
 
 
-async def test_artifacts_delivered_as_telegram_messages(fake_deps, mock, tmp_path: Path) -> None:
+async def test_artifacts_delivered_as_documents_and_messages(
+    fake_deps, mock, tmp_path: Path
+) -> None:
     deps = fake_deps
     await bootstrap_owner(deps)
     report_path = tmp_path / "report.txt"
@@ -159,19 +163,65 @@ async def test_artifacts_delivered_as_telegram_messages(fake_deps, mock, tmp_pat
 
     assert result.status == "completed"
     assert len(result.artifacts) == 2
+    assert len(mock.sent_documents) == 1
+    body = mock.sent_documents[0]["body"]
+    assert b'name="document"; filename="report.txt"' in body
+    assert b"weekly numbers" in body
     sent = _sent_texts(mock)
-    path_message = next(text for text in sent if str(report_path) in text)
+    assert all(str(report_path) not in text for text in sent)
     content_message = next(text for text in sent if "summary.txt" in text)
-    assert "report.txt" in path_message
-    assert "Size:" in path_message
     assert "line one\nline two" in content_message
     assert result.result is not None
     assert sent[-1] == result.result
-    assert sent.index(path_message) < sent.index(content_message) < sent.index(result.result)
+    assert sent.index(content_message) < sent.index(result.result)
 
     rows = await _outbox_rows(deps)
     assert all(row.status == "sent" for row in rows)
-    assert len(rows) == 5  # 2 progress + 2 artifacts + final reply
+    assert len(rows) == 5  # 2 progress + 2 artifacts + final text summary
+    document = rows[2].payload
+    assert document == {
+        "type": "document",
+        "path": str(report_path.resolve()),
+        "caption": "report.txt",
+    }
+    assert rows[4].payload["text"] == result.result
+
+
+async def test_directory_artifact_is_zipped_with_deterministic_temp_name(
+    fake_deps, mock, tmp_path: Path
+) -> None:
+    deps = fake_deps
+    await bootstrap_owner(deps)
+    directory = tmp_path / "portfolio"
+    (directory / "assets").mkdir(parents=True)
+    (directory / "index.html").write_text("<h1>Portfolio</h1>", encoding="utf-8")
+    (directory / "assets" / "site.css").write_text("body { color: navy; }", encoding="utf-8")
+    source = directory.resolve()
+    runner = TaskRunner(deps)
+
+    result = await runner.run(
+        "Build the portfolio",
+        chat_id=OWNER_ID,
+        artifacts=[Artifact.from_path(directory, caption="Website archive")],
+    )
+
+    assert result.status == "completed"
+    rows = await _outbox_rows(deps)
+    documents = [row.payload for row in rows if row.payload.get("type") == "document"]
+    assert len(documents) == 1
+    archive = Path(documents[0]["path"])
+    digest = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:16]
+    assert archive.is_absolute()
+    assert archive.name == f"sahayak-portfolio-{digest}.zip"
+    assert documents[0]["caption"] == "Website archive"
+    with zipfile.ZipFile(archive) as zipped:
+        filenames = {name for name in zipped.namelist() if not name.endswith("/")}
+        assert filenames == {"index.html", "assets/site.css"}
+        assert zipped.read("index.html") == b"<h1>Portfolio</h1>"
+    await asyncio.to_thread(archive.unlink)
+    assert len(mock.sent_documents) == 1
+    assert result.result is not None
+    assert _sent_texts(mock)[-1] == result.result
 
 
 async def test_missing_artifact_fails_task_honestly(fake_deps, mock, tmp_path: Path) -> None:

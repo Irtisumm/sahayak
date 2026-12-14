@@ -6,7 +6,10 @@ is never logged.
 
 from __future__ import annotations
 
+import asyncio
+import mimetypes
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -24,6 +27,8 @@ from core.channels.schema import (
 log = structlog.get_logger("core.channels.telegram")
 
 _MAX_MESSAGE_LEN = 4096
+# Telegram Bot API sendDocument accepts uploads up to 50 MB per bot.
+_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 
 
 class TelegramAPIError(Exception):
@@ -60,6 +65,20 @@ def split_text(text: str, limit: int = _MAX_MESSAGE_LEN) -> list[str]:
         chunks.append(text[start:end])
         start = end
     return chunks
+
+
+def _read_document(path: Path) -> tuple[str, bytes, str]:
+    """Validate and read one upload off the event loop."""
+    if not path.is_absolute():
+        raise ValueError("document path must be absolute")
+    resolved = path.expanduser().resolve(strict=True)
+    if not resolved.is_file():
+        raise ValueError("document path is not a file")
+    if resolved.stat().st_size > _MAX_DOCUMENT_BYTES:
+        raise ValueError("document exceeds Telegram's 50 MB upload limit")
+    mime_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+    # The 50 MB cap keeps an in-memory multipart body reasonable; no streaming needed.
+    return resolved.name, resolved.read_bytes(), mime_type
 
 
 class TelegramAdapter(ChannelAdapter):
@@ -201,6 +220,17 @@ class TelegramAdapter(ChannelAdapter):
             message_id = await self._call("sendMessage", payload)
             sent_ids.append(message_id)
         return sent_ids[0]
+
+    async def send_document(self, chat_id: str, path: Path, *, caption: str | None = None) -> str:
+        """Upload one local file with Telegram's multipart ``sendDocument`` API."""
+        filename, content, mime_type = await asyncio.to_thread(_read_document, path)
+        data = {"chat_id": chat_id}
+        if caption is not None:
+            data["caption"] = caption
+        files = {"document": (filename, content, mime_type)}
+        response = await self._client_for().post(self._path("sendDocument"), data=data, files=files)
+        body = self._handle("sendDocument", response)
+        return str((body.get("result") or {}).get("message_id", ""))
 
     async def edit(self, chat_id: str, message_id: str, reply: OutgoingMessage) -> None:
         data: dict[str, Any] = {

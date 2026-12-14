@@ -18,6 +18,12 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.agent_tasks import (
+    TASK_ACK,
+    AgentTaskAcknowledgement,
+    agent_task_enabled,
+    schedule_agent_task,
+)
 from apps.bridge import (
     _OLLAMA_DOWN_NOTICE,
     assemble_context_block,
@@ -86,8 +92,45 @@ _HELP = (
     "/status — সিস্টেমের অবস্থা\n"
     "/memory — আপনার প্রোফাইল, স্কিল ও মেমোরি\n"
     "/model [local|cloud|auto|fake] — LLM মোড\n"
+    "/task <text> — ফাইল, কোড বা গবেষণার কাজ চালান\n"
     "/reset — কনটেক্সট রিসেট"
 )
+_TASK_USAGE = "ব্যবহার: /task <text>"
+_TASK_DISABLED_REPLY = "ফাইল তৈরির এজেন্ট কাজ এখন সক্রিয় নয়।"
+_TASK_ACTIONS = ("বানাও", "তৈরি কর", "build", "create", "গবেষণা", "research")
+_TASK_DELIVERABLES = (
+    "পিডিএফ",
+    "pdf",
+    "এক্সেল",
+    "excel",
+    "স্প্রেডশিট",
+    "spreadsheet",
+    "ওয়েবসাইট",
+    "website",
+    "কোড",
+    "code",
+    "রিপোর্ট",
+    "report",
+    "ফাইল",
+    "file",
+    "ডকুমেন্ট",
+    "document",
+)
+
+
+def _contains_keyword(text: str, keyword: str) -> bool:
+    if keyword.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", text) is not None
+    return keyword in text
+
+
+def _task_intent(text: str) -> bool:
+    """Require both an execution action and a file-like deliverable."""
+
+    folded = text.casefold()
+    return any(_contains_keyword(folded, word) for word in _TASK_ACTIONS) and any(
+        _contains_keyword(folded, word) for word in _TASK_DELIVERABLES
+    )
 
 
 def now_utc() -> datetime:
@@ -185,7 +228,8 @@ async def process_event(deps: Deps, event_id: str) -> None:
                     await session.rollback()
                     log.warning("process_event.claim_expired", event_id=event_id)
                     return
-                await _enqueue_reply(session, conversation_id, unified.chat_id, reply, uid)
+                if not isinstance(reply, AgentTaskAcknowledgement):
+                    await _enqueue_reply(session, conversation_id, unified.chat_id, reply, uid)
                 try:
                     conversation = await session.get(Conversation, conversation_id)
                     if conversation is not None and conversation.user_id is not None:
@@ -430,6 +474,12 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
     if fast is not None:
         return fast
 
+    # File-producing agent tasks run in the background so polling can continue.
+    # Disabled or non-matching requests retain the existing Hermes/chat fallthrough.
+    if _task_intent(text) and agent_task_enabled(deps):
+        schedule_agent_task(deps, unified.chat_id, text)
+        return AgentTaskAcknowledgement(TASK_ACK)
+
     # Hermes integration (owner-approved): when the bridge is configured,
     # route the smart path through Hermes → bridge → Token Harbor.
     # Falls open to the existing chat_with_tools path on any failure.
@@ -544,6 +594,14 @@ async def _handle_command(
         return f"স্বাগতম! আমি সহায়ক — {deps.settings.owner_name}-এর ব্যক্তিগত AI সহকারী। এখন কথা বলতে পারেন; /help দেখুন।"
     if command == "help":
         return _HELP
+    if command == "task":
+        task_text = " ".join(args).strip()
+        if not task_text:
+            return _TASK_USAGE
+        if not agent_task_enabled(deps):
+            return _TASK_DISABLED_REPLY
+        schedule_agent_task(deps, unified.chat_id, task_text)
+        return AgentTaskAcknowledgement(TASK_ACK)
     if command == "status":
         return await _status(deps, session)
     if command == "model":

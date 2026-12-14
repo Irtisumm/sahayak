@@ -64,6 +64,8 @@ services:
       POSTGRES_USER: sahayak
       POSTGRES_PASSWORD: sahayak
       POSTGRES_DB: sahayak
+    ports:
+      - "127.0.0.1:5432:5432" # host-side migrations/tests (Step-02b report §H1)
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

@@ -29,7 +29,15 @@ from core.model_bridge import (  # noqa: E402
     make_litellm_completer,
 )
 
-LEDGER = WT / "benchmarks" / "hermes" / "sprint_budget_v6.json"
+# Fixed acceptance ledgers remain untouched as audit evidence. Normal operation
+# uses this separately activated rolling authorization; the launcher never mints
+# or renews it and the activation marker binds every cap below.
+DAILY_WINDOW_SECONDS = 86_400.0
+DAILY_MAX_REQUESTS = 200
+DAILY_MAX_INPUT = 4_000_000
+DAILY_MAX_OUTPUT = 200_000
+DAILY_MAX_COST = 0.10
+LEDGER = WT / "benchmarks" / "hermes" / "daily_budget.json"
 
 
 class _Recorder:
@@ -46,6 +54,31 @@ class _Recorder:
 
 
 def main() -> int:
+    ledger = LEDGER
+    configured_ledger = os.environ.get("SAHAYAK_BRIDGE_LEDGER", "").strip()
+    if configured_ledger:
+        candidate = Path(configured_ledger).expanduser()
+        if not candidate.is_absolute() or candidate.suffix.lower() != ".json":
+            print("REFUSED: SAHAYAK_BRIDGE_LEDGER must be an absolute JSON path", flush=True)
+            return 2
+        ledger = candidate.resolve()
+    marker = ledger.with_suffix(".auth.json")
+    # These checks deliberately precede RequestBudget construction. Together
+    # with expected_auth_id they make activation/recreation impossible even if
+    # the ledger disappears during startup.
+    if not ledger.is_file() or not marker.is_file():
+        print(f"STOP: authorization ledger or marker missing ({ledger}); refusing", flush=True)
+        return 2
+    try:
+        marker_data = json.loads(marker.read_text(encoding="utf-8"))
+        expected_auth_id = str(marker_data.get("auth_id") or "")
+    except (json.JSONDecodeError, OSError, AttributeError):
+        print("STOP: authorization marker is unreadable; refusing", flush=True)
+        return 2
+    if not expected_auth_id:
+        print("STOP: authorization marker has no auth_id; refusing", flush=True)
+        return 2
+
     key = resolve("TOKEN_HARBOR_API_KEY")
     if not key:
         print("REFUSED: TOKEN_HARBOR_API_KEY absent", flush=True)
@@ -58,26 +91,28 @@ def main() -> int:
         return 2
 
     budget = RequestBudget(
-        max_requests=15,
-        max_input_tokens=140_000,
-        max_output_tokens=8_000,
-        max_cost_usd=0.006,
-        deadline_seconds=3_600.0,
+        max_requests=DAILY_MAX_REQUESTS,
+        max_input_tokens=DAILY_MAX_INPUT,
+        max_output_tokens=DAILY_MAX_OUTPUT,
+        max_cost_usd=DAILY_MAX_COST,
+        deadline_seconds=DAILY_WINDOW_SECONDS,
+        rolling_window_seconds=DAILY_WINDOW_SECONDS,
         prices={"qwen3.7-flash": Price(0.03, 0.13)},
-        state_path=LEDGER,
+        state_path=ledger,
+        expected_auth_id=expected_auth_id,
     )
-    if budget.expired:
-        print(f"STOP: authorization expired ({LEDGER})", flush=True)
+    if budget.exhausted or budget.remaining_requests <= 0:
+        print(f"STOP: rolling authorization currently exhausted ({ledger})", flush=True)
         return 1
-    if not LEDGER.exists():
-        budget._persist()  # record activation before any transmission
-    print(f"bridge up: requests={budget.used_requests}/15", flush=True)
+    print(f"bridge up: rolling requests={budget.used_requests}/{DAILY_MAX_REQUESTS}", flush=True)
 
     recorder = _Recorder()
-    # Thinking models (qwen3.7-flash) burn output tokens on reasoning; a 512
-    # cap truncates them to empty completions (observed). Default raised and
-    # configurable for future runs.
-    max_out = int(os.environ.get("SAHAYAK_BRIDGE_MAX_OUTPUT", "2048"))
+    # Thinking models burn output tokens on reasoning, and native document
+    # skills can emit sizeable tool arguments. A 2048-token response cap was
+    # observed cutting a PDF action off mid-JSON; keep the rolling daily output
+    # cap unchanged while allowing one complete native-skill action.
+    max_out = int(os.environ.get("SAHAYAK_BRIDGE_MAX_OUTPUT", "8192"))
+    print(f"bridge inference: per-response output cap={max_out}", flush=True)
     config = BridgeConfig(
         token=token,
         port=8791,
@@ -85,17 +120,16 @@ def main() -> int:
         budget=budget,
     )
     server = BridgeHTTPServer(
-        (config.host, config.port), BridgeServer(config, recorder).make_handler()
+        (config.host, config.port),
+        BridgeServer(config, recorder, expected_auth_id=expected_auth_id).make_handler(),
     )
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     try:
         while True:
-            time.sleep(5)
-            state = json.loads(LEDGER.read_text(encoding="utf-8"))
-            if state.get("used_requests", 0) >= 15:
-                print("budget exhausted; stopping bridge", flush=True)
-                break
+            # Reservations fail closed at the active-window caps. Do not stop the
+            # standing bridge: capacity returns as old usage ages past 24 hours.
+            time.sleep(30)
     except KeyboardInterrupt:
         pass
     finally:

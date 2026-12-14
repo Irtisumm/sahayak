@@ -41,6 +41,7 @@ class TelegramMock:
     def __init__(self, token: str = TOKEN) -> None:
         self.token = token
         self.sent: list[dict[str, Any]] = []
+        self.sent_documents: list[dict[str, Any]] = []
         self.updates: list[dict[str, Any]] = []
         self._next_message_id = 1000
         self._overrides: dict[str, httpx.Response] = {}
@@ -62,13 +63,22 @@ class TelegramMock:
         method = request.url.path.rstrip("/").split("/")[-1]
         if method in self._overrides:
             return self._overrides[method]
-        data = json.loads(request.content) if request.content else {}
+        data = json.loads(request.content) if request.content and method != "sendDocument" else {}
         if method == "getMe":
             return _ok(
                 {"id": 1, "is_bot": True, "first_name": "Sahayak", "username": "sahayak_bot"}
             )
         if method == "sendMessage":
             self.sent.append(data)
+            self._next_message_id += 1
+            return _ok({"message_id": self._next_message_id})
+        if method == "sendDocument":
+            self.sent_documents.append(
+                {
+                    "content_type": request.headers.get("content-type", ""),
+                    "body": request.content,
+                }
+            )
             self._next_message_id += 1
             return _ok({"message_id": self._next_message_id})
         if method == "getUpdates":

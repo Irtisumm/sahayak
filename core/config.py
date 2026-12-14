@@ -129,6 +129,12 @@ class Settings(BaseSettings):
     max_task_seconds: int = Field(default=600, ge=1)
     daily_token_budget: int = Field(default=2_000_000, ge=1)
 
+    # Optional Hermes acceptance-runner integration (disabled until configured).
+    sahayak_acceptance_runner: str = ""
+    sahayak_bridge_token_file: str = ""
+    sahayak_task_results_dir: str = "data/agent-tasks"
+    sahayak_task_ledger: str = ""
+
     # Observability.
     log_level: str = "INFO"
     log_json: bool = True

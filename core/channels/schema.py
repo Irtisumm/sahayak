@@ -8,9 +8,10 @@ schema.
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 MessageType = Literal["text", "command", "callback", "photo", "document", "voice", "unsupported"]
 
@@ -55,6 +56,21 @@ class OutgoingMessage(BaseModel):
     parse_mode: str | None = None
     buttons: list[list[Button]] | None = None
     reply_to: str | None = None
+
+
+class OutgoingDocument(BaseModel):
+    """A local file queued for document delivery through a channel adapter."""
+
+    type: Literal["document"] = "document"
+    path: Path
+    caption: str | None = None
+
+    @field_validator("path")
+    @classmethod
+    def _require_absolute_path(cls, value: Path) -> Path:
+        if not value.is_absolute():
+            raise ValueError("document path must be absolute")
+        return value
 
 
 def parse_command(text: str) -> tuple[str, list[str]]:

@@ -1,0 +1,5 @@
+name: sahayak-bridge
+kind: model-provider
+version: 1.0.0
+description: Sahayak Model Bridge — loopback OpenAI-compatible endpoint fronting Sahayak's LiteLLM adapter
+author: Sahayak integration

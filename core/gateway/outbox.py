@@ -17,7 +17,7 @@ import structlog
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.channels.schema import OutgoingMessage
+from core.channels.schema import OutgoingDocument, OutgoingMessage
 from core.channels.telegram import TelegramAPIError
 from core.db.models import Message, Outbox
 
@@ -84,11 +84,17 @@ async def dispatch_outbox(deps: Deps) -> int:
     for item in claimed:
         outcome: tuple[str, str]
         try:
-            reply = OutgoingMessage.model_validate(item["payload"])
             adapter = deps.adapters.get(item["channel"] or "")
             if adapter is None:
                 outcome = ("dead", "missing adapter")
+            elif item["payload"].get("type") == "document":
+                document = OutgoingDocument.model_validate(item["payload"])
+                message_id = await adapter.send_document(
+                    item["chat_id"], document.path, caption=document.caption
+                )
+                outcome = ("sent", message_id)
             else:
+                reply = OutgoingMessage.model_validate(item["payload"])
                 message_id = await adapter.send(item["chat_id"], reply)
                 outcome = ("sent", message_id)
         except TelegramAPIError as exc:
@@ -112,7 +118,12 @@ async def dispatch_outbox(deps: Deps) -> int:
                     if outcome[0] == "retryable_error":
                         log.error("outbox.dead_after_retries", id=row.id, attempts=row.attempts)
                     else:
-                        log.exception("outbox.error", id=row.id)
+                        log.error(
+                            "outbox.error",
+                            id=row.id,
+                            attempts=row.attempts,
+                            error=outcome[1],
+                        )
                 else:
                     backoff = min(2**row.attempts, 300)
                     row.next_try_at = _now() + timedelta(seconds=backoff)
@@ -120,7 +131,12 @@ async def dispatch_outbox(deps: Deps) -> int:
                     if outcome[0] == "retryable_error":
                         log.info("outbox.retry_scheduled", id=row.id, backoff=backoff)
                     else:
-                        log.exception("outbox.error", id=row.id)
+                        log.error(
+                            "outbox.error",
+                            id=row.id,
+                            attempts=row.attempts,
+                            error=outcome[1],
+                        )
             else:  # dead
                 row.status = "dead"
                 log.error("outbox.non_retryable", id=row.id, error=outcome[1])

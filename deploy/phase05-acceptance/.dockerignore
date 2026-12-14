@@ -1,0 +1,11 @@
+# Build-context trim for the acceptance worker image.
+.dockerignore
+run_acceptance.py
+results/
+runs/
+__pycache__/
+*.pyc
+*.pyo
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/

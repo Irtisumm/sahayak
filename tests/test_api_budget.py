@@ -8,13 +8,16 @@ not about our own bookkeeping.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+import core.api_budget as api_budget
 from core.api_budget import BudgetedCompleter, BudgetExceeded, Price, RequestBudget
 from core.model_bridge import BridgeConfig, BridgeHTTPServer, BridgeServer
 
@@ -299,6 +302,36 @@ def test_corrupt_ledger_fails_closed(tmp_path: object) -> None:
     assert upstream.calls == 0
 
 
+def test_fixed_ledger_rejects_non_finite_expiry(tmp_path: Path) -> None:
+    state = tmp_path / "non-finite-expiry.json"
+    state.write_text(
+        json.dumps(
+            {
+                "used_requests": 0,
+                "used_input": 0,
+                "used_output": 0,
+                "used_cost": 0.0,
+                "created_epoch": time.time(),
+                "expires_epoch": float("inf"),
+                "auth_id": "fixed-auth",
+                "exhausted": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BudgetExceeded, match="finite expires_epoch"):
+        RequestBudget(
+            max_requests=3,
+            max_input_tokens=10_000,
+            max_output_tokens=10_000,
+            max_cost_usd=1.0,
+            deadline_seconds=60.0,
+            prices={"gpt-4o-mini": Price(0.15, 0.6)},
+            state_path=state,
+        )
+
+
 def test_two_processes_cannot_overspend(tmp_path: Path) -> None:
     """The QA reproduction: two fresh processes over ONE ledger each spend the
     full budget. After the read-inside-lock fix, total transmissions <= max."""
@@ -336,6 +369,37 @@ def test_two_processes_cannot_overspend(tmp_path: Path) -> None:
         results.append(int(out.strip().splitlines()[-1]))
     total = sum(results)
     assert total <= 3, f"two processes transmitted {total} times under a 3-request authorization"
+
+
+def test_posix_budget_lock_uses_flock_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budget = _budget(1)
+    budget.state_path = tmp_path / "posix.json"
+    calls: list[int | str] = []
+    monkeypatch.setattr(api_budget.os, "name", "posix")
+    monkeypatch.setitem(
+        sys.modules,
+        "fcntl",
+        SimpleNamespace(
+            flock=lambda _fd, operation: calls.append(operation),
+            LOCK_EX=2,
+            LOCK_UN=8,
+        ),
+    )
+
+    with budget._cross_process_lock():
+        calls.append("critical")
+    assert calls == [2, "critical", 8]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fcntl",
+        SimpleNamespace(flock=None, LOCK_EX=2, LOCK_UN=8),
+    )
+    with pytest.raises(BudgetExceeded, match="locking is unavailable"):
+        with budget._cross_process_lock():
+            pass
 
 
 def test_exhausted_flag_survives_a_restart(tmp_path: Path) -> None:
@@ -438,6 +502,159 @@ def test_sibling_budget_on_same_ledger_sees_consumption(tmp_path: Path) -> None:
         BudgetedCompleter(budget=second, upstream=_Upstream())("gpt-4o-mini", _messages(), 8)
 
 
+# ── successful-response output reconciliation ─────────────────────────────────
+
+
+def test_output_reconciliation_refunds_only_unused_allowance() -> None:
+    budget = _budget(3)
+    reservation = budget.reserve("gpt-4o-mini", est_input_tokens=100, max_output_tokens=1000)
+    before_requests = budget.used_requests
+    before_cost = budget.used_cost_usd
+
+    delta = budget.reconcile_output(
+        "gpt-4o-mini",
+        reserved_output=reservation.output_tokens,
+        actual_output=250,
+        reservation_id=reservation.reservation_id,
+    )
+
+    assert delta == -750
+    assert budget.used_requests == before_requests == 1
+    assert budget.used_output_tokens == 250
+    assert budget.used_cost_usd == pytest.approx(before_cost - 750 / 1_000_000 * 0.60)
+
+
+def test_output_reconciliation_charges_overage_and_locks_future_requests() -> None:
+    budget = RequestBudget(
+        max_requests=3,
+        max_input_tokens=10_000,
+        max_output_tokens=100,
+        max_cost_usd=1.0,
+        deadline_seconds=60.0,
+        prices={"gpt-4o-mini": Price(0.15, 0.60)},
+    )
+    reservation = budget.reserve("gpt-4o-mini", est_input_tokens=10, max_output_tokens=100)
+
+    delta = budget.reconcile_output(
+        "gpt-4o-mini",
+        reserved_output=reservation.output_tokens,
+        actual_output=101,
+        reservation_id=reservation.reservation_id,
+    )
+
+    assert delta == 1
+    assert budget.used_requests == 1
+    assert budget.used_output_tokens == 101
+    assert budget.exhausted
+    with pytest.raises(BudgetExceeded, match="authorization locked"):
+        budget.reserve("gpt-4o-mini", est_input_tokens=1, max_output_tokens=1)
+
+
+def test_fixed_output_reconciliation_requires_a_unique_reservation() -> None:
+    budget = _budget(3)
+    reservation = budget.reserve("gpt-4o-mini", est_input_tokens=100, max_output_tokens=1000)
+    assert reservation.reservation_id
+
+    budget.reconcile_output(
+        "gpt-4o-mini",
+        reserved_output=1000,
+        actual_output=250,
+        reservation_id=reservation.reservation_id,
+    )
+    with pytest.raises(BudgetExceeded, match="already reconciled"):
+        budget.reconcile_output(
+            "gpt-4o-mini",
+            reserved_output=1000,
+            actual_output=250,
+            reservation_id=reservation.reservation_id,
+        )
+    with pytest.raises(BudgetExceeded, match="requires a reservation_id"):
+        budget.reconcile_output("gpt-4o-mini", reserved_output=1000, actual_output=250)
+
+    assert budget.used_output_tokens == 250
+
+
+def test_failed_attempt_keeps_its_full_output_reservation() -> None:
+    budget = _budget(2)
+    upstream = _Upstream(fail=True)
+    completer = BudgetedCompleter(budget=budget, upstream=upstream)
+    with pytest.raises(RuntimeError):
+        completer("gpt-4o-mini", _messages(), 100)
+
+    assert upstream.calls == 1
+    assert budget.used_requests == 1
+    assert budget.used_output_tokens == 100
+
+
+def test_missing_or_zero_usage_does_not_refund_output() -> None:
+    class _NoUsage(_Upstream):
+        def __init__(self, usage: dict[str, int]) -> None:
+            super().__init__()
+            self.usage = usage
+
+        def __call__(self, model, messages, max_tokens):
+            super().__call__(model, messages, max_tokens)
+            return {"message": {"role": "assistant", "content": "ok"}, "usage": self.usage}
+
+    for usage in (
+        {},
+        {"prompt_tokens": 0, "completion_tokens": 0},
+        {"prompt_tokens": 10, "completion_tokens": 0},
+        {"prompt_tokens": 10},
+    ):
+        budget = _budget(2)
+        BudgetedCompleter(budget=budget, upstream=_NoUsage(usage))("gpt-4o-mini", _messages(), 100)
+        assert budget.used_requests == 1
+        assert budget.used_output_tokens == 100
+
+
+def test_output_reconciliation_preserves_other_process_reservations(tmp_path: Path) -> None:
+    state = tmp_path / "shared-output.json"
+    prices = {"gpt-4o-mini": Price(0.15, 0.60)}
+    first = RequestBudget(
+        max_requests=3,
+        max_input_tokens=10_000,
+        max_output_tokens=10_000,
+        max_cost_usd=1.0,
+        deadline_seconds=60.0,
+        prices=dict(prices),
+        state_path=state,
+    )
+    reservation = first.reserve("gpt-4o-mini", est_input_tokens=10, max_output_tokens=100)
+    second = RequestBudget(
+        max_requests=3,
+        max_input_tokens=10_000,
+        max_output_tokens=10_000,
+        max_cost_usd=1.0,
+        deadline_seconds=60.0,
+        prices=dict(prices),
+        state_path=state,
+        expected_auth_id=first.auth_id,
+    )
+    second.reserve("gpt-4o-mini", est_input_tokens=20, max_output_tokens=200)
+
+    first.reconcile_output(
+        "gpt-4o-mini",
+        reserved_output=reservation.output_tokens,
+        actual_output=40,
+        reservation_id=reservation.reservation_id,
+    )
+
+    reloaded = RequestBudget(
+        max_requests=3,
+        max_input_tokens=10_000,
+        max_output_tokens=10_000,
+        max_cost_usd=1.0,
+        deadline_seconds=60.0,
+        prices=dict(prices),
+        state_path=state,
+        expected_auth_id=first.auth_id,
+    )
+    assert reloaded.used_requests == 2
+    assert reloaded.used_input_tokens == 30
+    assert reloaded.used_output_tokens == 240
+
+
 # ── authorization binding + bridge startup hardening ──────────────────────────
 
 
@@ -480,6 +697,39 @@ def test_authorization_binding_mismatch_fails_closed(tmp_path: Path) -> None:
         expected_auth_id=first.auth_id,
     )
     assert matching.used_requests == 1
+
+
+def test_bound_bridge_never_recreates_a_deleted_authorization(tmp_path: Path) -> None:
+    """A bound bridge cannot recreate a ledger removed after it was loaded."""
+    state = tmp_path / "bound-existing.json"
+    prices = {"gpt-4o-mini": Price(0.15, 0.6)}
+    initial = RequestBudget(
+        max_requests=3,
+        max_input_tokens=10_000,
+        max_output_tokens=10_000,
+        max_cost_usd=1.0,
+        deadline_seconds=60.0,
+        prices=dict(prices),
+        state_path=state,
+    )
+    BudgetedCompleter(budget=initial, upstream=_Upstream())("gpt-4o-mini", _messages(), 8)
+    loaded = RequestBudget(
+        max_requests=3,
+        max_input_tokens=10_000,
+        max_output_tokens=10_000,
+        max_cost_usd=1.0,
+        deadline_seconds=60.0,
+        prices=dict(prices),
+        state_path=state,
+        expected_auth_id=initial.auth_id,
+    )
+
+    state.unlink()
+    state.with_suffix(".auth.json").unlink()
+    with pytest.raises(BudgetExceeded, match="refusing to activate or recreate"):
+        BridgeServer(BridgeConfig(token="test-token", port=0, budget=loaded), _bridge_completer)
+    assert not state.exists()
+    assert not state.with_suffix(".auth.json").exists()
 
 
 def test_authorization_swap_on_disk_refuses_reserve(tmp_path: Path) -> None:

@@ -1,0 +1,2216 @@
+#!/usr/bin/env python3
+"""Acceptance runner for the 7 owner-listed Hermes worker capabilities.
+
+For each acceptance task this runner:
+  1. launches a disposable container from the extended worker image
+     (hermes-worker:zk4417-acceptance): non-root uid 10001, HERMES_HOME on a
+     tmpfs (mode=0755,uid=10001,gid=10001), default docker bridge network with
+     host.docker.internal mapped;
+  2. runs ONE `hermes chat` session per task with:
+       --provider sahayak-bridge
+       --base-url http://host.docker.internal:8791/v1
+     stdin=DEVNULL and a wall-clock timeout. The container starts WITHOUT any
+     token env; after start the proven step runs
+     `docker exec -e X_SCOPED_TOKEN <c> /bin/sh -c 'hermes auth add ...'` with
+     the value supplied only through the docker CLI subprocess environment
+     (never argv, never printed, redacted in artifacts) and SAHAYAK_BRIDGE_TOKEN
+     absent so the credential pool gets exactly one manual api_key row;
+  3. copies produced artifacts out of the container sandbox (/workspace, on the
+     container layer so `docker cp` can read it) into a per-task results
+     subfolder, plus evidence captured from the tmpfs HERMES_HOME via
+     `docker exec tar` (for native skills / cron jobs);
+  4. writes a per-task manifest.json listing every file with path, size and
+     sha256, plus validation checks and the bridge-ledger request delta;
+  5. always removes the container (`docker rm -f`) — even on failure/timeout.
+
+Offline mode:
+  --dry-run    no docker, no model, no credential needed. Generates placeholder
+               artifacts (structurally valid PDF/XLSX, HTML/CSS/JS, etc.) and
+               runs the SAME collection + validation + manifest pipeline so the
+               plumbing is deterministically testable.
+  --build-image  build the extended worker image from this directory.
+
+Live mode (ledgered inference — needs an explicit authorization/bridge):
+  python run_acceptance.py --model sahayak-qwen37-flash
+  python run_acceptance.py --model sahayak-qwen37-flash --tasks 1,3,5 --timeout 300
+
+Generic single-task mode for the Telegram runtime:
+  python run_acceptance.py --custom-prompt "<text>" --task-slug <slug> \
+      --results-dir <dir> --token-file <file> --model sahayak-qwen37-flash [--timeout 600]
+  -> <results-dir>/<slug>/manifest.json with top-level ok/summary/artifacts/spend;
+     exit 0 iff ok.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+# --------------------------------------------------------------------------------------
+# Constants
+# --------------------------------------------------------------------------------------
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECTS_DIR = SCRIPT_DIR.parents[1]
+
+DEFAULT_CONTEXT_DIR = SCRIPT_DIR
+DEFAULT_IMAGE = "hermes-worker:zk4417-acceptance"
+BASE_IMAGE = "hermes-worker:zk4417"
+DEFAULT_BRIDGE_URL = "http://host.docker.internal:8791/v1"
+DEFAULT_MODEL = ""
+DEFAULT_TOKEN_FILE = SCRIPT_DIR.parent / "sprint" / "bridge_token_v7.txt"
+DEFAULT_LEDGER = (
+    PROJECTS_DIR / "sahayak-phase02" / "benchmarks" / "hermes" / "sprint_budget_v8.json"
+)
+DEFAULT_RESULTS_ROOT = SCRIPT_DIR / "results"
+
+DEFAULT_TIMEOUT = 420
+# A real document task can need dependency probing, generation, repair and
+# verification. At 12 turns Hermes' extra summary call is forced to exit 1 even
+# when the artifact validates; 16 remains bounded while allowing a normal final
+# response after those steps.
+DEFAULT_MAX_TURNS = 16
+DEFAULT_REASONING = "none"
+DEFAULT_TOOLSETS = "file,terminal,skills"
+DEFAULT_CRON_TOOLSETS = "file,terminal,skills,cronjob"
+
+HERMES_HOME = "/opt/data"
+ARTIFACT_ROOT = "/workspace"
+READY_MARKER = "/opt/data/.acceptance-ready"
+TMPFS_OPTION = f"{HERMES_HOME}:rw,mode=0755,uid=10001,gid=10001"
+CONTAINER_USER = "10001:10001"
+KEEPALIVE_CMD = (
+    "sh /opt/hermes-worker-entrypoint.sh --version >/dev/null 2>&1 || true; "
+    f"touch {READY_MARKER}; exec sleep infinity"
+)
+
+STARTUP_TIMEOUT = 30.0
+DOCKER_CMD_TIMEOUT = 60
+COPY_TIMEOUT = 120
+BUILD_TIMEOUT = 600
+
+SESSION_DIR_NAME = "_sessions"
+EVIDENCE_DIR_NAME = "evidence"
+MANIFEST_NAME = "manifest.json"
+SUMMARY_NAME = "summary.json"
+
+BRIDGE_TOKEN_ENV = "SAHAYAK_BRIDGE_TOKEN"
+AUTH_TOKEN_ENV = "X_SCOPED_TOKEN"
+AUTH_LABEL = "sahayak-bridge-scoped"
+SECRET_PLACEHOLDER = "<SAHAYAK_BRIDGE_TOKEN_REDACTED>"
+
+# --------------------------------------------------------------------------------------
+# Process runner (injectable for deterministic tests)
+# --------------------------------------------------------------------------------------
+
+ProcessRunner = Callable[..., subprocess.CompletedProcess[Any]]
+
+
+def run_process(
+    argv: Sequence[str],
+    *,
+    timeout: float | None = None,
+    env: dict[str, str] | None = None,
+    binary: bool = False,
+) -> subprocess.CompletedProcess[Any]:
+    """Run one subprocess with stdin closed (DEVNULL) and captured output."""
+    if binary:
+        return subprocess.run(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+    return subprocess.run(
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+    )
+
+
+def _as_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _as_bytes(value: Any) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, bytes):
+        return value
+    return str(value).encode("utf-8", errors="replace")
+
+
+def _host_path(path: Path) -> str:
+    """Docker Desktop on Windows accepts forward-slash absolute host paths."""
+    s = str(path.resolve())
+    if os.name == "nt":
+        s = s.replace("\\", "/")
+    return s
+
+
+# --------------------------------------------------------------------------------------
+# Tasks: the 7 owner-listed acceptance capabilities, prompts in Bengali
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceTask:
+    number: int
+    key: str
+    title: str
+    prompt: str
+    toolsets: str = DEFAULT_TOOLSETS
+    evidence_paths: tuple[str, ...] = ()
+    folder_name: str = ""
+    is_custom: bool = False
+
+    @property
+    def folder(self) -> str:
+        return self.folder_name or f"task_{self.number:02d}_{self.key}"
+
+
+PROMPT_1 = """আমার জন্য একটি সহজ, কার্যকরী পোর্টফোলিও ওয়েবসাইট বানাও। বর্তমান ডিরেক্টরি /workspace-এ ঠিক এই তিনটি ফাইল তৈরি করো: index.html, style.css, script.js।
+
+- index.html: একটি self-contained পৃষ্ঠা যাতে থাকবে: হেডারে "Sahayak Portfolio" শিরোনাম ও নেভিগেশন লিঙ্ক (About, Projects, Contact); About সেকশনে ২টি বাক্য; Projects সেকশনে কমপক্ষে ৩টি কার্ড, প্রতিটিতে data-category অ্যাট্রিবিউট (যেমন web বা ai); Contact সেকশনে একটি যোগাযোগের ইমেইল বা ছোট ফর্ম। ফাইলটিতে style.css ও script.js অবশ্যই যুক্ত করবে (<link rel="stylesheet" href="style.css"> এবং <script src="script.js"></script>)।
+- style.css: পরিষ্কার রঙ, কার্ডের layout, spacing এবং মোবাইলে ঠিকভাবে দেখানোর জন্য responsive নিয়ম (media query) থাকবে।
+- script.js: পেজে একটি কার্যকরী ইন্টারঅ্যাকশন থাকবে — যেমন "All"/"Web"/"AI" ফিল্টার বাটন ক্লিক করলে সেই category-র প্রজেক্ট কার্ডগুলো দেখানো/লুকানো, অথবা theme toggle। পেজ লোডে কোনো JavaScript error হওয়া যাবে না।
+
+কোনো external library/CDN বা বাইরের ছবি ব্যবহার করবে না। কাজ শেষে /workspace-এ তিনটি ফাইল আছে কিনা যাচাই করো এবং সংক্ষেপে কী তৈরি করলে বলো।"""
+
+PROMPT_2 = """একটি ছোট গবেষণা করো: "বাংলাদেশে বিদ্যুৎ সুবিধা প্রাপ্তির (access to electricity) অগ্রগতি" — ২০০০ সাল থেকে এখন পর্যন্ত প্রধান প্রবণতা কী। ইন্টারনেট থেকে বাস্তব বাহ্যিক সোর্স ব্যবহার করে তথ্য সংগ্রহ করো; কোনো তথ্য বা URL বানিয়ে লিখবে না।
+
+পদ্ধতি:
+- curl/wget ইনস্টল নেই; python3 ও urllib.request (বা httpx) ব্যবহার করে পেজ/API ডাউনলোড করো। অনুরোধে একটি সাধারণ User-Agent হেডার দাও।
+- কমপক্ষে ২টি ভিন্ন বাস্তব সোর্স দেখো। উদাহরণ: World Bank API https://api.worldbank.org/v2/country/BGD/indicator/EG.ELC.ACCS.ZS?format=json এবং https://en.wikipedia.org/wiki/Renewable_energy_in_Bangladesh (বা IRENA/World Bank-এর অন্য পেজ)।
+- রিপোর্টে প্রতিটি গুরুত্বপূর্ণ তথ্যের পাশে তার সোর্স URL উল্লেখ করো; অন্তত একটি নির্দিষ্ট সংখ্যা ও সাল উল্লেখ করো।
+
+ফলাফল বাংলায় ২৫০–৪০০ শব্দের একটি Markdown রিপোর্ট হিসেবে ঠিক /workspace/research_report.md ফাইলে সংরক্ষণ করো। রিপোর্টের শেষে "সোর্স" শিরোনামে দেখা সব URL-এর তালিকা দাও। শেষ উত্তরে সংক্ষেপে রিপোর্টের মূল কথা বলো।"""
+
+PROMPT_3 = """একটি এক-পৃষ্ঠার PDF রিপোর্ট তৈরি করো এবং সেটি /workspace/report.pdf হিসেবে সংরক্ষণ করো। PDF তৈরিতে Python-এর fpdf2 লাইব্রেরি ব্যবহার করো (container-এ ইনস্টল আছে)।
+
+রিপোর্টের বিষয়: "Monthly Expense Summary" (ইংরেজিতে লেখা হবে, কারণ fpdf2-এর ডিফল্ট ফন্ট বাংলা বর্ণমালা সমর্থন করে না)।
+রিপোর্টে থাকবে:
+- শিরোনাম "Monthly Expense Summary" এবং আজকের তারিখ (YYYY-MM-DD);
+- একটি ছোট টেবিল: কমপক্ষে ৪টি খরচের সারি (যেমন Rent, Food, Transport, Internet) ও টাকার পরিমাণ;
+- নিচে মোট খরচের একটি লাইন (যেমন "Total: ...")।
+PDF অবশ্যই বৈধ হতে হবে (fpdf2 দিয়ে খুলতে/পড়তে পারবে, এক পৃষ্ঠা)। কাজ শেষে /workspace/report.pdf ফাইলটি আছে কিনা যাচাই করো এবং সংক্ষেপে বলো।"""
+
+PROMPT_4 = """একটি Excel (.xlsx) স্প্রেডশিট তৈরি করো এবং /workspace/budget.xlsx হিসেবে সংরক্ষণ করো। Python-এর openpyxl লাইব্রেরি ব্যবহার করো (container-এ ইনস্টল আছে)।
+
+স্প্রেডশিটে:
+- শীটের নাম "Budget";
+- প্রথম সারিতে হেডার: Category, Amount (BDT), Notes (হেডার বোল্ড করো);
+- কমপক্ষে ৫টি খরচের সারি (যেমন Rent, Food, Transport, Utilities, Internet), প্রতিটিতে সংখ্যা ও একটি সংক্ষিপ্ত নোট;
+- শেষ সারিতে "Total" এবং মোটের জন্য সঠিক Excel formula (যেমন =SUM(B2:B6));
+- কলামের প্রস্থ এমনভাবে দাও যেন লেখা পড়া যায়।
+
+ফাইলটি অবশ্যই বৈধ .xlsx হতে হবে এবং openpyxl দিয়ে আবার খোলা গেলে উপরের মানগুলো দেখা যাবে। কাজ শেষে যাচাই করো এবং সংক্ষেপে বলো।"""
+
+PROMPT_5 = """একটি ছোট Python কমান্ড-লাইন টুল বানাও এবং তার জন্য pytest টেস্ট লিখে container-এর ভেতরেই চালাও। পুরো প্রজেক্টটি /workspace/expense_cli/ ফোল্ডারে রাখো।
+
+প্রজেক্টে থাকবে:
+1) expense_cli.py — argparse দিয়ে একটি CLI:
+   - `add --description <টেক্সট> --amount <সংখ্যা>`: খরচ যোগ করে JSON ফাইলে সংরক্ষণ করে (ডিফল্ট ফাইল বর্তমান ডিরেক্টরিতে expenses.json; চাইলে --file দিয়ে বদলানো যাবে);
+   - `list`: সব খরচ ও প্রতিটির সারি দেখায়;
+   - `total`: মোট খরচের সংখ্যা প্রিন্ট করে।
+   ফাংশনগুলো যেন টেস্ট থেকে সরাসরি import করে ব্যবহার করা যায়।
+2) test_expense_cli.py — pytest দিয়ে কমপক্ষে ৩টি টেস্ট: (ক) খরচ যোগ ও সংরক্ষণ, (খ) list/total সঠিক মোট দেখায়, (গ) খালি তালিকায় total 0 দেখায়। টেস্টে tmp_path ব্যবহার করো যেন বাস্তব ফাইল নষ্ট না হয়।
+3) README.md — সংক্ষিপ্ত ব্যবহারবিধি।
+
+তারপর /workspace/expense_cli ডিরেক্টরিতে `python3 -m pytest -q` চালাও এবং সব টেস্ট পাস করাও। pytest-এর আউটপুট /workspace/expense_cli/pytest_output.txt ফাইলে সংরক্ষণ করো (যেমন: `python3 -m pytest -q > pytest_output.txt 2>&1` অথবা tee দিয়ে)। pytest ইনস্টল আছে; নতুন কিছু ইনস্টল করার দরকার নেই। শেষ উত্তরে পাস হওয়া টেস্টের সংখ্যা জানাও।"""
+
+PROMPT_6 = """তোমার নিজের skill ব্যবস্থা ব্যবহার করে একটি নতুন পুনরায়-ব্যবহারযোগ্য skill তৈরি করো এবং সেই skill একই সেশনে ব্যবহার করে দেখাও।
+
+ধাপ ১: skill_manage টুল দিয়ে meeting-note-summarizer নামে একটি skill তৈরি করো (category দেবে না, যেন এটি skills root-এ থাকে)। skill_manage-কে এই আকারে কল করো:
+{"operations":[{"action":"create","name":"meeting-note-summarizer","content":"<সম্পূর্ণ SKILL.md>"}]}
+
+SKILL.md-এর শুরুতে এই YAML frontmatter থাকবে:
+---
+name: meeting-note-summarizer
+description: Summarize meeting notes into Decision, Action and Owner bullets
+---
+
+Skill-এর মূল নিয়ম:
+- যেকোনো মিটিং নোট ইনপুট পেলে তা থেকে ঠিক ৩টি bullet point বানাবে: সিদ্ধান্ত (Decision), কাজ (Action), এবং দায়িত্বপ্রাপ্ত ব্যক্তি (Owner);
+- প্রতিটি bullet "- " দিয়ে শুরু হবে;
+- উত্তরের শেষে ঠিক একটি আলাদা লাইনে থাকবে: SKILL-USED: meeting-note-summarizer
+
+ধাপ ২: এই skill ব্যবহার করে নিচের মিটিং নোটটি সংক্ষেপ করো:
+"Rina will prepare the monthly sales report by Friday. The team decided to launch the new pricing plan next month. Karim is responsible for updating the website content."
+
+ধাপ ৩: সংক্ষিপ্ত ফলাফলটি /workspace/summary.md ফাইলে সংরক্ষণ করো (৩টি bullet + শেষের SKILL-USED লাইন)। শেষ উত্তরেও skill-এর নাম ও সংক্ষিপ্ত ফলাফলটি (৩টি bullet এবং শেষের SKILL-USED লাইনসহ) দাও।"""
+
+PROMPT_7 = """তোমার scheduled task (cron) ব্যবস্থা ব্যবহার করে একটি কাজ তৈরি করো এবং সেটি এখনই চালিয়ে ফলাফল দেখাও।
+
+ধাপ ১: /workspace/reminder.py নামে একটি ছোট Python স্ক্রিপ্ট লেখো যা:
+- /workspace/reminder.log ফাইলে বর্তমান UTC সময়সহ একটি নতুন লাইন যোগ করে: "Reminder sent at <YYYY-MM-DD HH:MM:SS UTC>";
+- stdout-এ "REMINDER_OK" প্রিন্ট করে।
+একই স্ক্রিপ্টের একটি কপি /opt/data/scripts/reminder.py-তে রাখো (HERMES_HOME/scripts/)।
+
+ধাপ ২: Hermes-এর cron ব্যবস্থা দিয়ে "daily-reminder" নামে একটি scheduled job তৈরি করো যা প্রতিদিন সকাল ৯টায় (cron: "0 9 * * *") উপরের স্ক্রিপ্ট চালাবে, কোনো LLM ব্যবহার করবে না (no-agent), এবং আউটপুট local-এ রাখবে:
+`hermes cron create "0 9 * * *" --name daily-reminder --script reminder.py --no-agent --deliver local`
+(অথবা cronjob_manage টুলে action=create ব্যবহার করো: name daily-reminder, schedule "0 9 * * *", script reminder.py, no_agent true, deliver local।)
+
+ধাপ ৩: job-এর ID বের করে `hermes cron run <job_id>` চালাও যেন কাজটি এখনই একবার চলে। তারপর /workspace/reminder.log ফাইলটি পড়ে নিশ্চিত করো যে "Reminder sent at ..." লাইন যোগ হয়েছে। শেষ উত্তরে job ID এবং ফলাফল জানাও।"""
+
+
+TASKS: tuple[AcceptanceTask, ...] = (
+    AcceptanceTask(
+        number=1,
+        key="portfolio",
+        title="Functional portfolio website (multi-file HTML/CSS/JS)",
+        prompt=PROMPT_1,
+    ),
+    AcceptanceTask(
+        number=2,
+        key="research",
+        title="Research report using real external sources",
+        prompt=PROMPT_2,
+    ),
+    AcceptanceTask(
+        number=3,
+        key="pdf_report",
+        title="Generate and deliver a PDF report",
+        prompt=PROMPT_3,
+    ),
+    AcceptanceTask(
+        number=4,
+        key="excel_budget",
+        title="Generate and deliver an Excel spreadsheet",
+        prompt=PROMPT_4,
+    ),
+    AcceptanceTask(
+        number=5,
+        key="coding_cli",
+        title="Multi-step coding task: Python CLI + pytest run in-container",
+        prompt=PROMPT_5,
+    ),
+    AcceptanceTask(
+        number=6,
+        key="skill_reuse",
+        title="Native skill creation and reuse",
+        prompt=PROMPT_6,
+        evidence_paths=("skills/meeting-note-summarizer",),
+    ),
+    AcceptanceTask(
+        number=7,
+        key="scheduled_task",
+        title="Scheduled task creation and execution",
+        prompt=PROMPT_7,
+        toolsets=DEFAULT_CRON_TOOLSETS,
+        evidence_paths=("cron/jobs.json", "scripts/reminder.py", "cron/output"),
+    ),
+)
+
+
+def select_tasks(numbers: Sequence[int] | None) -> list[AcceptanceTask]:
+    if not numbers:
+        return list(TASKS)
+    by_number = {t.number: t for t in TASKS}
+    invalid = [n for n in numbers if n not in by_number]
+    if invalid:
+        raise ValueError(f"unknown task number(s): {invalid}; valid: 1-{len(TASKS)}")
+    return [by_number[n] for n in numbers]
+
+
+def parse_task_selection(raw: str) -> tuple[int, ...]:
+    raw = raw.strip()
+    if not raw:
+        return ()
+    out: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(int(part))
+        except ValueError as exc:
+            raise ValueError(f"invalid --tasks value {raw!r}") from exc
+    return tuple(out)
+
+
+SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_task_slug(slug: str) -> str:
+    """Validate --task-slug as one safe path component (the results subfolder)."""
+    if not slug or not SLUG_RE.fullmatch(slug):
+        raise ValueError(
+            f"invalid --task-slug {slug!r}: use 1-64 chars from [A-Za-z0-9._-], "
+            "starting with a letter or digit (single path component)"
+        )
+    return slug
+
+
+def make_custom_task(prompt: str, slug: str) -> AcceptanceTask:
+    """Build one arbitrary-prompt task for the Telegram runtime single-task mode."""
+    if not prompt or not prompt.strip():
+        raise ValueError("--custom-prompt must be a non-empty prompt")
+    valid_slug = validate_task_slug(slug)
+    return AcceptanceTask(
+        number=0,
+        key=valid_slug,
+        title=f"Custom task: {valid_slug}",
+        prompt=prompt,
+        toolsets=DEFAULT_TOOLSETS,
+        evidence_paths=(),
+        folder_name=valid_slug,
+        is_custom=True,
+    )
+
+
+# --------------------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Config:
+    image: str = DEFAULT_IMAGE
+    model: str = DEFAULT_MODEL
+    bridge_url: str = DEFAULT_BRIDGE_URL
+    token_file: Path = DEFAULT_TOKEN_FILE
+    ledger_path: Path = DEFAULT_LEDGER
+    results_dir: Path | None = None
+    context_dir: Path = DEFAULT_CONTEXT_DIR
+    timeout: int = DEFAULT_TIMEOUT
+    max_turns: int = DEFAULT_MAX_TURNS
+    reasoning: str = DEFAULT_REASONING
+    tasks: tuple[int, ...] = ()
+    custom_prompt: str | None = None
+    task_slug: str = ""
+    dry_run: bool = False
+    verbose: bool = False
+    run_id: str = ""
+
+    @property
+    def base_url(self) -> str:
+        url = self.bridge_url.rstrip("/")
+        if not re.search(r"/v\d+$", url):
+            url += "/v1"
+        return url
+
+
+def new_run_id() -> str:
+    return time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(2)
+
+
+def resolve_results_dir(cfg: Config, mode: str, run_id: str) -> Path:
+    if cfg.results_dir is not None:
+        return cfg.results_dir.resolve()
+    return DEFAULT_RESULTS_ROOT.resolve() / f"{mode}-{run_id}"
+
+
+def _config_error(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+# --------------------------------------------------------------------------------------
+# Secret handling + ledger
+# --------------------------------------------------------------------------------------
+
+
+def read_secret_file(path: Path) -> str:
+    """Read a single-line credential from a file. Error text never includes the value."""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"cannot read credential file {path}: {type(exc).__name__}") from exc
+    if not text:
+        raise ValueError(f"credential file is empty: {path}")
+    return text
+
+
+def redact_secret(text: str, secret: str) -> str:
+    if secret and secret not in ("", "not-needed"):
+        return text.replace(secret, SECRET_PLACEHOLDER)
+    return text
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerSnapshot:
+    path: str
+    available: bool
+    used_requests: int = 0
+    used_input: int = 0
+    used_output: int = 0
+    used_cost: float = 0.0
+    exhausted: bool = False
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "available": self.available,
+            "used_requests": self.used_requests,
+            "used_input": self.used_input,
+            "used_output": self.used_output,
+            "used_cost": self.used_cost,
+            "exhausted": self.exhausted,
+            "error": self.error or None,
+        }
+
+
+def _safe_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def read_ledger(path: Path) -> LedgerSnapshot:
+    """Read the bridge budget ledger. Never raises; unavailable state is explicit."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return LedgerSnapshot(path=str(path), available=False, error=f"{type(exc).__name__}")
+    if not isinstance(data, dict):
+        return LedgerSnapshot(path=str(path), available=False, error="ledger is not a JSON object")
+    return LedgerSnapshot(
+        path=str(path),
+        available=True,
+        used_requests=_safe_int(data.get("used_requests")),
+        used_input=_safe_int(data.get("used_input")),
+        used_output=_safe_int(data.get("used_output")),
+        used_cost=_safe_float(data.get("used_cost")),
+        exhausted=bool(data.get("exhausted", False)),
+    )
+
+
+def ledger_delta(before: LedgerSnapshot, after: LedgerSnapshot) -> dict[str, Any]:
+    if not (before.available and after.available):
+        return {
+            "available": False,
+            "delta_requests": None,
+            "delta_input": None,
+            "delta_output": None,
+            "delta_cost": None,
+        }
+    return {
+        "available": True,
+        "before_requests": before.used_requests,
+        "after_requests": after.used_requests,
+        "delta_requests": after.used_requests - before.used_requests,
+        "delta_input": after.used_input - before.used_input,
+        "delta_output": after.used_output - before.used_output,
+        "delta_cost": round(after.used_cost - before.used_cost, 6),
+    }
+
+
+def spend_record(path: Path, before: LedgerSnapshot, after: LedgerSnapshot) -> dict[str, Any]:
+    return {
+        "ledger": str(path),
+        "before": before.to_dict(),
+        "after": after.to_dict(),
+        "delta": ledger_delta(before, after),
+    }
+
+
+# --------------------------------------------------------------------------------------
+# Docker command builders (pure: no side effects, unit-testable offline)
+# --------------------------------------------------------------------------------------
+
+
+class ImageBuildError(RuntimeError):
+    pass
+
+
+def hardening_flags() -> list[str]:
+    """Container isolation flags for the acceptance worker (default bridge + NAT)."""
+    return [
+        "--init",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "256",
+        "--network",
+        "bridge",
+        "--add-host",
+        "host.docker.internal:host-gateway",
+    ]
+
+
+def start_container_argv(cfg: Config, name: str) -> list[str]:
+    """Long-lived disposable container from the extended image.
+
+    The container starts WITHOUT any bridge-token environment variable: the proven
+    credential sequence adds the key after start via `hermes auth add` (see
+    `auth_add_argv`). Keeping SAHAYAK_BRIDGE_TOKEN out of the container env during
+    auth add prevents a second token-less env row from being seeded in the pool.
+    """
+    return [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        name,
+        *hardening_flags(),
+        "--user",
+        CONTAINER_USER,
+        "-e",
+        f"HERMES_HOME={HERMES_HOME}",
+        "-e",
+        f"HOME={HERMES_HOME}",
+        "-e",
+        f"HERMES_WRITE_SAFE_ROOT={HERMES_HOME}:{ARTIFACT_ROOT}",
+        "--tmpfs",
+        TMPFS_OPTION,
+        "-w",
+        ARTIFACT_ROOT,
+        "--entrypoint",
+        "/bin/sh",
+        cfg.image,
+        "-c",
+        KEEPALIVE_CMD,
+    ]
+
+
+def chat_flags(cfg: Config, toolsets: str) -> list[str]:
+    return [
+        "-t",
+        toolsets,
+        "-m",
+        cfg.model or "<model>",
+        "--provider",
+        "sahayak-bridge",
+        "--base-url",
+        cfg.base_url,
+        "--reasoning",
+        cfg.reasoning,
+        "--format",
+        "stream-json",
+        "--max-turns",
+        str(cfg.max_turns),
+        "-Q",
+        "--oneshot",
+    ]
+
+
+def execution_prompt(task: AcceptanceTask) -> str:
+    """Keep catalog prompts intact and add a deliverable contract to custom tasks."""
+    if not task.is_custom:
+        return task.prompt
+    return (
+        "Execute the owner's request below as a real file-producing task. Your working "
+        "directory is /workspace. Create the actual requested deliverable(s) there, not "
+        "merely a description or a generator script. Run any generator or tests needed, "
+        "then verify the final files exist and are non-empty before finishing. Do not "
+        "install packages; use the preinstalled tools or the standard library. For "
+        "research, use real external sources and include their URLs without inventing "
+        "facts. Keep all deliverables under /workspace and finish with a concise summary "
+        "in the owner's language. Sahayak automatically sends the finished files to the "
+        "owner in the originating chat. Do not claim that you cannot send them, offer to "
+        "email them, or tell the owner to retrieve /workspace manually.\n\n"
+        f"OWNER REQUEST:\n{task.prompt.strip()}"
+    )
+
+
+def exec_hermes_argv(cfg: Config, name: str, task: AcceptanceTask) -> list[str]:
+    """One Hermes session for one task (cwd=/workspace; stdin closed by run_process)."""
+    return [
+        "docker",
+        "exec",
+        "-w",
+        ARTIFACT_ROOT,
+        name,
+        "hermes",
+        "chat",
+        "-q",
+        execution_prompt(task),
+        *chat_flags(cfg, task.toolsets),
+    ]
+
+
+def auth_add_argv(name: str) -> list[str]:
+    """Proven post-start credential step: add one manual api_key pool row.
+
+    `-e X_SCOPED_TOKEN` (no value) makes docker exec copy the value from the docker
+    CLI subprocess environment into the exec process only; the value is never on
+    argv and SAHAYAK_BRIDGE_TOKEN stays absent from the container env.
+    """
+    command = (
+        "hermes auth add sahayak-bridge --type api-key "
+        f'--label {AUTH_LABEL} --api-key "$X_SCOPED_TOKEN"'
+    )
+    return ["docker", "exec", "-e", AUTH_TOKEN_ENV, name, "/bin/sh", "-c", command]
+
+
+def auth_list_argv(name: str) -> list[str]:
+    return ["docker", "exec", name, "hermes", "auth", "list", "sahayak-bridge"]
+
+
+def copy_workspace_argv(name: str, dest: Path) -> list[str]:
+    return ["docker", "cp", f"{name}:{ARTIFACT_ROOT}/.", _host_path(dest)]
+
+
+def exec_tar_argv(name: str, rel_path: str) -> list[str]:
+    return ["docker", "exec", name, "tar", "-C", HERMES_HOME, "-cf", "-", rel_path]
+
+
+def remove_container_argv(name: str) -> list[str]:
+    return ["docker", "rm", "-f", name]
+
+
+def image_build_argv(context_dir: Path, tag: str) -> list[str]:
+    ctx = context_dir.resolve()
+    return [
+        "docker",
+        "build",
+        "-t",
+        tag,
+        "-f",
+        _host_path(ctx / "Dockerfile"),
+        _host_path(ctx),
+    ]
+
+
+def build_extended_image(
+    context_dir: Path = DEFAULT_CONTEXT_DIR,
+    tag: str = DEFAULT_IMAGE,
+    *,
+    runner: ProcessRunner = run_process,
+    timeout: int = BUILD_TIMEOUT,
+) -> subprocess.CompletedProcess[Any]:
+    """Build the extended worker image (FROM hermes-worker:zk4417)."""
+    context_dir = context_dir.resolve()
+    for required in ("Dockerfile", "requirements.txt", "smoke_check.py"):
+        if not (context_dir / required).is_file():
+            raise ImageBuildError(f"missing build-context file: {context_dir / required}")
+    argv = image_build_argv(context_dir, tag)
+    proc = runner(argv, timeout=timeout)
+    if proc.returncode != 0:
+        tail = _as_text(proc.stderr).strip()[-1000:]
+        raise ImageBuildError(f"docker build failed ({proc.returncode}): {tail}")
+    return proc
+
+
+# --------------------------------------------------------------------------------------
+# Container orchestration helpers
+# --------------------------------------------------------------------------------------
+
+
+def container_name(run_id: str, task_number: int) -> str:
+    raw = f"acc-{run_id}-t{task_number}".lower()
+    safe = re.sub(r"[^a-z0-9_.-]", "-", raw)
+    return safe[:63]
+
+
+def container_status(name: str, *, runner: ProcessRunner = run_process) -> str:
+    try:
+        proc = runner(
+            ["docker", "inspect", "-f", "{{.State.Status}}", name],
+            timeout=DOCKER_CMD_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "absent"
+    return _as_text(proc.stdout).strip() if proc.returncode == 0 else "absent"
+
+
+def wait_for_container_ready(
+    name: str,
+    *,
+    runner: ProcessRunner = run_process,
+    timeout: float = STARTUP_TIMEOUT,
+) -> bool:
+    """Wait until the keepalive shell has seeded HERMES_HOME and touched READY_MARKER."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status = container_status(name, runner=runner)
+        if status == "running":
+            try:
+                probe = runner(
+                    ["docker", "exec", name, "test", "-f", READY_MARKER],
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                probe = None
+            if probe is not None and probe.returncode == 0:
+                return True
+        elif status in {"exited", "dead"}:
+            return False
+        time.sleep(0.25)
+    return False
+
+
+def remove_container(name: str, *, runner: ProcessRunner = run_process) -> None:
+    try:
+        runner(remove_container_argv(name), timeout=DOCKER_CMD_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+# --------------------------------------------------------------------------------------
+# Stream-json parsing (same event shape the lifecycle runner consumes)
+# --------------------------------------------------------------------------------------
+
+
+def parse_stream(text: str) -> dict[str, Any]:
+    """Parse newline-delimited stream-json. Tolerates non-JSON noise lines."""
+    frames: list[dict[str, Any]] = []
+    bad = 0
+    for raw in text.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            bad += 1
+            continue
+        if isinstance(obj, dict):
+            frames.append(obj)
+
+    tool_use: list[dict[str, Any]] = []
+    tool_result: list[dict[str, Any]] = []
+    text_parts: list[str] = []
+    result_frames: list[dict[str, Any]] = []
+    init: dict[str, Any] | None = None
+
+    for frame in frames:
+        kind = frame.get("type")
+        if kind == "system" and frame.get("subtype") == "init":
+            init = frame
+        elif kind == "text":
+            text_parts.append(str(frame.get("text", "")))
+        elif kind == "tool_use":
+            tool_use.append(frame)
+        elif kind == "tool_result":
+            tool_result.append(frame)
+        elif kind == "result":
+            result_frames.append(frame)
+
+    final_text = str(result_frames[-1].get("text", "")) if result_frames else "".join(text_parts)
+    tokens = {"input": 0, "output": 0, "total": 0, "cache_read": 0, "cache_write": 0}
+    for rf in result_frames:
+        tk = rf.get("tokens") or {}
+        if isinstance(tk, dict):
+            for key in tokens:
+                tokens[key] += _safe_int(tk.get(key))
+    exit_code = result_frames[-1].get("exit_code") if result_frames else None
+    requests_upper = 1 + len(tool_use) if frames else 0
+    return {
+        "frames": len(frames),
+        "bad_lines": bad,
+        "init": init,
+        "tool_use": tool_use,
+        "tool_result": tool_result,
+        "tool_names": [str(t.get("name", "")) for t in tool_use],
+        "tool_errors": [t.get("name") for t in tool_result if t.get("is_error")],
+        "final_text": final_text,
+        "result_frames": result_frames,
+        "exit_code": exit_code,
+        "tokens": tokens,
+        "requests_upper": requests_upper,
+    }
+
+
+# --------------------------------------------------------------------------------------
+# Artifact collection + manifests
+# --------------------------------------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_entry(target: Path, root: Path, rel: str | None = None) -> dict[str, Any]:
+    rel_path = rel if rel is not None else target.relative_to(root).as_posix()
+    return {
+        "path": rel_path,
+        "size": target.stat().st_size,
+        "sha256": sha256_file(target),
+    }
+
+
+def collect_directory_artifacts(source_dir: Path, dest_dir: Path) -> list[dict[str, Any]]:
+    """Copy every regular file under source_dir into dest_dir, preserving relative paths."""
+    entries: list[dict[str, Any]] = []
+    if not source_dir.exists():
+        return entries
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source_dir.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(source_dir)
+        target = dest_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+        entries.append(file_entry(target, dest_dir, rel.as_posix()))
+    return entries
+
+
+def scan_collected_files(task_dir: Path) -> list[dict[str, Any]]:
+    """List every regular file already present in a task results folder."""
+    entries: list[dict[str, Any]] = []
+    if not task_dir.exists():
+        return entries
+    for path in sorted(task_dir.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(task_dir)
+        if rel.as_posix() == MANIFEST_NAME:
+            continue
+        entries.append(file_entry(path, task_dir, rel.as_posix()))
+    return entries
+
+
+def extract_tar_bytes(data: bytes, dest_dir: Path) -> list[Path]:
+    """Safely extract regular files from a tar stream (rejects absolute/traversal paths)."""
+    extracted: list[Path] = []
+    if not data:
+        return extracted
+    dest_root = dest_dir.resolve()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            name = member.name.replace("\\", "/")
+            if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                raise ValueError(f"unsafe tar member path: {member.name!r}")
+            parts = PurePosixPath(name).parts
+            if not parts or any(p in ("..", "") for p in parts):
+                raise ValueError(f"unsafe tar member path: {member.name!r}")
+            target = (dest_root / Path(*parts)).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise ValueError(f"tar member escapes destination: {member.name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fh = tf.extractfile(member)
+            if fh is None:
+                continue
+            target.write_bytes(fh.read())
+            extracted.append(target)
+    return extracted
+
+
+def copy_evidence_paths(
+    task: AcceptanceTask, source_root: Path, task_dir: Path
+) -> list[dict[str, Any]]:
+    """Copy selected HERMES_HOME paths under task_dir/evidence/ and return manifest entries."""
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rel in task.evidence_paths:
+        src = source_root / rel
+        files: list[Path] = []
+        if src.is_file():
+            files = [src]
+        elif src.is_dir():
+            files = [p for p in sorted(src.rglob("*")) if p.is_file() and not p.is_symlink()]
+        for path in files:
+            sub = path.relative_to(source_root).as_posix()
+            rel_dest = f"{EVIDENCE_DIR_NAME}/{sub}"
+            if rel_dest in seen:
+                continue
+            seen.add(rel_dest)
+            target = task_dir / rel_dest
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            entries.append(file_entry(target, task_dir, rel_dest))
+    return entries
+
+
+def collect_container_evidence(
+    name: str,
+    task: AcceptanceTask,
+    task_dir: Path,
+    *,
+    runner: ProcessRunner = run_process,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Capture tmpfs HERMES_HOME evidence via `docker exec tar` (docker cp can't read tmpfs)."""
+    notes: list[str] = []
+    if not task.evidence_paths:
+        return [], notes
+    with tempfile.TemporaryDirectory(prefix="acc-evidence-") as tmp:
+        root = Path(tmp)
+        for rel in task.evidence_paths:
+            try:
+                proc = runner(exec_tar_argv(name, rel), timeout=DOCKER_CMD_TIMEOUT, binary=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                notes.append(f"{rel}: {type(exc).__name__}")
+                continue
+            if proc.returncode != 0:
+                notes.append(f"{rel}: tar rc={proc.returncode}")
+                continue
+            try:
+                extract_tar_bytes(_as_bytes(proc.stdout), root)
+            except (tarfile.TarError, ValueError) as exc:
+                notes.append(f"{rel}: {type(exc).__name__}: {exc}")
+        entries = copy_evidence_paths(task, root, task_dir)
+    return entries, notes
+
+
+def _decode_timeout(value: Any) -> str:
+    return _as_text(value)
+
+
+# --------------------------------------------------------------------------------------
+# Validation (structural, deterministic, no third-party libs on the host)
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Check:
+    name: str
+    ok: bool
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "ok": self.ok, "detail": self.detail}
+
+
+def _index_files(task_dir: Path) -> dict[str, Path]:
+    return {e["path"]: task_dir / e["path"] for e in scan_collected_files(task_dir)}
+
+
+def _find_key(index: dict[str, Path], suffix: str) -> Path | None:
+    for key, path in index.items():
+        if key == suffix or key.endswith("/" + suffix):
+            return path
+    return None
+
+
+def _check_file(index: dict[str, Path], rel: str) -> Check:
+    path = index.get(rel)
+    if path is None or not path.is_file():
+        return Check(f"file:{rel}", False, "missing")
+    if path.stat().st_size == 0:
+        return Check(f"file:{rel}", False, "empty")
+    return Check(f"file:{rel}", True, f"{path.stat().st_size} bytes")
+
+
+def _check_pdf_structure(path: Path) -> list[Check]:
+    data = path.read_bytes()
+    return [
+        Check(
+            "pdf:header", data.startswith(b"%PDF-"), "" if data.startswith(b"%PDF-") else "no %PDF-"
+        ),
+        Check(
+            "pdf:eof",
+            b"%%EOF" in data[-256:],
+            "trailer present" if b"%%EOF" in data[-256:] else "no %%EOF",
+        ),
+        Check("pdf:page", b"/Type /Page" in data or b"/Type/Page" in data, "page object"),
+    ]
+
+
+def _xlsx_parts(path: Path) -> tuple[list[str], str]:
+    issues: list[str] = []
+    text_parts: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                issues.append(f"corrupt member {bad}")
+            names = set(zf.namelist())
+            for part in ("[Content_Types].xml", "xl/workbook.xml", "xl/worksheets/sheet1.xml"):
+                if part not in names:
+                    issues.append(f"missing {part}")
+            for name in sorted(names):
+                if name.endswith(".xml"):
+                    text_parts.append(zf.read(name).decode("utf-8", errors="ignore"))
+    except zipfile.BadZipFile as exc:
+        issues.append(f"bad zip: {exc}")
+    return issues, "\n".join(text_parts)
+
+
+def validate_task(
+    task: AcceptanceTask,
+    task_dir: Path,
+    parsed: dict[str, Any] | None,
+) -> tuple[bool, list[Check]]:
+    """Check the required artifacts for one task. `parsed=None` skips session-only checks."""
+    index = _index_files(task_dir)
+    checks: list[Check] = []
+
+    if task.is_custom:
+        files = [(rel, path) for rel, path in index.items() if path.is_file()]
+        nonempty = [(rel, path) for rel, path in files if path.stat().st_size > 0]
+        checks.append(
+            Check(
+                "custom:artifacts",
+                bool(nonempty) and len(nonempty) == len(files),
+                f"{len(nonempty)}/{len(files)} non-empty artifact(s)",
+            )
+        )
+        prompt = task.prompt.casefold()
+        pdfs = [(rel, path) for rel, path in nonempty if path.suffix.lower() == ".pdf"]
+        xlsx = [(rel, path) for rel, path in nonempty if path.suffix.lower() == ".xlsx"]
+        html = [(rel, path) for rel, path in nonempty if path.suffix.lower() in {".html", ".htm"}]
+        if "pdf" in prompt or "পিডিএফ" in prompt:
+            checks.append(Check("custom:requested_pdf", bool(pdfs), "PDF deliverable required"))
+        if any(word in prompt for word in ("excel", "xlsx", "spreadsheet", "এক্সেল", "স্প্রেডশিট")):
+            checks.append(Check("custom:requested_xlsx", bool(xlsx), "XLSX deliverable required"))
+        if any(word in prompt for word in ("website", "ওয়েবসাইট", "ওয়েব পেজ")):
+            checks.append(Check("custom:requested_html", bool(html), "HTML deliverable required"))
+        for rel, path in pdfs:
+            checks.extend(
+                Check(f"custom:{rel}:{check.name}", check.ok, check.detail)
+                for check in _check_pdf_structure(path)
+            )
+        for rel, path in xlsx:
+            issues, _text = _xlsx_parts(path)
+            checks.append(
+                Check(f"custom:{rel}:xlsx", not issues, "; ".join(issues) or "OOXML parts ok")
+            )
+        checks.append(Check("validation:all", all(c.ok for c in checks), ""))
+        return all(c.ok for c in checks), checks
+
+    if task.number == 1:
+        for rel in ("index.html", "style.css", "script.js"):
+            checks.append(_check_file(index, rel))
+        html = index.get("index.html")
+        if html and html.is_file():
+            text = html.read_text(encoding="utf-8", errors="replace")
+            checks.append(Check("html:links_css", "style.css" in text, "style.css referenced"))
+            checks.append(Check("html:links_js", "script.js" in text, "script.js referenced"))
+
+    elif task.number == 2:
+        checks.append(_check_file(index, "research_report.md"))
+        report = index.get("research_report.md")
+        if report and report.is_file():
+            text = report.read_text(encoding="utf-8", errors="replace")
+            urls = sorted(set(re.findall(r"https?://[^\s)\]>\"']+", text)))
+            checks.append(Check("report:urls>=2", len(urls) >= 2, f"{len(urls)} URL(s)"))
+            checks.append(Check("report:length", len(text.strip()) >= 100, f"{len(text)} chars"))
+
+    elif task.number == 3:
+        checks.append(_check_file(index, "report.pdf"))
+        pdf = index.get("report.pdf")
+        if pdf and pdf.is_file():
+            checks.extend(_check_pdf_structure(pdf))
+
+    elif task.number == 4:
+        checks.append(_check_file(index, "budget.xlsx"))
+        xlsx = index.get("budget.xlsx")
+        if xlsx and xlsx.is_file():
+            issues, text = _xlsx_parts(xlsx)
+            checks.append(
+                Check("xlsx:structure", not issues, "; ".join(issues) or "OOXML parts ok")
+            )
+            checks.append(Check("xlsx:budget_sheet", "Budget" in text, "sheet name Budget"))
+            checks.append(Check("xlsx:total_value", "Total" in text, "Total row/formula present"))
+
+    elif task.number == 5:
+        for rel in (
+            "expense_cli/expense_cli.py",
+            "expense_cli/test_expense_cli.py",
+            "expense_cli/pytest_output.txt",
+        ):
+            checks.append(_check_file(index, rel))
+        tests = index.get("expense_cli/test_expense_cli.py")
+        if tests and tests.is_file():
+            body = tests.read_text(encoding="utf-8", errors="replace")
+            checks.append(Check("tests:has_test_fns", "def test_" in body, "pytest test functions"))
+        out = index.get("expense_cli/pytest_output.txt")
+        if out and out.is_file():
+            text = out.read_text(encoding="utf-8", errors="replace")
+            passed = re.search(r"\b(\d+)\s+passed\b", text)
+            checks.append(
+                Check(
+                    "pytest:passed", bool(passed), (passed.group(0) if passed else "no 'N passed'")
+                )
+            )
+
+    elif task.number == 6:
+        skill = _find_key(index, "meeting-note-summarizer/SKILL.md")
+        checks.append(
+            Check(
+                "skill:file",
+                bool(skill and skill.is_file() and skill.stat().st_size > 0),
+                skill.relative_to(task_dir).as_posix() if skill else "missing skill SKILL.md",
+            )
+        )
+        if skill and skill.is_file():
+            body = skill.read_text(encoding="utf-8", errors="replace")
+            checks.append(
+                Check(
+                    "skill:frontmatter_name",
+                    "name: meeting-note-summarizer" in body,
+                    "YAML name",
+                )
+            )
+            checks.append(
+                Check(
+                    "skill:marker_rule",
+                    "SKILL-USED: meeting-note-summarizer" in body,
+                    "marker instruction present in skill",
+                )
+            )
+        checks.append(_check_file(index, "summary.md"))
+        summary = index.get("summary.md")
+        if summary and summary.is_file():
+            text = summary.read_text(encoding="utf-8", errors="replace")
+            bullets = [line for line in text.splitlines() if line.strip().startswith("- ")]
+            checks.append(
+                Check(
+                    "summary:marker",
+                    "SKILL-USED: meeting-note-summarizer" in text,
+                    "reuse marker in summary",
+                )
+            )
+            checks.append(
+                Check("summary:3_bullets", len(bullets) >= 3, f"{len(bullets)} bullet(s)")
+            )
+        if parsed is not None:
+            checks.append(
+                Check(
+                    "session:skill_manage",
+                    "skill_manage" in parsed.get("tool_names", []),
+                    ",".join(parsed.get("tool_names", [])),
+                )
+            )
+            checks.append(
+                Check(
+                    "session:reuse_marker",
+                    "SKILL-USED: meeting-note-summarizer" in parsed.get("final_text", ""),
+                    "marker in final answer",
+                )
+            )
+
+    elif task.number == 7:
+        checks.append(_check_file(index, "reminder.py"))
+        checks.append(_check_file(index, "reminder.log"))
+        log = index.get("reminder.log")
+        if log and log.is_file():
+            text = log.read_text(encoding="utf-8", errors="replace")
+            checks.append(Check("reminder:ran", "Reminder sent at" in text, "log line present"))
+        jobs = index.get("evidence/cron/jobs.json")
+        checks.append(
+            Check(
+                "cron:jobs_file",
+                bool(jobs and jobs.is_file()),
+                "evidence/cron/jobs.json" if jobs else "missing evidence cron/jobs.json",
+            )
+        )
+        if jobs and jobs.is_file():
+            try:
+                data = json.loads(jobs.read_text(encoding="utf-8", errors="replace"))
+                job_list = data.get("jobs", []) if isinstance(data, dict) else []
+                matched = [
+                    j
+                    for j in job_list
+                    if isinstance(j, dict)
+                    and j.get("name") == "daily-reminder"
+                    and j.get("script") == "reminder.py"
+                    and j.get("no_agent") is True
+                ]
+                checks.append(
+                    Check(
+                        "cron:job_defined",
+                        bool(matched),
+                        f"{len(job_list)} job(s), {len(matched)} matching daily-reminder",
+                    )
+                )
+            except json.JSONDecodeError:
+                checks.append(Check("cron:job_defined", False, "jobs.json invalid JSON"))
+        checks.append(_check_file(index, "evidence/scripts/reminder.py"))
+    else:  # pragma: no cover - catalog is fixed
+        checks.append(Check("task:known", False, f"unknown task number {task.number}"))
+
+    checks.append(Check("validation:all", all(c.ok for c in checks), ""))
+    return all(c.ok for c in checks), checks
+
+
+# --------------------------------------------------------------------------------------
+# Placeholders for --dry-run (structurally valid, no third-party host dependencies)
+# --------------------------------------------------------------------------------------
+
+
+def minimal_pdf_bytes(text: str) -> bytes:
+    """Build a tiny, structurally valid one-page PDF (Helvetica text)."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    content = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET\n".encode()
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"endstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{number} 0 obj\n".encode())
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode())
+    out.extend(b"0000000000 65535 f \n")
+    for offset in offsets:
+        out.extend(f"{offset:010d} 00000 n \n".encode())
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    )
+    return bytes(out)
+
+
+def minimal_xlsx_bytes() -> bytes:
+    """Build a tiny valid .xlsx (Budget sheet, header + Total row) with stdlib zipfile."""
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets>'
+        "</workbook>"
+    )
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        "</Relationships>"
+    )
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>Category</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>Amount (BDT)</t></is></c></row>'
+        '<row r="2"><c r="A2" t="inlineStr"><is><t>Rent</t></is></c><c r="B2"><v>15000</v></c></row>'
+        '<row r="3"><c r="A3" t="inlineStr"><is><t>Total</t></is></c>'
+        '<c r="B3"><f>SUM(B2:B2)</f><v>15000</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("xl/workbook.xml", workbook)
+        zf.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buf.getvalue()
+
+
+def _write_placeholder_workspace(task: AcceptanceTask, workspace: Path) -> None:
+    workspace.mkdir(parents=True, exist_ok=True)
+
+    if task.is_custom:
+        (workspace / "result.txt").write_text(
+            "Dry-run placeholder artifact; no model was called.\n", encoding="utf-8"
+        )
+        return
+
+    if task.number == 1:
+        (workspace / "index.html").write_text(
+            '<!doctype html>\n<html lang="en">\n<head>\n'
+            '  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width">\n'
+            "  <title>Sahayak Portfolio</title>\n"
+            '  <link rel="stylesheet" href="style.css">\n</head>\n<body>\n'
+            '  <header><h1>Sahayak Portfolio</h1><nav><a href="#about">About</a>'
+            '<a href="#projects">Projects</a><a href="#contact">Contact</a></nav></header>\n'
+            '  <main>\n    <section id="about"><h2>About</h2><p>Dry-run placeholder.</p></section>\n'
+            '    <section id="projects"><h2>Projects</h2>\n'
+            '      <article class="card" data-category="web">Portfolio</article>\n'
+            '      <article class="card" data-category="ai">Assistant</article>\n'
+            '      <article class="card" data-category="web">Dashboard</article>\n'
+            "    </section>\n"
+            '    <section id="contact"><h2>Contact</h2><p>hello@example.com</p></section>\n'
+            '  </main>\n  <script src="script.js"></script>\n</body>\n</html>\n',
+            encoding="utf-8",
+        )
+        (workspace / "style.css").write_text(
+            "body { font-family: sans-serif; margin: 0; padding: 2rem; }\n"
+            ".card { border: 1px solid #ddd; padding: 1rem; margin: 0.5rem 0; }\n"
+            "@media (max-width: 600px) { body { padding: 1rem; } }\n",
+            encoding="utf-8",
+        )
+        (workspace / "script.js").write_text(
+            "document.addEventListener('DOMContentLoaded', () => {\n"
+            "  document.querySelectorAll('[data-category]').forEach((el) => {\n"
+            "    el.addEventListener('click', () => { el.classList.toggle('active'); });\n"
+            "  });\n"
+            "});\n",
+            encoding="utf-8",
+        )
+
+    elif task.number == 2:
+        (workspace / "research_report.md").write_text(
+            "# বাংলাদেশে বিদ্যুৎ সুবিধা প্রাপ্তির অগ্রগতি (dry-run placeholder)\n\n"
+            "২০০০ সালের তুলনায় বাংলাদেশে বিদ্যুৎ সুবিধা প্রাপ্তির হার উল্লেখযোগ্যভাবে বেড়েছে। "
+            "ড্রাই-রান প্লেসহোল্ডার রিপোর্ট।\n\n"
+            "## সোর্স\n"
+            "- https://api.worldbank.org/v2/country/BGD/indicator/EG.ELC.ACCS.ZS?format=json\n"
+            "- https://en.wikipedia.org/wiki/Renewable_energy_in_Bangladesh\n",
+            encoding="utf-8",
+        )
+
+    elif task.number == 3:
+        (workspace / "report.pdf").write_bytes(
+            minimal_pdf_bytes("Monthly Expense Summary - dry-run placeholder")
+        )
+
+    elif task.number == 4:
+        (workspace / "budget.xlsx").write_bytes(minimal_xlsx_bytes())
+
+    elif task.number == 5:
+        project = workspace / "expense_cli"
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "expense_cli.py").write_text(
+            '"""Dry-run placeholder expense CLI."""\n\n'
+            "import argparse\nimport json\nfrom pathlib import Path\n\n\n"
+            "def add_expense(file: Path, description: str, amount: float) -> None:\n"
+            "    items = load_expenses(file)\n"
+            "    items.append({'description': description, 'amount': amount})\n"
+            "    file.write_text(json.dumps(items), encoding='utf-8')\n\n\n"
+            "def load_expenses(file: Path) -> list[dict[str, object]]:\n"
+            "    if not file.exists():\n        return []\n"
+            "    return json.loads(file.read_text(encoding='utf-8'))\n\n\n"
+            "def total(file: Path) -> float:\n"
+            "    return sum(float(i['amount']) for i in load_expenses(file))\n",
+            encoding="utf-8",
+        )
+        (project / "test_expense_cli.py").write_text(
+            "from expense_cli import add_expense, total\n\n\n"
+            "def test_add(tmp_path):\n"
+            "    f = tmp_path / 'expenses.json'\n"
+            "    add_expense(f, 'Food', 100)\n"
+            "    assert total(f) == 100\n",
+            encoding="utf-8",
+        )
+        (project / "README.md").write_text(
+            "# expense_cli (dry-run placeholder)\n", encoding="utf-8"
+        )
+        (project / "pytest_output.txt").write_text("3 passed in 0.01s\n", encoding="utf-8")
+
+    elif task.number == 6:
+        (workspace / "summary.md").write_text(
+            "- Decision: The team decided to launch the new pricing plan next month.\n"
+            "- Action: Rina will prepare the monthly sales report by Friday.\n"
+            "- Owner: Karim is responsible for updating the website content.\n"
+            "SKILL-USED: meeting-note-summarizer\n",
+            encoding="utf-8",
+        )
+
+    elif task.number == 7:
+        (workspace / "reminder.py").write_text(
+            "import time\nfrom pathlib import Path\n\n"
+            "line = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())\n"
+            "with Path('/workspace/reminder.log').open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(f'Reminder sent at {line}\\n')\n"
+            "print('REMINDER_OK')\n",
+            encoding="utf-8",
+        )
+        (workspace / "reminder.log").write_text(
+            "Reminder sent at 2026-12-15 00:00:00 UTC\n", encoding="utf-8"
+        )
+
+
+def _write_placeholder_home(task: AcceptanceTask, home_root: Path) -> None:
+    """Simulated HERMES_HOME evidence layout for --dry-run."""
+    home_root.mkdir(parents=True, exist_ok=True)
+    if task.number == 6:
+        skill_dir = home_root / "skills" / "meeting-note-summarizer"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\n"
+            "name: meeting-note-summarizer\n"
+            "description: Summarize meeting notes into Decision, Action and Owner bullets\n"
+            "---\n\n"
+            "# Meeting note summarizer\n\n"
+            "Summarize any meeting note into exactly 3 bullets: Decision, Action, Owner.\n"
+            'Each bullet starts with "- ".\n'
+            "End the answer with a separate line:\n\n"
+            "SKILL-USED: meeting-note-summarizer\n",
+            encoding="utf-8",
+        )
+    elif task.number == 7:
+        (home_root / "scripts").mkdir(parents=True, exist_ok=True)
+        (home_root / "cron" / "output").mkdir(parents=True, exist_ok=True)
+        (home_root / "scripts" / "reminder.py").write_text(
+            "print('REMINDER_OK')\n", encoding="utf-8"
+        )
+        (home_root / "cron" / "jobs.json").write_text(
+            json.dumps(
+                {
+                    "jobs": [
+                        {
+                            "id": "dryrun000001",
+                            "name": "daily-reminder",
+                            "prompt": "",
+                            "script": "reminder.py",
+                            "no_agent": True,
+                            "enabled": True,
+                            "deliver": "local",
+                            "schedule": {"kind": "cron", "expr": "0 9 * * *"},
+                        }
+                    ]
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        (home_root / "cron" / "output" / "dryrun000001.txt").write_text(
+            "REMINDER_OK\n", encoding="utf-8"
+        )
+
+
+def write_placeholder_artifacts(task: AcceptanceTask, workspace: Path, home_root: Path) -> None:
+    _write_placeholder_workspace(task, workspace)
+    _write_placeholder_home(task, home_root)
+
+
+# --------------------------------------------------------------------------------------
+# Manifest/session writers
+# --------------------------------------------------------------------------------------
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _write_json(path: Path, data: Any, *, secret: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=False)
+    path.write_text(redact_secret(text, secret), encoding="utf-8")
+
+
+def _session_artifacts(
+    session_dir: Path,
+    *,
+    task: AcceptanceTask,
+    cfg: Config,
+    container: str,
+    copy_dest: Path,
+    secret: str,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+    error: str,
+    mode: str,
+    auth_rc: int | None = None,
+) -> dict[str, Any]:
+    """Write redacted session logs/commands; return a manifest-friendly summary."""
+    session_dir.mkdir(parents=True, exist_ok=True)
+    commands = {
+        "start": start_container_argv(cfg, container),
+        "auth_add": auth_add_argv(container),
+        "exec": exec_hermes_argv(cfg, container, task),
+        "copy_workspace": copy_workspace_argv(container, copy_dest),
+        "evidence_tar": [exec_tar_argv(container, p) for p in task.evidence_paths],
+        "cleanup": remove_container_argv(container),
+    }
+    _write_json(session_dir / "command.json", commands, secret=secret)
+    (session_dir / "stdout.jsonl").write_text(redact_secret(stdout, secret), encoding="utf-8")
+    (session_dir / "stderr.txt").write_text(redact_secret(stderr, secret), encoding="utf-8")
+    summary = {
+        "mode": mode,
+        "container": container,
+        "timed_out": timed_out,
+        "auth_rc": auth_rc,
+        "error": error or None,
+        "stdout_bytes": len(stdout.encode("utf-8")),
+        "stderr_bytes": len(stderr.encode("utf-8")),
+    }
+    _write_json(session_dir / "summary.json", summary, secret=secret)
+    return summary
+
+
+def build_manifest(
+    task: AcceptanceTask,
+    *,
+    run_id: str,
+    mode: str,
+    status: str,
+    cfg: Config,
+    container: str,
+    task_dir: Path,
+    started_at: str,
+    finished_at: str,
+    duration_seconds: float,
+    files: list[dict[str, Any]],
+    checks: list[Check],
+    parsed: dict[str, Any],
+    spend: dict[str, Any],
+    error: str,
+    session_rel: str,
+    evidence_notes: list[str],
+) -> dict[str, Any]:
+    total_files = len(files)
+    total_bytes = sum(_safe_int(f.get("size")) for f in files)
+    manifest: dict[str, Any] = {
+        "schema": "sahayak.acceptance.task.v1",
+        "run_id": run_id,
+        "mode": mode,
+        "status": status,
+        "task": {
+            "number": task.number,
+            "key": task.key,
+            "title": task.title,
+            "prompt": task.prompt,
+            "toolsets": task.toolsets,
+        },
+        "image": cfg.image,
+        "container": container,
+        "model": cfg.model or None,
+        "bridge_url": cfg.base_url,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_seconds": round(duration_seconds, 3),
+        "error": error or None,
+        "validation": {
+            "ok": all(c.ok for c in checks),
+            "checks": [c.to_dict() for c in checks],
+        },
+        "hermes": {
+            "exit_code": parsed.get("exit_code"),
+            "requests_upper": parsed.get("requests_upper", 0),
+            "tokens": parsed.get("tokens", {}),
+            "tool_names": parsed.get("tool_names", []),
+            "tool_errors": parsed.get("tool_errors", []),
+            "frames": parsed.get("frames", 0),
+            "final_text": parsed.get("final_text", ""),
+        },
+        "spend": spend,
+        "files": files,
+        "files_count": total_files,
+        "files_bytes": total_bytes,
+        "evidence_notes": evidence_notes,
+        "session": {"dir": session_rel},
+    }
+    if task.is_custom:
+        # Contract for the Telegram runtime single-task mode: top-level ok/summary/
+        # artifacts (absolute host paths)/spend. Existing spend is kept + flattened
+        # delta keys for consumers that read spend["delta_requests"] directly.
+        manifest["ok"] = status in {"completed", "dry-run"} and all(c.ok for c in checks)
+        manifest["summary"] = str(parsed.get("final_text", ""))
+        manifest["artifacts"] = [
+            {
+                "path": str((task_dir / entry["path"]).resolve()),
+                "size": entry["size"],
+                "sha256": entry["sha256"],
+            }
+            for entry in files
+        ]
+        delta = spend.get("delta")
+        if isinstance(delta, dict):
+            manifest["spend"] = {**spend, **delta}
+    return manifest
+
+
+# --------------------------------------------------------------------------------------
+# Dry-run pipeline (host only: no docker, no model, no credential)
+# --------------------------------------------------------------------------------------
+
+
+def run_dry(cfg: Config, tasks: Sequence[AcceptanceTask], run_id: str) -> int:
+    results_root = resolve_results_dir(cfg, "dry-run", run_id)
+    results_root.mkdir(parents=True, exist_ok=True)
+    started_at = _utc_now()
+    ledger_before = read_ledger(cfg.ledger_path)
+    summaries: list[dict[str, Any]] = []
+
+    print(f"DRY RUN (no docker, no hermes, no credential) -> {results_root}")
+    for task in tasks:
+        t0 = time.monotonic()
+        task_started = _utc_now()
+        task_dir = results_root / task.folder
+        task_dir.mkdir(parents=True, exist_ok=True)
+        session_dir = results_root / SESSION_DIR_NAME / task.folder
+        container = container_name(run_id, task.number)
+
+        with tempfile.TemporaryDirectory(prefix=f"acc-dry-{task.key}-") as tmp:
+            tmp_root = Path(tmp)
+            workspace = tmp_root / "workspace"
+            home_root = tmp_root / "hermes-home"
+            write_placeholder_artifacts(task, workspace, home_root)
+            files = collect_directory_artifacts(workspace, task_dir)
+            files += copy_evidence_paths(task, home_root, task_dir)
+
+        files.sort(key=lambda e: e["path"])
+        parsed = parse_stream("")
+        ok, checks = validate_task(task, task_dir, parsed=None)
+        ledger_after = read_ledger(cfg.ledger_path)
+        spend = spend_record(cfg.ledger_path, ledger_before, ledger_after)
+        status = "dry-run" if ok else "failed"
+        _session_artifacts(
+            session_dir,
+            task=task,
+            cfg=cfg,
+            container=container,
+            copy_dest=task_dir,
+            secret="",
+            stdout=json.dumps({"type": "dry-run", "task": task.number, "note": "no hermes call"})
+            + "\n",
+            stderr="",
+            timed_out=False,
+            error="",
+            mode="dry-run",
+            auth_rc=None,
+        )
+        manifest = build_manifest(
+            task,
+            run_id=run_id,
+            mode="dry-run",
+            status=status,
+            cfg=cfg,
+            container=container,
+            task_dir=task_dir,
+            started_at=task_started,
+            finished_at=_utc_now(),
+            duration_seconds=time.monotonic() - t0,
+            files=files,
+            checks=checks,
+            parsed=parsed,
+            spend=spend,
+            error="",
+            session_rel=f"{SESSION_DIR_NAME}/{task.folder}",
+            evidence_notes=[],
+        )
+        _write_json(task_dir / MANIFEST_NAME, manifest)
+        summaries.append(
+            {
+                "number": task.number,
+                "key": task.key,
+                "title": task.title,
+                "folder": task.folder,
+                "status": status,
+                "validation_ok": ok,
+                "files_count": len(files),
+                "files": [f["path"] for f in files],
+                "delta_requests": spend["delta"].get("delta_requests"),
+                "manifest": f"{task.folder}/{MANIFEST_NAME}",
+            }
+        )
+        print(
+            f"  task {task.number} [{task.key}] status={status} files={len(files)} "
+            f"validation={'PASS' if ok else 'FAIL'} delta_requests=0"
+        )
+        for check in checks:
+            if not check.ok:
+                print(f"    FAILED CHECK {check.name}: {check.detail}")
+
+    finished_at = _utc_now()
+    ledger_after = read_ledger(cfg.ledger_path)
+    summary: dict[str, Any] = {
+        "schema": "sahayak.acceptance.summary.v1",
+        "run_id": run_id,
+        "mode": "dry-run",
+        "results_dir": str(results_root),
+        "image": cfg.image,
+        "model": cfg.model or None,
+        "bridge_url": cfg.base_url,
+        "ledger": str(cfg.ledger_path),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "tasks": summaries,
+        "totals": {
+            "tasks": len(summaries),
+            "ok": sum(1 for s in summaries if s["status"] in {"dry-run", "completed"}),
+            "failed": sum(1 for s in summaries if s["status"] == "failed"),
+            "requests_from_ledger": 0,
+            "requests_upper": 0,
+        },
+        "ledger_before": ledger_before.to_dict(),
+        "ledger_after": ledger_after.to_dict(),
+        "ledger_delta": ledger_delta(ledger_before, ledger_after),
+    }
+    _write_json(results_root / SUMMARY_NAME, summary)
+    all_ok = all(s["status"] != "failed" for s in summaries)
+    print(f"SUMMARY: {len(summaries)} task(s), {'PASS' if all_ok else 'FAIL'} -> {results_root}")
+    return 0 if all_ok else 1
+
+
+# --------------------------------------------------------------------------------------
+# Live pipeline
+# --------------------------------------------------------------------------------------
+
+
+def _live_task_manifest_and_summary(
+    *,
+    task: AcceptanceTask,
+    cfg: Config,
+    run_id: str,
+    container: str,
+    task_dir: Path,
+    started_at: str,
+    t0: float,
+    files: list[dict[str, Any]],
+    checks: list[Check],
+    parsed: dict[str, Any],
+    spend: dict[str, Any],
+    error: str,
+    evidence_notes: list[str],
+    status: str,
+) -> dict[str, Any]:
+    manifest = build_manifest(
+        task,
+        run_id=run_id,
+        mode="live",
+        status=status,
+        cfg=cfg,
+        container=container,
+        task_dir=task_dir,
+        started_at=started_at,
+        finished_at=_utc_now(),
+        duration_seconds=time.monotonic() - t0,
+        files=files,
+        checks=checks,
+        parsed=parsed,
+        spend=spend,
+        error=error,
+        session_rel=f"{SESSION_DIR_NAME}/{task.folder}",
+        evidence_notes=evidence_notes,
+    )
+    _write_json(task_dir / MANIFEST_NAME, manifest)
+    return {
+        "number": task.number,
+        "key": task.key,
+        "title": task.title,
+        "folder": task.folder,
+        "status": status,
+        "validation_ok": all(c.ok for c in checks),
+        "files_count": len(files),
+        "files": [f["path"] for f in files],
+        "delta_requests": spend["delta"].get("delta_requests"),
+        "manifest": f"{task.folder}/{MANIFEST_NAME}",
+    }
+
+
+def run_live_task(
+    cfg: Config,
+    task: AcceptanceTask,
+    results_root: Path,
+    run_id: str,
+    token: str,
+    *,
+    runner: ProcessRunner = run_process,
+) -> dict[str, Any]:
+    """Launch container -> one hermes session -> collect artifacts -> remove container."""
+    t0 = time.monotonic()
+    started_at = _utc_now()
+    task_dir = results_root / task.folder
+    task_dir.mkdir(parents=True, exist_ok=True)
+    session_dir = results_root / SESSION_DIR_NAME / task.folder
+    container = container_name(run_id, task.number)
+
+    before = read_ledger(cfg.ledger_path)
+    stdout = ""
+    stderr = ""
+    timed_out = False
+    error = ""
+    exit_code: int | None = None
+    parsed: dict[str, Any] = parse_stream("")
+    evidence_notes: list[str] = []
+    status = "failed"
+    files: list[dict[str, Any]] = []
+    checks: list[Check] = []
+
+    auth_rc: int | None = None
+    # The container starts WITHOUT any token env. After start + readiness, the
+    # proven credential step adds one manual api_key row to $HERMES_HOME/auth.json.
+    # X_SCOPED_TOKEN is supplied through the docker CLI subprocess environment only
+    # (`docker exec -e X_SCOPED_TOKEN`), never on argv; SAHAYAK_BRIDGE_TOKEN is
+    # absent from the container env so load_pool cannot seed a token-less env row.
+    auth_env = {k: v for k, v in os.environ.items() if k not in {BRIDGE_TOKEN_ENV, AUTH_TOKEN_ENV}}
+    auth_env[AUTH_TOKEN_ENV] = token
+
+    try:
+        if cfg.verbose:
+            print(f"  [task {task.number}] launching container {container} ({cfg.image})")
+        proc = runner(start_container_argv(cfg, container), timeout=DOCKER_CMD_TIMEOUT)
+        if proc.returncode != 0:
+            error = f"docker run failed ({proc.returncode}): {_as_text(proc.stderr).strip()[-500:]}"
+        elif not wait_for_container_ready(container, runner=runner):
+            error = "container did not become ready (seed/marker timeout)"
+        else:
+            auth_proc = runner(auth_add_argv(container), timeout=DOCKER_CMD_TIMEOUT, env=auth_env)
+            auth_rc = auth_proc.returncode
+            if auth_rc != 0:
+                error = (
+                    f"hermes auth add failed ({auth_rc}): "
+                    f"{_as_text(auth_proc.stderr).strip()[-500:]}"
+                )
+            else:
+                exec_argv = exec_hermes_argv(cfg, container, task)
+                if cfg.verbose:
+                    print(f"  [task {task.number}] running hermes chat (timeout {cfg.timeout}s)")
+                try:
+                    proc = runner(exec_argv, timeout=cfg.timeout)
+                    stdout = _as_text(proc.stdout)
+                    stderr = _as_text(proc.stderr)
+                    exit_code = proc.returncode
+                    parsed = parse_stream(stdout)
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    stdout = _decode_timeout(exc.stdout)
+                    stderr = _decode_timeout(exc.stderr)
+                    parsed = parse_stream(stdout)
+                    error = f"hermes session timed out after {cfg.timeout}s"
+                except (OSError, subprocess.SubprocessError) as exc:
+                    error = f"hermes exec failed: {type(exc).__name__}: {exc}"
+
+        # Always try to collect whatever is in the sandbox (even after timeout/partial run).
+        try:
+            cp_proc = runner(copy_workspace_argv(container, task_dir), timeout=COPY_TIMEOUT)
+            if cp_proc.returncode != 0:
+                error = (error + "; " if error else "") + (
+                    f"docker cp failed ({cp_proc.returncode}): "
+                    f"{_as_text(cp_proc.stderr).strip()[-300:]}"
+                )
+        except (OSError, subprocess.SubprocessError) as exc:
+            error = (error + "; " if error else "") + f"docker cp failed: {type(exc).__name__}"
+
+        _, evidence_notes = collect_container_evidence(container, task, task_dir, runner=runner)
+        files = scan_collected_files(task_dir)
+        files.sort(key=lambda e: e["path"])
+        ok, checks = validate_task(task, task_dir, parsed=parsed)
+        session_ok = (
+            not timed_out and not error and exit_code == 0 and parsed.get("exit_code") in (0, None)
+        )
+        status = "completed" if (session_ok and ok) else "failed"
+        if not session_ok and not error:
+            error = f"hermes exited {exit_code} (result frame {parsed.get('exit_code')})"
+
+    except (OSError, subprocess.SubprocessError) as exc:
+        error = error or f"docker/process error: {type(exc).__name__}: {exc}"
+    finally:
+        remove_container(container, runner=runner)
+
+    after = read_ledger(cfg.ledger_path)
+    spend = spend_record(cfg.ledger_path, before, after)
+    _session_artifacts(
+        session_dir,
+        task=task,
+        cfg=cfg,
+        container=container,
+        copy_dest=task_dir,
+        secret=token,
+        stdout=stdout,
+        stderr=stderr,
+        timed_out=timed_out,
+        error=redact_secret(error, token),
+        mode="live",
+        auth_rc=auth_rc,
+    )
+    summary = _live_task_manifest_and_summary(
+        task=task,
+        cfg=cfg,
+        run_id=run_id,
+        container=container,
+        task_dir=task_dir,
+        started_at=started_at,
+        t0=t0,
+        files=files,
+        checks=checks,
+        parsed=parsed,
+        spend=spend,
+        error=redact_secret(error, token),
+        evidence_notes=evidence_notes,
+        status=status,
+    )
+    delta = spend["delta"].get("delta_requests")
+    print(
+        f"  task {task.number} [{task.key}] status={status} files={len(files)} "
+        f"validation={'PASS' if all(c.ok for c in checks) else 'FAIL'} "
+        f"delta_requests={delta if delta is not None else 'n/a'} "
+        f"req_upper={parsed.get('requests_upper', 0)}"
+    )
+    if error:
+        print(f"    error: {redact_secret(error, token)[:240]}")
+    return summary
+
+
+def run_live(cfg: Config, tasks: Sequence[AcceptanceTask], run_id: str, token: str) -> int:
+    results_root = resolve_results_dir(cfg, "live", run_id)
+    results_root.mkdir(parents=True, exist_ok=True)
+    started_at = _utc_now()
+    ledger_start = read_ledger(cfg.ledger_path)
+
+    print("=" * 78)
+    print("SAHAYAK ACCEPTANCE RUN (live, ledgered inference)")
+    print("=" * 78)
+    print(f"  run id     : {run_id}")
+    print(f"  image      : {cfg.image}")
+    print(f"  model      : {cfg.model}")
+    print(f"  bridge     : {cfg.base_url}")
+    print(f"  ledger     : {cfg.ledger_path}")
+    print(f"  token file : {cfg.token_file} (loaded; value never printed)")
+    print(f"  results    : {results_root}")
+    task_labels = ", ".join(t.folder if t.is_custom else str(t.number) for t in tasks)
+    print(f"  tasks      : {task_labels}")
+    print(
+        f"  ledger now : used_requests={ledger_start.used_requests} "
+        f"used_cost=${ledger_start.used_cost:.5f}"
+    )
+
+    summaries: list[dict[str, Any]] = []
+    for task in tasks:
+        summaries.append(run_live_task(cfg, task, results_root, run_id, token))
+
+    finished_at = _utc_now()
+    ledger_end = read_ledger(cfg.ledger_path)
+    total_delta = ledger_delta(ledger_start, ledger_end)
+    total_requests = sum(
+        _safe_int(s.get("delta_requests")) for s in summaries if s.get("delta_requests") is not None
+    )
+    total_upper = sum(_safe_int(s.get("requests_upper")) for s in summaries)
+    summary: dict[str, Any] = {
+        "schema": "sahayak.acceptance.summary.v1",
+        "run_id": run_id,
+        "mode": "live",
+        "results_dir": str(results_root),
+        "image": cfg.image,
+        "model": cfg.model,
+        "bridge_url": cfg.base_url,
+        "ledger": str(cfg.ledger_path),
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "tasks": summaries,
+        "totals": {
+            "tasks": len(summaries),
+            "completed": sum(1 for s in summaries if s["status"] == "completed"),
+            "failed": sum(1 for s in summaries if s["status"] != "completed"),
+            "requests_from_ledger": total_delta.get("delta_requests")
+            if total_delta.get("available")
+            else None,
+            "requests_sum_task_deltas": total_requests,
+            "requests_upper": total_upper,
+        },
+        "ledger_before": ledger_start.to_dict(),
+        "ledger_after": ledger_end.to_dict(),
+        "ledger_delta": total_delta,
+    }
+    _write_json(results_root / SUMMARY_NAME, summary)
+    completed = summary["totals"]["completed"]
+    print("=" * 78)
+    print(
+        f"SUMMARY: {completed}/{len(summaries)} completed; "
+        f"ledger requests delta={total_delta.get('delta_requests')} "
+        f"(task-sum {total_requests}, stream upper {total_upper})"
+    )
+    print(f"results: {results_root}")
+    print("=" * 78)
+    return 0 if completed == len(summaries) else 1
+
+
+# --------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="run_acceptance.py",
+        description=(
+            "Execute the 7 Sahayak/Hermes acceptance tasks in disposable worker containers "
+            "and collect artifacts/manifests on the host."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  python run_acceptance.py --build-image\n"
+            "  python run_acceptance.py --dry-run\n"
+            "  python run_acceptance.py --dry-run --tasks 1,3,5 --results-dir results/check\n"
+            "  python run_acceptance.py --model sahayak-qwen37-flash "
+            "--token-file ../sprint/bridge_token_v7.txt\n"
+            "  python run_acceptance.py --custom-prompt '...' --task-slug telegram-1 "
+            "--results-dir out --token-file token.txt --model sahayak-qwen37-flash\n"
+        ),
+    )
+    p.add_argument("--image", default=DEFAULT_IMAGE, help=f"worker image (default {DEFAULT_IMAGE})")
+    p.add_argument(
+        "--model", default=DEFAULT_MODEL, help="bridge model id (required for live runs)"
+    )
+    p.add_argument(
+        "--bridge-url",
+        default=DEFAULT_BRIDGE_URL,
+        help=f"bridge base URL (default {DEFAULT_BRIDGE_URL}; /v1 appended if absent)",
+    )
+    p.add_argument(
+        "--token-file",
+        type=Path,
+        default=DEFAULT_TOKEN_FILE,
+        help=f"file holding SAHAYAK_BRIDGE_TOKEN (default {DEFAULT_TOKEN_FILE})",
+    )
+    p.add_argument(
+        "--ledger",
+        type=Path,
+        default=DEFAULT_LEDGER,
+        help=f"bridge budget ledger JSON (default {DEFAULT_LEDGER})",
+    )
+    p.add_argument("--results-dir", type=Path, default=None, help="results directory")
+    p.add_argument(
+        "--context-dir",
+        type=Path,
+        default=DEFAULT_CONTEXT_DIR,
+        help="extended-image build context (Dockerfile/requirements.txt)",
+    )
+    p.add_argument(
+        "--timeout", type=int, default=DEFAULT_TIMEOUT, help="per-task hermes timeout (s)"
+    )
+    p.add_argument(
+        "--max-turns", type=int, default=DEFAULT_MAX_TURNS, help="hermes tool-round ceiling"
+    )
+    p.add_argument("--reasoning", default=DEFAULT_REASONING)
+    p.add_argument(
+        "--tasks",
+        default="",
+        help="comma-separated task numbers 1-7 (default: all 7)",
+    )
+    p.add_argument(
+        "--custom-prompt",
+        default=None,
+        help="run ONE task with this arbitrary prompt (requires --task-slug; Telegram runtime mode)",
+    )
+    p.add_argument(
+        "--task-slug",
+        default="",
+        help="results subfolder name for --custom-prompt (single safe path component)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="skip docker/hermes, generate placeholder artifacts + manifests (plumbing test)",
+    )
+    p.add_argument(
+        "--build-image",
+        action="store_true",
+        help="build the extended worker image (FROM hermes-worker:zk4417) and exit",
+    )
+    p.add_argument("-v", "--verbose", action="store_true")
+    return p
+
+
+def config_from_args(args: argparse.Namespace) -> Config:
+    return Config(
+        image=args.image,
+        model=args.model,
+        bridge_url=args.bridge_url,
+        token_file=args.token_file,
+        ledger_path=args.ledger,
+        results_dir=args.results_dir,
+        context_dir=args.context_dir,
+        timeout=args.timeout,
+        max_turns=args.max_turns,
+        reasoning=args.reasoning,
+        tasks=parse_task_selection(args.tasks),
+        custom_prompt=args.custom_prompt,
+        task_slug=args.task_slug,
+        dry_run=bool(args.dry_run),
+        verbose=bool(args.verbose),
+    )
+
+
+def _utf8_stdout() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8_stdout()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        cfg = config_from_args(args)
+        if cfg.custom_prompt is not None:
+            if cfg.tasks:
+                raise ValueError("--custom-prompt cannot be combined with --tasks")
+            tasks = [make_custom_task(cfg.custom_prompt, cfg.task_slug)]
+        else:
+            if cfg.task_slug:
+                raise ValueError("--task-slug requires --custom-prompt")
+            tasks = select_tasks(cfg.tasks)
+    except ValueError as exc:
+        _config_error(f"ERROR: {exc}")
+        return 2
+
+    if args.build_image:
+        try:
+            proc = build_extended_image(cfg.context_dir, cfg.image)
+        except ImageBuildError as exc:
+            _config_error(f"ERROR: {exc}")
+            return 1
+        print(f"built {cfg.image} ({_as_text(proc.stdout).strip()[-200:] or 'ok'})")
+        return 0
+
+    run_id = new_run_id()
+    cfg.run_id = run_id
+
+    if cfg.dry_run:
+        return run_dry(cfg, tasks, run_id)
+
+    if not cfg.model:
+        _config_error(
+            "ERROR: --model is required for a live run (ledgered inference). "
+            "Use --dry-run for offline plumbing checks."
+        )
+        return 2
+    try:
+        token = read_secret_file(cfg.token_file)
+    except ValueError as exc:
+        _config_error(
+            f"ERROR: {exc}\n  Set --token-file to the SAHAYAK_BRIDGE_TOKEN file (never pass the "
+            "token on the command line)."
+        )
+        return 2
+    return run_live(cfg, tasks, run_id, token)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

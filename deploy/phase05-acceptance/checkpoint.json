@@ -1,0 +1,46 @@
+{
+  "schema": "sahayak.phase05.runtime.v1",
+  "source_tag": "sahayak-v2-phase05-accepted",
+  "source_base_revision": "b821b0b481f46cb5b6a78b20b718e4f71d339854",
+  "production_base_revision": "0f6a2c69ad6830f97374e241dd4de730f1b8c83b",
+  "runtime": {
+    "module": "apps.run_lite",
+    "python": "3.12",
+    "database": "SQLite",
+    "queue": "InlineQueue",
+    "telegram_mode": "polling"
+  },
+  "hermes": {
+    "pinned_source_revision": "d569a99e186763c0fd318250a5d73068d910e828",
+    "provider_plugin": "sahayak-bridge",
+    "worker_image": "hermes-worker:zk4417-acceptance",
+    "worker_image_id": "sha256:120d0e4a489ddd751fbac7eb6a22aeecd96134c843c86247036ea05259338225",
+    "base_image": "hermes-worker:zk4417",
+    "base_image_id": "sha256:7a08f3733eb2da53502f754527e67f0c335619694dc3ec4eb7fb750ce8adbac8",
+    "container_user": "10001:10001",
+    "max_turns": 16,
+    "reasoning": "none"
+  },
+  "bridge": {
+    "host_url": "http://127.0.0.1:8791/v1",
+    "container_url": "http://host.docker.internal:8791/v1",
+    "hermes_model": "sahayak-qwen37-flash",
+    "upstream_model": "qwen3.7-flash",
+    "per_response_max_output_tokens": 8192,
+    "successful_output_reconciliation": true,
+    "rolling_authorization": {
+      "window_seconds": 86400,
+      "max_requests": 200,
+      "max_input_tokens": 4000000,
+      "max_output_tokens": 200000,
+      "max_cost_usd": 0.1
+    }
+  },
+  "configuration": {
+    "environment_template": ".env.example",
+    "application_dependency_lock": "uv.lock",
+    "worker_dependency_lock": "deploy/phase05-acceptance/requirements.txt",
+    "worker_dockerfile": "deploy/phase05-acceptance/Dockerfile",
+    "cloud_integrations_required": false
+  }
+}

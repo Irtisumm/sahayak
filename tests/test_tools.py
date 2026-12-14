@@ -45,10 +45,7 @@ async def test_current_time_tool_default_dhaka() -> None:
     out = await run_sandboxed(get_current_time)
     assert "Asia/Dhaka" in out
     assert any(
-        day in out
-        for day in (
-            "শনিবার", "রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার"
-        )
+        day in out for day in ("শনিবার", "রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার")
     )
 
 
