@@ -32,12 +32,14 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     LargeBinary,
     Text,
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -552,6 +554,131 @@ class ProceduralSkill(Base):
     steps_or_tools: Mapped[Any] = mapped_column(_JSON, default=list)
     description: Mapped[str | None] = mapped_column(Text)
     success_count: Mapped[int | None] = mapped_column(default=0)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class MemoryFact(Base):
+    """Structured, typed, lifecycle-aware personal fact (Phase 02).
+
+    The durable semantic-memory store. Superseding does NOT overwrite in place:
+    the old row gets ``status='superseded'`` + ``superseded_by`` so history stays
+    auditable and a correction is reversible. Forgotten rows get
+    ``status='forgotten'`` (``forgotten_facts`` remains the key-only tombstone).
+    ``dedupe_hash`` makes repeat ingestion of the same (key, value) idempotent.
+    """
+
+    __tablename__ = "memory_facts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'superseded', 'forgotten', 'expired')",
+            name="ck_memory_facts_status",
+        ),
+        # Exactly ONE active value per (user, key): a partial unique index keeps
+        # concurrent writers from creating duplicate active rows, while still
+        # allowing historical superseded/forgotten rows with the same hash.
+        Index(
+            "uq_memory_facts_active_key",
+            "user_id",
+            "key",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    key: Mapped[str] = mapped_column(Text, nullable=False)  # canonical key
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    value_type: Mapped[str] = mapped_column(Text, nullable=False, default="text")
+    confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.9)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
+    language: Mapped[str | None] = mapped_column(Text)  # bn | en | mixed
+    # Provenance
+    source_message_id: Mapped[int | None] = mapped_column(_BIGPK)
+    source_text: Mapped[str | None] = mapped_column(Text)
+    source_kind: Mapped[str | None] = mapped_column(Text)  # explicit_user | inferred
+    # Lifecycle
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    superseded_by: Mapped[int | None] = mapped_column(_BIGPK)
+    dedupe_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class MemoryEpisode(Base):
+    """Episodic memory: an important event, outcome or learned experience.
+
+    Bounded growth is enforced by the store (dedupe on ``dedupe_hash`` plus a
+    per-user cap that evicts the lowest-salience, oldest episodes).
+    """
+
+    __tablename__ = "memory_episodes"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('event', 'task_outcome', 'project', 'lesson', 'experience')",
+            name="ck_memory_episodes_kind",
+        ),
+        UniqueConstraint("user_id", "dedupe_hash", name="uq_memory_episodes_dedupe"),
+    )
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False, default="event")
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    salience: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    keywords: Mapped[str | None] = mapped_column(Text)
+    source_message_id: Mapped[int | None] = mapped_column(_BIGPK)
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dedupe_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class MemoryEmbedding(Base):
+    """Versioned vector index entry for a fact or episode (Phase 02B).
+
+    Keyed by ``model_id`` so a model change is a *reindex*, never a silent
+    mismatch: retrieval only uses vectors whose ``model_id`` and ``dim`` match the
+    active provider, and stale rows are ignored until reindexed. The vector is
+    stored as JSON (dialect-portable) because retrieval runs locally at a bounded
+    scale; no external vector database is involved.
+    """
+
+    __tablename__ = "memory_embeddings"
+    __table_args__ = (
+        CheckConstraint("target_kind IN ('fact', 'episode')", name="ck_memory_embeddings_kind"),
+        UniqueConstraint(
+            "user_id",
+            "target_kind",
+            "target_id",
+            "model_id",
+            name="uq_memory_embeddings_target",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(_BIGPK, primary_key=True, autoincrement=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    target_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    target_id: Mapped[int] = mapped_column(_BIGPK, nullable=False)
+    model_id: Mapped[str] = mapped_column(Text, nullable=False)
+    dim: Mapped[int] = mapped_column(Integer, nullable=False)
+    vector: Mapped[Any] = mapped_column(_JSON, nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

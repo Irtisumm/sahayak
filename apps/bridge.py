@@ -231,6 +231,14 @@ async def assemble_context_block(
         if sanitized.strip():
             parts.append("[Recent Conversation]\n" + sanitized)
 
+    # Phase 02: structured + episodic knowledge block (tombstone-filtered, and it
+    # reports its own retrieval mode so a degraded keyword-only run is labelled).
+    from apps.memory_v2 import knowledge_block
+
+    kb = await knowledge_block(session, user_id, text)
+    if kb:
+        parts.append(kb)
+
     return "" if not parts else "\n\n".join(parts)
 
 

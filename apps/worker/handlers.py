@@ -298,6 +298,16 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
         except Exception:
             log.warning("memory.unavailable", exc_info=True)
 
+        # Phase 02: ingest structured facts + episodic memory for this turn.
+        # Rule-based extraction is pure/local (no model call), so it is safe here;
+        # the integration layer swallows its own errors, so a memory failure can
+        # never break the reply. A future model-assisted extractor must run
+        # OUTSIDE this transaction (see docs/PHASE02_INTELLIGENT_MEMORY_PLAN.md).
+        if user_id is not None:
+            from apps.memory_v2 import ingest_turn
+
+            await ingest_turn(session, user_id, text, source_message_id=inbound.id)
+
         # Forget intent - handled deterministically, with honest outcomes only.
         forget_target = detect_forget_intent(text)
         if forget_all_requested(text) and user_id is not None:
@@ -378,6 +388,15 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
             )
         await session.commit()
     # TX-A closed - the LLM call below holds NO database lock.
+
+    # Phase 02B: bounded LLM-assisted extraction. Gated inside the helper to
+    # first-person statements the rule extractor could not read (e.g. Romanized
+    # Bengali), and it opens its own short session, so no model call ever happens
+    # inside a write transaction.
+    if user_id is not None and unified.type == "text":
+        from apps.memory_v2 import llm_assist_ingest
+
+        await llm_assist_ingest(deps, user_id, text, source_message_id=inbound.id)
 
     if deterministic_reply_text is not None:
         return deterministic_reply_text

@@ -26,6 +26,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.db.models import ForgottenFact, MemoryChunk, Message, UserPreference
+from core.memory.facts import contains_secret
 
 log = structlog.get_logger("apps.memory")
 
@@ -326,6 +327,10 @@ async def save_preferences(
         if value == "":
             if row is not None:
                 await session.delete(row)
+            # Phase 02B: keep the structured store consistent with the deletion.
+            from apps.memory_v2 import forget_in_store
+
+            await forget_in_store(session, user_id, key)
             continue
         if row is None:
             session.add(
@@ -347,6 +352,11 @@ async def save_preferences(
                 row.value = value
                 row.source_text = source_text
                 row.confidence = 1.0
+        # Phase 02B: mirror the write into the structured store so the legacy
+        # profile and memory_facts can never hold different active values.
+        from apps.memory_v2 import mirror_preference
+
+        await mirror_preference(session, user_id, key, value, source_text)
 
 
 async def load_preferences(session: AsyncSession, user_id: object) -> dict[str, str]:
@@ -427,6 +437,13 @@ async def forget_fact(session: AsyncSession, user_id: object, target_phrase: str
         if tokens and any(tok in haystack for tok in tokens):
             await session.delete(chunk)
 
+    # Phase 02: keep the structured store consistent with the tombstone so the
+    # fact cannot resurface through the new retrieval path either.
+    if tomb_key:
+        from apps.memory_v2 import forget_in_store
+
+        await forget_in_store(session, user_id, tomb_key)
+
     if deleted:
         return "deleted"
     return "suppressed"
@@ -454,6 +471,9 @@ def sanitize_memory_text(text: str, prefs: dict[str, str], forgotten: set[str]) 
     kept: list[str] = []
     for line in text.splitlines():
         if _mentions_forgotten(line, forgotten):
+            continue
+        # Phase 02B: credentials must never re-enter the prompt via any path.
+        if contains_secret(line):
             continue
         superseded = False
         lowered = line.lower()
@@ -496,6 +516,16 @@ async def find_fact_answer(session: AsyncSession, user_id: object, text: str) ->
         for tok in key_tokens(key):
             if len(tok) > 1 and tok in text.lower():
                 return "আমি সেটা আপনার অনুরোধে ভুলে গিয়েছি।"
+
+    # Phase 02: structured-memory fallback. Canonical keys + aliases give
+    # cross-language recall (learned in Bengali, asked in English, or vice versa),
+    # and the lookup is tombstone-filtered so it cannot resurrect a forgotten key.
+    from apps.memory_v2 import recall_fact_pair
+
+    pair = await recall_fact_pair(session, user_id, text)
+    if pair is not None:
+        display = pair[0].replace("_", " ")
+        return f"{display}: {pair[1]}"
     return None
 
 
@@ -633,6 +663,10 @@ async def add_memory_chunk(
     content: str,
     chunk_type: str = "conversation",
 ) -> None:
+    # Never persist credential-shaped content into episodic chunks.
+    if contains_secret(content):
+        log.info("memory.chunk_refused_secret", chunk_type=chunk_type)
+        return
     session.add(
         MemoryChunk(
             user_id=user_id,

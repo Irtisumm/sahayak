@@ -64,6 +64,17 @@ class Settings(BaseSettings):
     memory_context_messages: int = Field(default=10, ge=1)
     # Step 4: how many recent turns are retained per conversation (storage)
     memory_max_messages: int = Field(default=20, ge=1)
+    # Phase 02: local semantic memory (BGE-M3 via Ollama). Disabled by default so
+    # the deterministic keyword+structured path is always the safe baseline.
+    memory_semantic_enabled: bool = False
+    memory_embedding_model: str = "bge-m3:latest"
+    memory_embedding_dim: int = Field(default=1024, ge=1)
+    # Interactive latency budget for a WHOLE retrieval call. If semantic scoring
+    # cannot finish inside it, retrieval falls back to structured+keyword.
+    memory_interactive_budget_ms: int = Field(default=800, ge=50)
+    # Separate, generous timeout for cold model load / background indexing — never
+    # applied to an interactive reply.
+    memory_embed_timeout_seconds: float = Field(default=90.0, gt=0)
     bot_reply_language: str = "bn"
     owner_name: str = "মালিক"
     # Owner's local timezone used by get_current_time and the system prompt.
