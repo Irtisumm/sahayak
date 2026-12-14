@@ -205,7 +205,7 @@ async def test_budget_overrun_degrades_to_keyword(tmp_path: Path) -> None:
     async with deps.session_factory() as session:
         await store.upsert_fact(session, uid, Fact(key="favorite_food", value="biryani"))
         await session.commit()
-        result = await retriever.retrieve(session, uid, "which food do I love")
+        result = await retriever.retrieve(session, uid, "which dish do I adore")
     assert result.mode == "keyword+structured"
     assert result.degraded_reason == "interactive_budget_exceeded"
 

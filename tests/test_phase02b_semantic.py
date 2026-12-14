@@ -282,10 +282,21 @@ ROMANIZED = {
 }
 
 
-async def test_rule_extractor_finds_nothing_for_romanized() -> None:
+async def test_rule_extractor_handles_banglish_name_statements() -> None:
+    """The rules gained a bounded Banglish "<entity> (er) nam <value>" pattern.
+
+    It is generic (any entity), so the name form no longer depends on the LLM,
+    while other Romanized phrasings still do.
+    """
     rules = build_default_extractor()
-    for text in ROMANIZED:
-        assert await rules.extract(text) == []
+    facts = await rules.extract("amar project er nam Orion")
+    assert [(f.key, f.value) for f in facts] == [("project", "Orion")]
+    for text in (
+        "ami malaysia te thaki",
+        "amar pochonder khabar biryani",
+        "ami ekhon Python shikhchi",
+    ):
+        assert await rules.extract(text) == [], text
 
 
 @pytest.mark.parametrize("text", list(ROMANIZED))

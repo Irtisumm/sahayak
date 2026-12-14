@@ -155,8 +155,17 @@ async def ingest_turn(
                 stats["facts"] += 1
             elif outcome == "refused_secret":
                 stats["refused"] += 1
-        # Episodic: only substantial statements become episodic memory.
-        if len(text.strip()) >= 40 and detect_language(text) in {"bn", "en", "mixed"}:
+        # Episodic: only substantial STATEMENTS become episodic memory. A
+        # hypothetical or a negation ("If my test animal were a tiger", "My test
+        # vehicle is not a Ferrari") must not be stored even as an episode, or it
+        # could later surface as if it were something the user reported as true.
+        from core.memory.extraction import STATEMENT, classify_statement
+
+        if (
+            len(text.strip()) >= 40
+            and detect_language(text) in {"bn", "en", "mixed"}
+            and classify_statement(text) == STATEMENT
+        ):
             stored = await _store.record_episode(
                 session,
                 user_id,
@@ -236,13 +245,30 @@ async def recall_fact_pair(
     except Exception:
         return None
     blocked = await forgotten_keys(session, user_id)
-    for item in result.items:
-        if item.kind != "fact" or not item.key or not item.value:
-            continue
-        if canonical_key(item.key) in blocked:
-            continue
-        return item.key, item.value
-    return None
+    candidates = [
+        item
+        for item in result.items
+        if item.kind == "fact"
+        and item.key
+        and item.value
+        and canonical_key(item.key) not in blocked
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda i: i.score, reverse=True)
+    # AMBIGUITY: two different keys scoring almost the same means the query does
+    # not identify one entity ("what is my robot's name?" with two robots). Return
+    # None rather than inventing a choice.
+    if (
+        len(candidates) > 1
+        and candidates[0].key != candidates[1].key
+        and (candidates[0].score - candidates[1].score) < 0.05
+    ):
+        return None
+    top = candidates[0]
+    if top.key is None or top.value is None:  # defensive: filtered above
+        return None
+    return top.key, top.value
 
 
 async def llm_assist_ingest(

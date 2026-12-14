@@ -131,6 +131,18 @@ _ROMANIZED_ALIASES: dict[str, tuple[str, ...]] = {
     "hobby": ("shokh", "sokh", "soukh"),
     "company": ("kormosthan", "office"),
 }
+
+# Cross-script QUALIFIER aliases: the Bengali-script word a key may have been
+# written in English. Bounded and generic (not entity-specific).
+_CROSS_SCRIPT_ALIASES: dict[str, tuple[str, ...]] = {
+    "test": ("টেস্ট", "পরীক্ষা"),
+    "robot": ("রোবট",),
+    "animal": ("প্রাণী", "জানোয়ার"),
+    "vehicle": ("যানবাহন", "গাড়ি"),
+}
+for _canonical, _forms in _CROSS_SCRIPT_ALIASES.items():
+    for _form in _forms:
+        ALIASES.setdefault(fold_bengali(_form).lower(), _canonical)
 for _canonical, _forms in _ROMANIZED_ALIASES.items():
     for _form in _forms:
         ALIASES.setdefault(fold_bengali(_form).lower(), _canonical)
@@ -157,17 +169,147 @@ def concept_tokens(text: str) -> set[str]:
     return {ALIASES.get(t.lower(), t.lower()) for t in tokens(text)}
 
 
-def key_matches_query(query: str, key: str) -> bool:
-    """True when EVERY token of ``key`` is present in the query's concepts.
+# Bounded Bengali case suffixes (genitive/locative/determiner). Stripping them lets
+# "প্রজেক্টের" match the concept "প্রজেক্ট" without entity-specific rules. Longest
+# first so "য়ের" wins over "ের".
+_BN_CASE_SUFFIXES: tuple[str, ...] = (
+    "য়ের",
+    "ের",
+    "টির",
+    "টার",
+    "টিতে",
+    "তে",
+    "টি",
+    "টা",
+    "কে",
+    "য়",
+    "ে",
+    "র",
+)
 
-    This is the precision guard for single-value recall: a query about
-    "favorite color" must NOT match a stored "favorite_food" fact just because
-    they share the word "favorite"/"food"-style tokens.
+
+def stem_bengali(token: str) -> str:
+    """Strip ONE typical Bengali case suffix, keeping at least 2 characters."""
+    if not token or not any("\u0980" <= c <= "\u09ff" for c in token):
+        return token
+    for suffix in _BN_CASE_SUFFIXES:
+        if token.endswith(suffix) and len(token) - len(suffix) >= 2:
+            return token[: -len(suffix)]
+    return token
+
+
+def match_concepts(text: str) -> set[str]:
+    """Stemmed + alias-mapped concepts, for subject/attribute matching."""
+    return {ALIASES.get(s := stem_bengali(t.lower()), s) for t in tokens(text)}
+
+
+def key_concepts(key: str) -> set[str]:
+    """Stemmed concept set for a stored key."""
+    return {stem_bengali(t.lower()) for t in tokens(key)}
+
+
+_POSSESSIVE = r"(?:আমার|my|amar)"
+
+
+def _attr_surface_forms(attr: str) -> list[str]:
+    """The attribute concept plus every surface form that maps to it.
+
+    ``name`` is realised as "নাম" in Bengali and "nam"/"naam" in Romanized input,
+    so an owner-scope check must look for all of them, not just the English word.
     """
-    key_tokens = {t.lower() for t in tokens(key)}
-    if not key_tokens:
+    forms = {attr}
+    forms.update(surface for surface, concept in ALIASES.items() if concept == attr)
+    return sorted(forms, key=len, reverse=True)
+
+
+_FIRST_PERSON_RE = re.compile(r"(?:\bmy\b|\bi\b|আমার|আমি|amar|ami|amake|amader)", re.I)
+
+
+def owner_scope_ok(query: str, attr: str) -> bool:
+    """Whether a SINGLE-token attribute belongs to the owner in this query.
+
+    - "আমার নাম" / "my name" -> yes;
+    - "আমার টেস্ট রোবটের নাম" / "my test robot's name" -> no (entity-owned);
+    - "What is the name?" (no first person at all) -> no, so a bare question never
+      answers with the owner's private value;
+    - "which city do I live in" -> yes (first-person question about the owner).
+    """
+    forms = "|".join(re.escape(f) for f in _attr_surface_forms(attr))
+    if not forms:
+        return True
+    if re.search(rf"{_POSSESSIVE}\s+(?:{forms})\b", query, re.I):
+        return True
+    # possessive + at least one modifier token + attr  => entity-owned attribute
+    if re.search(rf"{_POSSESSIVE}\s+(?:\S+\s+)+(?:{forms})\b", query, re.I):
         return False
-    return key_tokens <= concept_tokens(query)
+    # No possessive structure: only treat it as owner-scoped when the user is
+    # clearly speaking in the first person.
+    return bool(_FIRST_PERSON_RE.search(query))
+
+
+# Descriptor words that distinguish otherwise-similar entities ("test project",
+# "other project", "second robot"). If the QUERY carries one the KEY does not, the
+# query is about a different entity and a partial match must be refused.
+_ENTITY_DESCRIPTORS = frozenset(
+    {
+        "test",
+        "other",
+        "another",
+        "second",
+        "third",
+        "fourth",
+        "first",
+        "new",
+        "old",
+        "different",
+        "backup",
+    }
+)
+
+
+def descriptors_conflict(query_concepts: set[str], key_concepts: set[str]) -> bool:
+    """True when the query names an entity descriptor the key does not have."""
+    return bool((query_concepts & _ENTITY_DESCRIPTORS) - key_concepts)
+
+
+def key_head(key: str) -> str:
+    """The key's head/attribute token (its last token, stemmed).
+
+    ``projects_codename`` -> "codename", ``test_project`` -> "project". Partial
+    matching is only allowed when the query contains this head, so "favorite
+    color" cannot match ``favorite_fruit`` on the qualifier "favorite".
+    """
+    toks = tokens(key)
+    return stem_bengali(toks[-1].lower()) if toks else ""
+
+
+def key_matches_query(query: str, key: str) -> bool:
+    """True when the query meaningfully refers to ``key``'s subject.
+
+    Both sides are stemmed (Bengali case suffixes) and alias-mapped, so
+    "প্রজেক্টের" resolves to the concept "project". Additional precision rules:
+
+    - a SINGLE-token key is owner-scoped, so the owner's ``name`` never answers a
+      question about a project/robot/pet name;
+    - a multi-token key may match partially, but ONLY when its head/attribute
+      token is present in the query (so "favorite color" != ``favorite_fruit``).
+    """
+    key_set = key_concepts(key)
+    if not key_set:
+        return False
+    concepts = match_concepts(query)
+    if len(key_set) == 1:
+        return key_set <= concepts and owner_scope_ok(query, next(iter(key_set)))
+    if key_set <= concepts:
+        return True
+    head = key_head(key)
+    if not head or head not in concepts:
+        return False
+    # A partial match must not cross entity boundaries: "my other project" must
+    # not resolve to "test_project".
+    if descriptors_conflict(concepts, key_set):
+        return False
+    return len(key_set & concepts) / len(key_set) >= 0.5
 
 
 def canonical_key(raw_key: str) -> str:

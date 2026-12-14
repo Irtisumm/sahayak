@@ -26,7 +26,14 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.db.models import ForgottenFact, MemoryChunk, Message, UserPreference
-from core.memory.facts import contains_secret
+from core.memory.facts import (
+    contains_secret,
+    descriptors_conflict,
+    key_concepts,
+    key_head,
+    match_concepts,
+    owner_scope_ok,
+)
 
 log = structlog.get_logger("apps.memory")
 
@@ -158,20 +165,84 @@ def forget_all_requested(text: str) -> bool:
     return False
 
 
+# Pure noise words only. Entity descriptors such as "test"/"other" are NOT listed
+# here: they must count toward the match, otherwise ``test_robot`` would score
+# 1.0 and ``other_robot`` 0.5 for the same ambiguous query. Precision between
+# similar entities is handled by the head-token rule and descriptor conflicts.
+_GENERIC_MATCH_TOKENS = frozenset({"my", "আমার", "the", "a", "an", "er", "ের", "র"})
+
+
+def _owner_scope(target: str, attr: str) -> bool:
+    """True when ``attr`` belongs to the owner rather than to an entity.
+
+    Delegates to the shared rule in ``core.memory.facts`` so the legacy and Phase
+    02 retrieval paths agree: a single-token key such as ``নাম`` answers
+    "আমার নাম" / "my name" but never "আমার টেস্ট রোবটের নাম".
+    """
+    return owner_scope_ok(target, attr)
+
+
 def _match_pref_key(target: str, keys: list[str]) -> str | None:
-    """Best existing fact key for a forget/recall phrase (token overlap)."""
-    target_tokens = key_tokens(target)
-    if not target_tokens:
+    """Best existing fact key whose SUBJECT is meaningfully present in the phrase.
+
+    Precision rules (each fixes a live defect):
+
+    - **Generic tokens never count** ("my", "test", ...), so "test robot" cannot
+      match ``test_project`` on the shared word "test".
+    - **Single-token keys are owner-scoped**: ``নাম`` only answers "আমার নাম" /
+      "my name", never "আমার টেস্ট রোবটের নাম".
+    - **Multi-token keys may match partially**, but only on DISTINCTIVE tokens
+      (>= 50% of them), so "What is my codename?" still finds
+      ``projects_codename`` while an unrelated subject does not.
+    """
+    concepts = match_concepts(target)
+    if not concepts:
         return None
-    best, best_score = None, 0.0
+    matches: list[tuple[float, str]] = []
     for key in keys:
-        key_tok = key_tokens(key)
-        if not key_tok:
+        key_set = key_concepts(key)
+        if not key_set:
             continue
-        overlap = len(target_tokens & key_tok) / len(key_tok)
-        if overlap > best_score:
-            best, best_score = key, overlap
-    return best if best_score >= 0.5 else None
+        if key_set <= concepts:
+            score = 2.0 + len(key_set) / 100
+        elif len(key_set) == 1:
+            attr = next(iter(key_set))
+            # The attribute must actually appear in the query AND belong to the
+            # owner (so "favorite color" never answers ``fruit``).
+            if attr not in concepts:
+                continue
+            if not _owner_scope(target, attr):
+                continue
+            score = 1.5
+        else:
+            # Partial match requires the HEAD/attribute token AND no conflicting
+            # entity descriptor, so "favorite colour" cannot match
+            # ``favorite_fruit`` and "my other project" cannot match
+            # ``test_project``.
+            head = key_head(key)
+            if not head or head not in concepts:
+                continue
+            if descriptors_conflict(concepts, key_set):
+                continue
+            distinctive = key_set - _GENERIC_MATCH_TOKENS
+            if not distinctive:
+                continue
+            hit = len(distinctive & concepts) / len(distinctive)
+            if hit < 0.5:
+                continue
+            score = hit + len(key_set) / 100
+        matches.append((score, key))
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    top_score = matches[0][0]
+    # AMBIGUITY: if two different keys tie at the top score, guessing one could
+    # answer about the wrong entity ("what is my robot's name?" with two robots).
+    # Return None so the caller answers honestly instead of inventing a choice.
+    tied = [k for s, k in matches if s == top_score]
+    if len(tied) > 1:
+        return None
+    return matches[0][1]
 
 
 # Statements that must NEVER be stored as the owner's confirmed facts

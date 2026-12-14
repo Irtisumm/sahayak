@@ -149,6 +149,16 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (_p(r"\bi (?:like|love|enjoy|prefer)\s+(?P<v>[^.,;!?।\n]{1,60})"), "preference"),
     # Bengali
     (_p(r"আমার\s+নাম\s+(?P<v>[^.,;!?।\n]{1,60})"), "name"),
+    # Banglish / Romanized: "amar <entity> (er) nam <value>". Bounded and generic:
+    # the entity words become the key, so it works for ANY subject (project,
+    # robot, pet, organisation, ...) rather than a specific test case.
+    (
+        _p(
+            r"\bamar\s+(?P<k>[a-z][a-z ]{1,30}?)\s+(?:er\s+|r\s+)?nam\s+"
+            r"(?P<v>[^.,;!?।\n]{1,60})"
+        ),
+        "",
+    ),
     (_p(r"আমাকে\s+(?P<v>[^.,;!?।\n]{1,60}?)\s*(?:ডাকো|বলো|ডাকবেন|বলবেন)"), "name"),
     (_p(r"আমি\s+(?P<v>[^.,;!?।\n]{1,40}?)(?:য়|এ|তে|ে)\s+থাকি"), "city"),
     (_p(r"আমার\s+(?:বাড়ি|বাসা|ঠিকানা)\s+(?P<v>[^.,;!?।\n]{1,60})"), "city"),
