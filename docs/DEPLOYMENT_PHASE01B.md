@@ -73,6 +73,12 @@ if (-not (Get-Process -Id (Get-Content .\data\sahayak.lock) -ErrorAction Silentl
 
 ## 5. Non-destructive rollback
 
+> **SUPERSEDED (2026-12-15):** this section's in-place restore over
+> `data/sahayak.db` is superseded by the authoritative
+> [ROLLBACK_RUNBOOK.md](ROLLBACK_RUNBOOK.md) §1–§5 (backup → clean disposable
+> restore → verify → owner authorization). Kept for history only; do not
+> execute this legacy procedure.
+
 ```powershell
 # নতুন বট বন্ধ
 $bot = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |

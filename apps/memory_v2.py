@@ -16,11 +16,15 @@ Design rules honoured here:
 
 from __future__ import annotations
 
+import re
+from datetime import UTC, datetime
+from typing import Any
+
 import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.db.models import ForgottenFact
+from core.db.models import ForgottenFact, UserPreference
 from core.memory.embeddings import build_default_embedding_provider
 from core.memory.extraction import build_default_extractor
 from core.memory.facts import canonical_key, detect_language
@@ -57,6 +61,93 @@ async def mirror_preference(
         )
     except Exception:
         log.warning("memory_v2.mirror_failed", key=key, error="memory_error")
+        return "skipped"
+
+
+def _utcnow() -> datetime:
+    """Naive UTC, matching the timestamps the SQLite store writes."""
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+# The legacy profiler strips a leading temporal adverb from a fact value
+# ("My codename is now X" / "আমি এখন ঢাকায় থাকি" -> "X" / "ঢাকা"); the structured
+# extractor keeps it. Mirroring the structured value VERBATIM would therefore
+# overwrite a clean legacy profile with "now X", so the same cleaning rule is
+# applied before any legacy write.
+_LEGACY_TEMPORAL_PREFIX_RE = re.compile(r"^(now|এখন)\s+", re.IGNORECASE)
+
+
+def _legacy_value(value: str) -> str:
+    """Normalise a structured value with the legacy profiler's cleaning rule."""
+    return _LEGACY_TEMPORAL_PREFIX_RE.sub("", value.strip()).strip()
+
+
+async def mirror_fact_to_legacy(
+    session: AsyncSession,
+    user_id: object,
+    key: str,
+    value: str,
+    source_text: str | None = None,
+) -> str:
+    """Mirror a DURABLY committed structured fact into the legacy profile (D2).
+
+    The counterpart to :func:`mirror_preference`. Without it a fact that only the
+    structured rule extractor understands (e.g. an occupation read from
+    "I work as a data engineer") lands in ``memory_facts`` while ``user_prefs``
+    stays empty, so the two layers disagree about what the user said (defect D2).
+
+    Semantics are gap-fill-first and timestamp-guarded:
+
+    - no legacy row for the concept -> insert one (gap fill);
+    - a legacy row already holds the same value -> no-op (``duplicate``);
+    - a legacy row holds a DIFFERENT value -> overwrite ONLY when the structured
+      commit is demonstrably newer than the legacy row. A value written while the
+      old build was authoritative therefore stays authoritative (rollback
+      safety), while an ordinary correction still propagates (``updated``).
+    """
+    try:
+        canon = canonical_key(key)
+        # Use the legacy value form so a mirror never rewrites a clean legacy
+        # profile with a structured-only surface ("now X" / "এখন X").
+        value = _legacy_value(value)
+        if not canon or not value:
+            return "skipped"
+        rows = (
+            (await session.execute(select(UserPreference).where(UserPreference.user_id == user_id)))
+            .scalars()
+            .all()
+        )
+        # Prefer an exact canonical-key row, else a same-concept row written under
+        # a legacy surface form (e.g. "পেশা" for canonical "occupation").
+        row = next((r for r in rows if r.key == canon), None)
+        if row is None:
+            row = next((r for r in rows if canonical_key(r.key) == canon), None)
+
+        committed_at = _utcnow()
+        if row is None:
+            session.add(
+                UserPreference(
+                    user_id=user_id,
+                    key=canon,
+                    value=value,
+                    source_text=source_text,
+                    confidence=0.9,
+                )
+            )
+            await session.flush()
+            return "created"
+        if row.value == value:
+            return "duplicate"
+        if row.updated_at is None or row.updated_at < committed_at:
+            row.value = value
+            row.source_text = source_text or row.source_text
+            row.confidence = 0.9
+            row.updated_at = committed_at
+            await session.flush()
+            return "updated"
+        return "kept_legacy"
+    except Exception:
+        log.warning("memory_v2.legacy_mirror_failed", key=key, error="memory_error")
         return "skipped"
 
 
@@ -129,9 +220,9 @@ async def ingest_turn(
     text: str,
     *,
     source_message_id: int | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Extract and persist facts/episodes from one user turn (best-effort)."""
-    stats = {"facts": 0, "episodes": 0, "refused": 0}
+    stats: dict[str, Any] = {"facts": 0, "episodes": 0, "refused": 0, "committed_keys": []}
     try:
         extracted = await _extractor.extract(text, source_kind="explicit_user")
         for fact in extracted:
@@ -151,8 +242,17 @@ async def ingest_turn(
                 ),
                 source_message_id=source_message_id,
             )
-            if outcome in {"created", "superseded"}:
-                stats["facts"] += 1
+            if outcome in {"created", "superseded", "duplicate"}:
+                if outcome != "duplicate":
+                    stats["facts"] += 1
+                canon = canonical_key(fact.key)
+                if canon:
+                    stats["committed_keys"].append(canon)
+                # D2: the structured fact is now durably committed - mirror it into
+                # the legacy profile so the two stores cannot diverge.
+                await mirror_fact_to_legacy(
+                    session, user_id, fact.key, fact.value, source_text=text[:200]
+                )
             elif outcome == "refused_secret":
                 stats["refused"] += 1
         # Episodic: only substantial STATEMENTS become episodic memory. A
@@ -212,8 +312,6 @@ async def recall(
 
 async def legacy_values(session: AsyncSession, user_id: object) -> dict[str, str]:
     """Current legacy profile as {canonical_key: value} - the authoritative view."""
-    from core.db.models import UserPreference
-
     rows = (
         await session.execute(
             select(UserPreference.key, UserPreference.value).where(
@@ -277,14 +375,14 @@ async def llm_assist_ingest(
     text: str,
     *,
     source_message_id: int | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Bounded LLM-assisted extraction, run OUTSIDE any DB transaction.
 
     Gated so it costs nothing on ordinary turns: only a first-person statement for
     which the rule extractor found nothing is sent to the model. The model call
     happens with no session open; results are stored in a fresh short session.
     """
-    stats = {"facts": 0}
+    stats: dict[str, Any] = {"facts": 0, "committed_keys": []}
     try:
         from core.memory.extraction import build_default_extractor
         from core.memory.llm_extraction import LLMAssistedExtractor, wants_llm_pass
@@ -320,8 +418,16 @@ async def llm_assist_ingest(
                     ),
                     source_message_id=source_message_id,
                 )
-                if outcome in {"created", "superseded"}:
-                    stats["facts"] += 1
+                if outcome in {"created", "superseded", "duplicate"}:
+                    if outcome != "duplicate":
+                        stats["facts"] += 1
+                    canon = canonical_key(fact.key)
+                    if canon:
+                        stats["committed_keys"].append(canon)
+                    # D2: same structured -> legacy mirror as ingest_turn.
+                    await mirror_fact_to_legacy(
+                        session, user_id, fact.key, fact.value, source_text=text[:200]
+                    )
             await session.commit()
     except Exception:
         log.warning("memory_v2.llm_ingest_failed", error="memory_error")

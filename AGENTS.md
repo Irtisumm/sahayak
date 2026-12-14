@@ -161,3 +161,70 @@ refactor — they constrain how changes are made, not a mandate to rewrite.
 
 If any item cannot be satisfied, stop and report before deploying, and obtain
 explicit owner acceptance of the residual risk.
+
+## Framework-first, LLM-driven engineering policy (standing instruction)
+
+Sahayak builds an intelligent personal agent ON TOP OF capable models and mature
+agent frameworks. It does NOT recreate language understanding, reasoning or
+general intelligence in custom Python rules.
+
+### Order of preference
+
+1. **Reuse first** - use an existing, verified capability.
+2. **Integrate second** - add a new capability by integration/adapter.
+3. **Extend only when necessary.**
+4. **Build from scratch only when no suitable solution exists.**
+
+### Division of responsibility
+
+- **Capable models** interpret language: intent, multilingual meaning, entity and
+  attribute interpretation, planning, and which memory operation the user meant.
+- **Deterministic software** owns persistence, permissions, validation,
+  execution, transactions, provenance, and safety.
+
+### Hard constraints
+
+- Do NOT compensate indefinitely for a weak model by expanding language-specific
+  regex or alias tables. If the model is too weak for a task, that is a MODEL
+  selection problem, not a reason to grow custom linguistics.
+- Do NOT treat a model-generated claim as proof of execution or storage. Only a
+  committed deterministic result may produce a success acknowledgement.
+- Prefer provider-independent interfaces (model, memory, tools, runtime) so a
+  provider can be swapped without touching core logic.
+- Verify an existing framework capability before building an equivalent.
+- Never sacrifice data integrity, security, or owner control for convenience:
+  a stronger model does NOT remove database consistency requirements.
+- Keep local-first options available without forcing every capability to depend
+  on a small local model.
+
+### Roadmap posture (hybrid)
+
+Option C is adopted: keep Sahayak's own durable runtime, security and
+memory-integrity core; use LLM-driven interpretation through the existing model
+router under deterministic validation; evaluate Hermes Agent capabilities
+(scheduling, skills, channel breadth) as bounded later integrations rather than
+replacing the working gateway, event queue, outbox or memory store.
+
+## Parallel subagent execution (verified 2026-12-14)
+
+Subagents run only on model definitions whose `thoughtLevel` can be **disabled**.
+The provider proxies reject converted thinking fields (`reasoning` /
+`enable_thinking cannot be converted to another protocol`), so a thinking-enabled
+subagent dies at launch. Verified working procedure:
+
+1. Agent definitions live in `C:\Users\ASUS OLED\.zcode\agents\*.md`. Set
+   `model` to a provider/model with a `disabled` reasoning level
+   (e.g. `new-provider/deepseek-v4.1-flash:free`) and `thoughtLevel: disabled`.
+   Models without a `disabled` level (GLM family) are incompatible in place.
+2. Before relying on them, validate with ONE minimal probe task ("Reply with
+   the single word OK"), then launch workstreams concurrently.
+3. Give every subagent exclusive file ownership; the lead owns integration,
+   regression gates and any file a subagent does not.
+4. All external inference goes through ONE lead-owned process (the Sahayak Model
+   Bridge) with ONE persisted `RequestBudget` ledger; subagents never hold
+   provider keys and never create budgets.
+
+Failure signatures seen: `reasoning cannot be converted to another protocol`
+(GLM-family session model), `enable_thinking cannot be converted to another
+protocol` (deepseek-free at `thoughtLevel: max`). Backups of the pre-fix agent
+definitions: `C:\Users\ASUS OLED\.zcode\agents\backup-20261214\`.

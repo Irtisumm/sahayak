@@ -81,6 +81,11 @@ git -C <worktree> ls-files -o --exclude-standard > <snapshot>/untracked-list.txt
 8. On failure: roll back code to `6241541`; the additive schema needs no data
    rollback. Do **not** auto-restore an older database.
 
+   > **SUPERSEDED (2026-12-15) for the restore procedure:** use the authoritative
+   > [ROLLBACK_RUNBOOK.md](ROLLBACK_RUNBOOK.md) §1–§5 (clean disposable restore
+   > before any promotion; restore is never automatic; `pg_restore --clean` is
+   > not valid over a migrated DB).
+
 ## 6. Telegram acceptance test matrix (memory-specific)
 
 | # | Send | Expect |
@@ -137,6 +142,13 @@ git -C <worktree> ls-files -o --exclude-standard > <snapshot>/untracked-list.txt
   (3.4 GB + 1.2 GB > 4 GB) is the main caveat if both are hot simultaneously.
 
 ## Rollback procedure (updated)
+
+> **SUPERSEDED (2026-12-15) for the restore procedure** by
+> [ROLLBACK_RUNBOOK.md](ROLLBACK_RUNBOOK.md) §1–§5 (PostgreSQL rehearsal and
+> clean-target evidence there). Item 3 below remains valid behavioural
+> rehearsal evidence; item 2's "no data rollback required" is schema-only (the
+> old build ignores new tables) and does not replace the owner-authorized
+> clean restore procedure in the runbook.
 
 1. Code: `git checkout sahayak-v2-phase01b-stable` (= `6241541`) — a real tagged build.
 2. Data: **no data rollback required for the schema** (0008/0009 are additive; the old

@@ -44,7 +44,12 @@ def test_format_local_time_bengali() -> None:
 async def test_current_time_tool_default_dhaka() -> None:
     out = await run_sandboxed(get_current_time)
     assert "Asia/Dhaka" in out
-    assert any(day in out for day in ("শনিবার", "রবিবার", "সোমবার"))
+    assert any(
+        day in out
+        for day in (
+            "শনিবার", "রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার", "শুক্রবার"
+        )
+    )
 
 
 async def test_current_time_tool_bad_timezone_is_error_string() -> None:

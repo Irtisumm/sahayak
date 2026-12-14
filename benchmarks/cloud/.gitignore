@@ -1,0 +1,4 @@
+# Local secrets for benchmark runs are never committed.
+.env.bench
+.env.gemini-smoke
+.env.*.local

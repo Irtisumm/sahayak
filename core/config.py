@@ -54,6 +54,26 @@ class Settings(BaseSettings):
     llm_model_fast: str = "ollama_chat/gemma3:4b"  # alias "fast" (non-thinking: fast on CPU)
     llm_model_smart: str = "ollama_chat/gemma3:4b"  # alias "smart"
     llm_model_cloud: str | None = None  # e.g. "openrouter/<id>"; used only with a key
+    # Provider-independent cloud endpoint. When set, the cloud path uses THIS
+    # base URL + key instead of the OpenRouter default, so OpenAI-compatible
+    # endpoints (OpenAI, Gemini's OpenAI-compat, a local vLLM, …) work without a
+    # code change. Left None -> LiteLLM's default routing for the model prefix.
+    llm_cloud_base_url: str | None = None
+    llm_cloud_api_key: str = ""  # env LLM_CLOUD_API_KEY; never hardcoded
+    # EXPLICIT cloud authorization. A key alone must never enable outbound calls;
+    # the owner opts in per environment (env LLM_ALLOW_CLOUD=true).
+    llm_allow_cloud: bool = False
+    # Bounded output: clamp any caller-provided max_tokens so a single request
+    # cannot run away with cost/context.
+    llm_max_output_tokens: int = Field(default=1024, ge=1, le=8192)
+    llm_max_retries: int = Field(default=1, ge=0, le=3)  # bounded, never unbounded
+    # Mandatory cloud budget: reservations are consumed at the transmission
+    # boundary (LLMClient), permanently, before any request leaves the host.
+    llm_budget_max_requests: int = Field(default=3, ge=1)
+    llm_budget_max_cost_usd: float = Field(default=0.01, ge=0)
+    llm_budget_minutes: float = Field(default=10.0, gt=0)
+    # Persistent ledger location: without it a restart would reset the budget.
+    llm_budget_state_path: str = "var/llm_budget_state.json"
     llm_timeout_seconds: float = Field(default=180.0, gt=0)  # cold model load on CPU can exceed 60s
     # Local Ollama server (Chat/Generate API). Defaults to the standard localhost port.
     ollama_base_url: str = "http://localhost:11434"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from datetime import UTC, datetime
@@ -42,9 +43,10 @@ from apps.memory import (
 )
 from core.agent.executor import chat_with_tools
 from core.channels.schema import UnifiedMessage
-from core.db.models import Conversation, Message, Outbox
+from core.db.models import Conversation, MemoryFact, Message, Outbox, UserPreference
 from core.db.settings import get_setting, set_setting
 from core.gateway import inbox
+from core.memory.facts import ACTIVE
 from core.memory.short_term import load_recent
 from core.models.llm_router import LLMUnavailable
 from core.tools.registry import build_default_registry
@@ -63,6 +65,18 @@ _VERSION = "0.1.0"
 _ERROR_REPLY = "দুঃখিত, কিছু একটা সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।"
 _UNSUPPORTED_REPLY = "এই ধরনের ফাইল এখনো বুঝতে পারি না, শীঘ্রই পারব। আপাতত লিখে পাঠান।"
 _CALLBACK_REPLY = "এই বোতামটি এখনো সক্রিয় নয়।"
+# D3: honest notice used when a reply claims storage but no fact was durably
+# committed for this owner (the commit failed or nothing was learnable).
+_MEMORY_NOT_STORED_NOTICE = "মনে রাখতে সমস্যা হয়েছে, আবার চেষ্টা করুন।"
+# Deterministic detector for a model-generated STORAGE acknowledgement. Kept
+# narrow: only explicit "I remembered / I will remember / saved" phrases count,
+# so ordinary replies are never gated.
+_STORAGE_ACK_RE = re.compile(
+    r"মনে\s*রাখলাম|মনে\s*রাখা\s*হলো|মনে\s*রেখেছি|মনে\s*রাখব"
+    r"|সংরক্ষণ\s*করেছি|স্টোর\s*করেছি"
+    r"|\bremembered\b|\bi(?:'ll| will)\s+remember\b|\bnoted\b|\bsaved\b",
+    re.I,
+)
 
 _HELP = (
     "আমার জানা কমান্ড:\n"
@@ -277,6 +291,10 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
     text = unified.text or ""
     registry = build_default_registry(deps.settings.local_timezone)
     deterministic_reply_text: str | None = None
+    # D3: what this turn tried to learn, so the storage-ack gate can verify that a
+    # fact is durably present for the owner before a "remembered" reply is sent.
+    learned: dict[str, str] = {}
+    committed_keys: list[str] = []
 
     # TX-A (short): all fast database work.
     async with deps.session_factory() as session:
@@ -306,7 +324,8 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
         if user_id is not None:
             from apps.memory_v2 import ingest_turn
 
-            await ingest_turn(session, user_id, text, source_message_id=inbound.id)
+            ingest_stats = await ingest_turn(session, user_id, text, source_message_id=inbound.id)
+            committed_keys.extend(k for k in ingest_stats.get("committed_keys", []) if k)
 
         # Forget intent - handled deterministically, with honest outcomes only.
         forget_target = detect_forget_intent(text)
@@ -396,7 +415,8 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
     if user_id is not None and unified.type == "text":
         from apps.memory_v2 import llm_assist_ingest
 
-        await llm_assist_ingest(deps, user_id, text, source_message_id=inbound.id)
+        llm_stats = await llm_assist_ingest(deps, user_id, text, source_message_id=inbound.id)
+        committed_keys.extend(k for k in llm_stats.get("committed_keys", []) if k)
 
     if deterministic_reply_text is not None:
         return deterministic_reply_text
@@ -431,7 +451,70 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
     async with deps.session_factory() as session:
         await _record_usage(session, result)
         await session.commit()
-    return result.text
+
+    reply = result.text
+    # D3 gate: a storage acknowledgement is only honest when a fact is actually
+    # present in the store for this owner+key. The model is never trusted as proof
+    # of storage; when the deterministic commit did not land, the false ack is
+    # replaced with an honest notice.
+    if _STORAGE_ACK_RE.search(reply) and not await _storage_verified(
+        deps, user_id, learned, committed_keys
+    ):
+        log.warning("chat.storage_ack_without_commit", event_id=str(inbound.id))
+        return _MEMORY_NOT_STORED_NOTICE
+    return reply
+
+
+async def _storage_verified(
+    deps: Deps,
+    user_id: object | None,
+    learned: dict[str, str],
+    committed_keys: list[str],
+) -> bool:
+    """True when a fact from THIS turn is durably present for the owner+key (D3).
+
+    Reads back from the stores rather than trusting an in-memory counter: the
+    legacy profile is checked for the keys ``save_preferences`` wrote and the
+    structured store for the canonical keys ``ingest_turn`` reported committing.
+    Any failure to verify is treated as "not stored" (fail closed).
+    """
+    if user_id is None:
+        return False
+    legacy_keys = [key for key, value in learned.items() if value]
+    structured_keys = [key for key in committed_keys if key]
+    try:
+        async with deps.session_factory() as session:
+            if structured_keys:
+                found = await session.scalar(
+                    select(func.count())
+                    .select_from(MemoryFact)
+                    .where(
+                        MemoryFact.user_id == user_id,
+                        MemoryFact.status == ACTIVE,
+                        MemoryFact.key.in_(structured_keys),
+                    )
+                )
+                if found:
+                    return True
+            if legacy_keys:
+                # QA LOW-MED fix: key existence alone could satisfy verification
+                # from a PRE-EXISTING row; require this turn's value as well.
+                legacy_values = list({value for value in learned.values() if value})
+                found = await session.scalar(
+                    select(func.count())
+                    .select_from(UserPreference)
+                    .where(
+                        UserPreference.user_id == user_id,
+                        UserPreference.key.in_(legacy_keys),
+                        UserPreference.value.in_(legacy_values),
+                    )
+                )
+                if found:
+                    return True
+    except Exception:
+        log.warning("chat.commit_verify_failed", exc_info=True)
+        return False
+    return False
 
 
 async def _handle_command(

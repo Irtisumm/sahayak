@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from core.api_budget import PRICES, RequestBudget
 from core.channels.base import ChannelAdapter
 from core.channels.telegram import TelegramAdapter
 from core.config import Settings, get_settings
@@ -18,11 +20,35 @@ if TYPE_CHECKING:
 
 
 class Deps:
+    @staticmethod
+    def _cloud_budget(settings: Settings) -> RequestBudget | None:
+        """A budget exists only for an authorized cloud client.
+
+        Local/fake modes get None (no external transmission is possible), and an
+        authorized cloud client gets an enforced, non-resettable budget from
+        settings. Cloud WITHOUT a budget is impossible: LLMClient fails closed.
+        """
+        if not (settings.llm_allow_cloud and settings.llm_model_cloud):
+            return None
+        return RequestBudget(
+            max_requests=settings.llm_budget_max_requests,
+            max_input_tokens=100_000,
+            max_output_tokens=4_000,
+            max_cost_usd=settings.llm_budget_max_cost_usd,
+            deadline_seconds=settings.llm_budget_minutes * 60.0,
+            prices=dict(PRICES),
+            # QA fix: persist consumption so an app restart cannot renew the
+            # authorization (previously state_path was unset here).
+            state_path=Path(settings.llm_budget_state_path)
+            if settings.llm_budget_state_path
+            else None,
+        )
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.started_at = time.monotonic()
         self.session_factory = build_session_factory(settings.database_url)
-        self.llm = LLMClient(settings)
+        self.llm = LLMClient(settings, budget=self._cloud_budget(settings))
         self.adapters: dict[str, ChannelAdapter] = {
             "telegram": TelegramAdapter(
                 settings.telegram_bot_token,

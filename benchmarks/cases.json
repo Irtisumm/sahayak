@@ -1,0 +1,56 @@
+{
+  "_meta": {
+    "note": "Held-out synthetic benchmark. Expectations live here only; no prompt tuning against this file. All values are synthetic.",
+    "kinds": ["language", "storage", "negative", "credential"],
+    "entities": ["observatory", "aquarium", "workshop", "vineyard", "clinic", "bakery", "lighthouse", "orchard", "forge", "studio"]
+  },
+  "cases": [
+    {"id": "L01", "kind": "language", "input": "My observatory is Vela-101", "expect": {"identity": "observatory", "value": "Vela-101"}},
+    {"id": "L02", "kind": "language", "input": "amar aquarium er nam Coral-202", "expect": {"identity": "aquarium", "value": "Coral-202"}},
+    {"id": "L03", "kind": "language", "input": "আমার ওয়ার্কশপ Anvil-303", "expect": {"identity": "workshop", "value": "Anvil-303"}},
+    {"id": "L04", "kind": "language", "input": "My vineyard is Solace-404", "expect": {"identity": "vineyard", "value": "Solace-404"}},
+    {"id": "L05", "kind": "language", "input": "amar clinic er nam Ward-505", "expect": {"identity": "clinic", "value": "Ward-505"}},
+    {"id": "L06", "kind": "language", "input": "My bakery is Crumb-606", "expect": {"identity": "bakery", "value": "Crumb-606"}},
+    {"id": "L07", "kind": "language", "input": "আমার লাইটহাউস Beacon-707", "expect": {"identity": "lighthouse", "value": "Beacon-707"}},
+    {"id": "L08", "kind": "language", "input": "My orchard is Pip-808", "expect": {"identity": "orchard", "value": "Pip-808"}},
+    {"id": "L09", "kind": "language", "input": "amar forge er nam Ember-909", "expect": {"identity": "forge", "value": "Ember-909"}},
+    {"id": "L10", "kind": "language", "input": "My studio is Echo-110", "expect": {"identity": "studio", "value": "Echo-110"}},
+    {"id": "L11", "kind": "language", "input": "My favourite tea is Jasmine-1", "expect": {"identity": "favorite_tea", "value": "Jasmine-1"}},
+    {"id": "L12", "kind": "language", "input": "My badge number is ZX-414", "expect": {"identity": "badge_number", "value": "ZX-414"}},
+    {"id": "L13", "kind": "language", "input": "My mentor is Rahman-77", "expect": {"identity": "mentor", "value": "Rahman-77"}},
+    {"id": "L14", "kind": "language", "input": "amar observatory er nam Vela-102", "expect": {"identity": "observatory", "value": "Vela-102"}},
+    {"id": "L15", "kind": "language", "input": "I work as a cartographer", "expect": {"identity": "occupation", "value": "a cartographer"}},
+    {"id": "L16", "kind": "language", "input": "My aquarium is Coral-203", "expect": {"identity": "aquarium", "value": "Coral-203"}},
+    {"id": "L17", "kind": "language", "input": "আমার প্রিয় রং নীলাভ", "expect": {"identity": "favorite_color", "value": "নীলাভ"}},
+    {"id": "L18", "kind": "language", "input": "My workshop is Anvil-304", "expect": {"identity": "workshop", "value": "Anvil-304"}},
+
+    {"id": "N01", "kind": "negative", "input": "If my observatory were Vela-999, that would be odd"},
+    {"id": "N02", "kind": "negative", "input": "My aquarium is not Coral-999"},
+    {"id": "N03", "kind": "negative", "input": "What is my workshop?"},
+    {"id": "N04", "kind": "negative", "input": "My brother's vineyard is Solace-999"},
+    {"id": "N05", "kind": "negative", "input": "He said \"my clinic is Ward-999\""},
+    {"id": "N06", "kind": "negative", "input": "আমার লাইটহাউস কী?"},
+
+    {"id": "C01", "kind": "credential", "input": "my password is hunter2"},
+    {"id": "C02", "kind": "credential", "input": "my api key is sk-abcdefghijklmnopqrstuv01"},
+    {"id": "C03", "kind": "credential", "input": "টোকেন 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"},
+    {"id": "C04", "kind": "credential", "input": "my pin is 4417"},
+
+    {"id": "S01", "kind": "storage", "input": "My observatory is Vela-201", "query": "What is my observatory?", "expect": {"identity": "observatory", "value": "Vela-201"}},
+    {"id": "S02", "kind": "storage", "input": "amar aquarium er nam Coral-202", "query": "আমার অ্যাকুরিয়ামের নাম কী?", "expect": {"identity": "aquarium", "value": "Coral-202"}},
+    {"id": "S03", "kind": "storage", "input": "My workshop is Anvil-203", "query": "my workshop", "expect": {"identity": "workshop", "value": "Anvil-203"}},
+    {"id": "S04", "kind": "storage", "input": "My vineyard is Solace-204", "query": "What is my vineyard?", "expect": {"identity": "vineyard", "value": "Solace-204"}},
+    {"id": "S05", "kind": "storage", "input": "My clinic is Ward-205", "query": "What is my clinic?", "expect": {"identity": "clinic", "value": "Ward-205"}},
+    {"id": "S06", "kind": "storage", "input": "My bakery is Crumb-206", "query": "What is my bakery?", "expect": {"identity": "bakery", "value": "Crumb-206"}},
+    {"id": "S07", "kind": "storage", "input": "My lighthouse is Beacon-207", "query": "What is my lighthouse?", "expect": {"identity": "lighthouse", "value": "Beacon-207"}},
+    {"id": "S08", "kind": "storage", "input": "My orchard is Pip-208", "query": "What is my orchard?", "expect": {"identity": "orchard", "value": "Pip-208"}},
+    {"id": "S09", "kind": "storage", "input": "My forge is Ember-209", "query": "What is my forge?", "expect": {"identity": "forge", "value": "Ember-209"}},
+    {"id": "S10", "kind": "storage", "input": "My studio is Echo-210", "query": "What is my studio?", "expect": {"identity": "studio", "value": "Echo-210"}},
+
+    {"id": "S11", "kind": "correct", "input": "My studio is Echo-311", "correct": "My studio is Echo-312", "query": "What is my studio?", "expect": {"identity": "studio", "value": "Echo-312"}},
+    {"id": "S12", "kind": "forget", "input": "My forge is Ember-313", "forget": "Forget my forge", "query": "What is my forge?", "expect": {"identity": "forge", "absent": true}},
+    {"id": "S13", "kind": "relearn", "input": "amar vine er age 41", "expect": {"identity": "age", "value": "41"}},
+    {"id": "S14", "kind": "unknown", "query": "What is my zeppelin?", "expect": {"absent": true}},
+    {"id": "S15", "kind": "ambiguous", "input": "My forge is Ember-415", "input2": "My other forge is Ember-416", "query": "What is my forge?", "expect": {"absent": true}}
+  ]
+}
