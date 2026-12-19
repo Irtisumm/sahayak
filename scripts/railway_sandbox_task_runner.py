@@ -150,7 +150,8 @@ def _ship_skills_to_sandbox(sandbox: Any, encoded: str) -> None:
     skills). Skills therefore travel as chunked ``exec`` appends and are
     decoded inside the sandbox before the checkpoint task runs. The base64
     alphabet contains no shell metacharacters, so chunks are safe to embed
-    in single quotes; chunks stay well under the ~128 KB per-argv limit.
+    in single quotes; Railway sandbox exec rejects argv past ~32 KB
+    ("read limited at 32769 bytes"), so chunks stay at 30,000 chars.
     """
     if not encoded:
         return
@@ -159,7 +160,7 @@ def _ship_skills_to_sandbox(sandbox: Any, encoded: str) -> None:
         timeout_seconds=30,
         allow_nonzero=True,
     )
-    chunk_size = 100_000
+    chunk_size = 30_000
     for start in range(0, len(encoded), chunk_size):
         part = encoded[start : start + chunk_size]
         sandbox.exec(
