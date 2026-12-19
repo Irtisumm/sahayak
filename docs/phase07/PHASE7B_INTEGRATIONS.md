@@ -68,3 +68,42 @@ primary interface, and no per-request or per-person hardcoding.
    Re-verify live upstream facts before any future approval.
 3. Revisit agentmemory only with owner approval for a persistent process.
    (Owner instruction 2026-12-20 confirms the deferral stands.)
+
+## Phase 7B closed — production deployment record (2026-12-20)
+
+**Deployed:** commits `f535bc0`, `a0d3ad5`, `4417d41`, `7c60371` to
+`nurturing-embrace/production/sahaya-prod` (deployment `10014c24`, SUCCESS).
+Service build configuration was pinned explicitly
+(`dockerfilePath=Dockerfile.railway`, `startCommand=/app/deploy/railway/
+entrypoint.sh`, restart=ALWAYS/10) after RAILPACK's default builder ignored
+`railway.toml` and briefly shipped the legacy Phase-0 image (caught and
+corrected within one deployment cycle). A CRLF git-archive regression in
+`deploy/railway/entrypoint.sh` was root-caused and permanently fixed
+(`*.sh text eol=lf` in `.gitattributes`, commit `7c60371`).
+
+**Production verification (all green):**
+- Runtime: supervisor + Lite runtime started; single-instance lock recovered
+  from the stale previous deployment; exactly one Telegram poller
+  (`telegram_mode=polling`); scheduler started; Token Harbor bridge up with
+  the existing ledger intact (334/1000 rolling requests preserved); worker
+  proxy listening.
+- Data: SQLite on the Railway volume intact (983,040 bytes); owner memories,
+  project workspaces, conversation history preserved; all 59 service
+  variables present by name (Telegram identity, bridge tokens, budgets,
+  sandbox tokens — no value exposure, no rotation).
+- Skills: volume tree byte-identical to `skills_repo/` (128 files,
+  1,926,951 bytes; 14/14 SHA-256 verified on the four defensive packs;
+  170 KB sync-bound headroom preserved).
+- Capabilities: routing context now carries `[Active Project]` and
+  `[Recent Tasks]` sections (owner-scoped, bounded, fail-open); the
+  classifier sees runtime-enabled tools; candidate skill capture verified
+  enabled and demonstrated live against the last completed task
+  (`task-55444818f5af37da`, 4 artifacts → `skill-candidates/…/SKILL.md`,
+  revalidation: zero violations, stored outside the worker skills dir).
+
+**Deferred (owner decision, stands):** agentmemory, OpenViking, official
+Hermes Mobile/Desktop/Webapp. No new services, no API-limit changes, no
+architecture redesign.
+
+Phase 7C proceeds per the Master Plan (owner-selected real work on the
+proven capability set).
