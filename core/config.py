@@ -178,6 +178,12 @@ class Settings(BaseSettings):
     sahayak_scheduler_execution_timeout_seconds: float = Field(default=30.0, ge=1, le=3600)
     sahayak_scheduler_max_attempts: int = Field(default=6, ge=1, le=100)
 
+    # Candidate skill capture (Master Plan B.4). Writes immutable candidate
+    # packs under <results_dir>/skill-candidates/ only — that directory is
+    # never synced to workers; promotion is an owner-reviewed copy into
+    # skills_repo/.
+    sahayak_skill_capture_enabled: bool = True
+
     # Observability.
     log_level: str = "INFO"
     log_json: bool = True

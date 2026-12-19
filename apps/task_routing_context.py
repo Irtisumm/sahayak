@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import structlog
@@ -40,7 +41,7 @@ from apps.memory import (
     tokenize,
 )
 from apps.memory_v2 import forgotten_keys as memory_v2_forgotten_keys
-from core.db.models import ChannelIdentity, Conversation, User
+from core.db.models import ChannelIdentity, Conversation, Task, User
 from core.memory.facts import (
     canonical_key,
     contains_secret,
@@ -164,6 +165,8 @@ _BLOCK_HEADERS = {
     "[Relevant Past Memory]": "relevant_memory",
     "[Recent Conversation]": "recent_conversation",
     "[Knowledge Base]": "relevant_memory",
+    "[Active Project]": "project_context",
+    "[Recent Tasks]": "recent_tasks",
 }
 
 _RECENT_SEPARATOR = "\n"
@@ -177,6 +180,8 @@ class RoutingContext:
     profile: str = ""
     relevant_memory: str = ""
     recent_conversation: str = ""
+    project_context: str = ""
+    recent_tasks: str = ""
     rendered: str = ""
 
 
@@ -403,11 +408,13 @@ def _render_bounded(
     profile: str,
     relevant_memory: str,
     recent_conversation: str,
+    project_context: str,
+    recent_tasks: str,
     max_chars: int,
     *,
     followup: bool,
 ) -> str:
-    """Render the three sections within ``max_chars`` (line-aware, deterministic)."""
+    """Render the five sections within ``max_chars`` (line-aware, deterministic)."""
     if max_chars <= 0:
         return ""
     sections: list[tuple[str, str, str, bool, float]] = [
@@ -420,6 +427,8 @@ def _render_bounded(
             True,
             3.2 if followup else 1.6,
         ),
+        ("project_context", "[Active Project]", project_context.strip(), False, 1.0),
+        ("recent_tasks", "[Recent Tasks]", recent_tasks.strip(), False, 1.4),
     ]
     present = [section for section in sections if section[2]]
     if not present:
@@ -520,6 +529,80 @@ def _recent_limit(deps: Any) -> int:
     return max(1, min(value, 20))
 
 
+def _project_context_section(deps: Any, *, max_chars: int = 600) -> str:
+    """Render the owner's durable project summaries (bounded, fail-open).
+
+    Reuses the coding pipeline's owner-key derivation and project root so the
+    router sees exactly the projects ``apps.coding_task`` writes. Any failure
+    returns an empty string: the routing turn never depends on project state.
+    """
+    try:
+        settings = getattr(deps, "settings", None)
+        chat_id = str(getattr(settings, "owner_telegram_id", "") or "")
+        if not chat_id:
+            return ""
+        from apps import project_workspace
+        from apps.coding_task import _owner_key, _project_root
+
+        owner = _owner_key(chat_id)
+        root = _project_root(deps)
+        base = root / owner
+        if not base.is_dir():
+            return ""
+        lines: list[str] = []
+        for child in sorted(base.iterdir()):
+            if not child.is_dir():
+                continue
+            try:
+                meta = project_workspace.load_project(owner, child.name, root=root)
+            except Exception:
+                continue
+            title = str(meta.get("title") or child.name)
+            current = meta.get("current_version")
+            updated = str(meta.get("updated_at") or "")[:10]
+            lines.append(f"- {title} (version: {current}, updated: {updated})")
+        if not lines:
+            return ""
+        return _trim_lines("\n".join(lines[:5]), max_chars)
+    except Exception:
+        log.debug("routing_context.project_section_failed", exc_info=True)
+        return ""
+
+
+async def _recent_tasks_section(
+    session: AsyncSession, user_id: uuid.UUID, *, limit: int = 4, max_chars: int = 700
+) -> str:
+    """Render the owner's most recent tasks (bounded, read-only, fail-open).
+
+    Gives the router recall of completed research, coding and other tasks —
+    including whether artifacts were produced — without exposing any other
+    owner's rows (the query filters on ``Task.user_id``).
+    """
+    try:
+        result = await session.execute(
+            select(Task.goal, Task.status, Task.finished_at, Task.result)
+            .where(Task.user_id == user_id)
+            .order_by(Task.created_at.desc())
+            .limit(limit)
+        )
+    except Exception:
+        log.debug("routing_context.tasks_section_failed", exc_info=True)
+        return ""
+    lines: list[str] = []
+    for goal, status, finished_at, task_result in result.all():
+        artifacts = 0
+        if isinstance(task_result, dict):
+            artifacts = len(task_result.get("artifacts") or [])
+        when = finished_at.strftime("%m-%d") if isinstance(finished_at, datetime) else "running"
+        goal_text = _scrub_lines(str(goal or ""))[:120]
+        if not goal_text:
+            continue
+        lines.append(f"- [{status}] {goal_text} ({when}, {artifacts} artifacts)")
+    if not lines:
+        return ""
+    return _trim_lines("\n".join(lines), max_chars)
+
+
 async def _build_with_session(
     session: AsyncSession,
     user_id: uuid.UUID,
@@ -528,6 +611,7 @@ async def _build_with_session(
     conversation_id: object | None,
     max_chars: int,
     recent_limit: int,
+    deps: Any | None = None,
 ) -> RoutingContext:
     conversation = await _resolve_conversation(session, user_id, conversation_id)
     recent_raw: list[dict[str, Any]] = []
@@ -578,15 +662,22 @@ async def _build_with_session(
     relevant_memory = _scrub_lines(relevant_memory)
     recent_conversation = _scrub_lines(recent_conversation)
 
+    project_context = _project_context_section(deps) if deps is not None else ""
+    recent_tasks = await _recent_tasks_section(session, user_id)
+
     if max_chars > 0:
         profile = _trim_lines(profile, max_chars)
         relevant_memory = _trim_lines(relevant_memory, max_chars)
-        recent_conversation = _trim_lines(recent_conversation, max_chars, keep_tail=True)
+        recent_conversation = _trim_lines(recent_conversation, keep_tail=True, budget=max_chars)
+        project_context = _trim_lines(project_context, max_chars)
+        recent_tasks = _trim_lines(recent_tasks, max_chars)
 
     rendered = _render_bounded(
         profile,
         relevant_memory,
         recent_conversation,
+        project_context,
+        recent_tasks,
         max_chars,
         followup=followup,
     )
@@ -595,6 +686,8 @@ async def _build_with_session(
         profile=profile,
         relevant_memory=relevant_memory,
         recent_conversation=recent_conversation,
+        project_context=project_context,
+        recent_tasks=recent_tasks,
         rendered=rendered,
     )
 
@@ -629,6 +722,7 @@ async def build_routing_context(
                 conversation_id=None,
                 max_chars=limit,
                 recent_limit=_recent_limit(deps),
+                deps=deps,
             )
     except Exception as exc:
         log.warning("routing_context.build_failed", error=type(exc).__name__)
@@ -664,6 +758,7 @@ async def build_router_context_for_owner(
                     conversation_id=conversation_id,
                     max_chars=limit,
                     recent_limit=_recent_limit(deps),
+                    deps=deps,
                 )
         if hasattr(deps, "execute") and hasattr(deps, "scalar"):
             return await _build_with_session(
@@ -673,6 +768,7 @@ async def build_router_context_for_owner(
                 conversation_id=conversation_id,
                 max_chars=limit,
                 recent_limit=_recent_limit(deps),
+                deps=deps,
             )
         return RoutingContext(text=safe_text)
     except Exception as exc:

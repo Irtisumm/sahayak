@@ -26,7 +26,7 @@ import structlog
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
-from apps import task_control, task_records, task_recovery, website_publishing
+from apps import skill_capture, task_control, task_records, task_recovery, website_publishing
 from apps.cloud_artifacts import config_from_settings, persist_task_artifacts
 from core.cloud.errors import CloudArtifactError, safe_log_fields
 from core.db.models import Outbox
@@ -1141,6 +1141,26 @@ async def _run_agent_task_locked(
             artifacts=len(delivery_artifacts),
             internal_files_excluded=max(0, len(manifest.artifacts) - len(delivery_artifacts)),
         )
+        # Candidate skill capture (Master Plan B.4): immutable candidate pack
+        # under <results_dir>/skill-candidates/ — never synced to workers;
+        # promotion is an owner-reviewed copy into skills_repo/. Non-gating.
+        if getattr(deps.settings, "sahayak_skill_capture_enabled", False):
+            try:
+                await asyncio.to_thread(
+                    skill_capture.capture_completed_task,
+                    config.results_dir,
+                    task_slug=slug,
+                    goal=goal,
+                    summary=summary,
+                    artifact_names=[item.path.name for item in manifest.artifacts],
+                    toolsets=((str(config.skills_dir.name),) if config.skills_dir else ()),
+                )
+            except Exception as exc:
+                log.warning(
+                    "agent_task.skill_capture_failed",
+                    task_slug=slug,
+                    **safe_log_fields(exc),
+                )
     except AgentTaskTimeout:
         log.warning("agent_task.timeout", task_slug=slug)
         await task_records.safe(

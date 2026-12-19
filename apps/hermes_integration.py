@@ -346,10 +346,23 @@ class HermesIntegration:
         """
         try:
             url = f"{self._bridge.url.rstrip('/')}/chat/completions"
+            system_prompt = _routing_system_prompt(context)
+            # Gap doc §2.2: the classifier must see truthful capability
+            # availability. Appended AFTER _routing_system_prompt so the
+            # bounded RoutingContext text is not truncated by
+            # task_routing.MAX_CONTEXT_CHARS; fail-open like the reply path.
+            try:
+                from apps.capability_context import render_capability_context
+
+                capability_context = render_capability_context("bn")
+                if capability_context:
+                    system_prompt = f"{system_prompt}\n\n{capability_context}"
+            except Exception:
+                log.warning("hermes.capability_context_failed", exc_info=True)
             body = {
                 "model": self._bridge.model,
                 "messages": [
-                    {"role": "system", "content": _routing_system_prompt(context)},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": text},
                 ],
                 "max_tokens": _ROUTE_MAX_TOKENS,

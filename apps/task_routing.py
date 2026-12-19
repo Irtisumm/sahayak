@@ -110,13 +110,28 @@ def _tool_parameters() -> dict[str, Any]:
     }
 
 
+def _enabled_tool_names() -> str:
+    """Comma-separated lightweight tools enabled at runtime (fail-open)."""
+    try:
+        from core.tools.policy import enabled_tools
+
+        names = enabled_tools()
+    except Exception:
+        return ""
+    return ", ".join(name for name in names if isinstance(name, str) and name)
+
+
 def routing_tools() -> list[dict[str, Any]]:
     """Return fresh OpenAI-compatible tool schemas for a required-choice router.
 
     Three mutually exclusive tools represent the routes. Descriptions describe
     the intent classes semantically (not keyword lists), so the model decides
-    from meaning across Bengali, English and Banglish.
+    from meaning across Bengali, English and Banglish. The ``tool`` route
+    description enumerates the lightweight tools actually enabled at runtime
+    (gap doc §2.2) so routing reflects reality, not a hardcoded assumption.
     """
+    enabled = _enabled_tool_names()
+    enabled_suffix = f" Lightweight tools enabled right now: {enabled}." if enabled else ""
     return [
         {
             "type": "function",
@@ -148,7 +163,7 @@ def routing_tools() -> list[dict[str, Any]]:
                     "real source retrieval, including research/evidence requests that "
                     "one search can answer (not route_chat). Do not use this route for multi-step "
                     "research, comparison research, source-backed reports, coding, "
-                    "artifact/file creation, or delivery of findings."
+                    "artifact/file creation, or delivery of findings." + enabled_suffix
                 ),
                 "parameters": _tool_parameters(),
             },

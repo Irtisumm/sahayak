@@ -9,6 +9,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -20,7 +21,7 @@ from apps.task_routing_context import (
     build_routing_context,
 )
 from core.config import Settings
-from core.db.models import Conversation, Message, User
+from core.db.models import Conversation, Message, Task, User
 from core.db.session import create_all
 from core.deps import Deps
 from core.security.auth import AuthService
@@ -337,3 +338,88 @@ async def test_short_texts_are_safe(tmp_path: Path, text: str) -> None:
     context = await build_routing_context(deps, text)
     assert context.text == text
     assert len(context.rendered) <= 4000
+
+
+async def _seed_task(
+    deps: Deps,
+    user_id: uuid.UUID,
+    task_id: str,
+    goal: str,
+    *,
+    status: str = "succeeded",
+    result: dict[str, Any] | None = None,
+    user_override: uuid.UUID | None = None,
+) -> None:
+    async with deps.session_factory() as session:
+        session.add(
+            Task(
+                id=task_id,
+                user_id=user_override or user_id,
+                goal=goal,
+                status=status,
+                plan={},
+                error={},
+                result=result,
+            )
+        )
+        await session.commit()
+
+
+async def test_recent_tasks_recalled_and_owner_scoped(tmp_path: Path) -> None:
+    deps = await _deps(tmp_path, "routing_tasks.db")
+    uid = await _owner_id(deps)
+    await _seed_task(
+        deps,
+        uid,
+        "tsk_research_1",
+        "Research Sundarbans mangrove loss",
+        result={"artifacts": [{"path": "/tmp/report.md"}]},
+    )
+    await _seed_task(deps, uid, "tsk_website_1", "Build portfolio website", status="running")
+
+    # A different owner's task must never leak into the owner's context.
+    async with deps.session_factory() as session:
+        other = User(
+            id=uuid.uuid4(),
+            display_name="Member",
+            role="member",
+        )
+        session.add(other)
+        await session.flush()
+        other_id = other.id
+    assert other_id is not None
+    await _seed_task(deps, other_id, "tsk_other_1", "Other owner task")
+
+    context = await build_routing_context(deps, "continue the research")
+    assert "[Recent Tasks]" in context.rendered
+    assert "Sundarbans" in context.recent_tasks
+    assert "portfolio website" in context.recent_tasks
+    assert "1 artifacts" in context.recent_tasks
+    assert "Other owner task" not in context.recent_tasks
+    assert "Other owner task" not in context.rendered
+
+
+async def test_project_context_rendered_from_workspace(tmp_path: Path, monkeypatch) -> None:
+    from apps import project_workspace
+
+    deps = await _deps(tmp_path, "routing_projects.db")
+    fake_config = SimpleNamespace(results_dir=tmp_path / "results")
+    monkeypatch.setattr(
+        "apps.coding_task.AgentTaskConfig.from_env",
+        classmethod(lambda cls, settings: fake_config),
+    )
+    project_workspace.create_project("555001", "Mangrove Report", root=tmp_path / "projects")
+
+    context = await build_routing_context(deps, "add a section to the report")
+    assert context.project_context != ""
+    assert "[Active Project]" in context.rendered
+    assert "Mangrove Report" in context.rendered
+
+
+async def test_new_sections_absent_without_data(tmp_path: Path) -> None:
+    deps = await _deps(tmp_path, "routing_empty.db")
+    context = await build_routing_context(deps, "hello")
+    assert context.project_context == ""
+    assert context.recent_tasks == ""
+    assert "[Active Project]" not in context.rendered
+    assert "[Recent Tasks]" not in context.rendered
