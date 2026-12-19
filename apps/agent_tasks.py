@@ -49,7 +49,14 @@ TASK_RUNTIME_GUARD = (
     "Write the final report or deliverable under /workspace and include full https:// source "
     "URLs for every factual source you rely on."
 )
-TASK_DEFAULT_BRIDGE_URL = "http://host.docker.internal:8791/v1"
+# Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
+# networking; the default bridge URL targets that stable private hostname so
+# Sandbox workers reach the bridge-proxy without any per-deployment setting.
+# (host.docker.internal is a Docker-ism that neither exists on Railway nor
+# passes the sandbox validator's private-network check.)
+TASK_DEFAULT_BRIDGE_URL = (
+    f"http://{os.environ.get('RAILWAY_PRIVATE_DOMAIN', 'host.docker.internal')}:8791/v1"
+)
 TASK_INTERNAL_NETWORK = "sahayak-hermes-internal"
 TASK_INTERNAL_BRIDGE_URL = "http://172.30.0.2:8791/v1"
 TASK_INTERNAL_RESEARCH_PROXY = "http://172.30.0.3:3128"

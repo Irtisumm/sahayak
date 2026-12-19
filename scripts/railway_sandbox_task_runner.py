@@ -141,6 +141,44 @@ def _encode_skills_dir(skills_dir: Path | None) -> str:
     return encoded
 
 
+def _ship_skills_to_sandbox(sandbox: Any, encoded: str) -> None:
+    """Ship the encoded skills tarball into the Sandbox via chunked exec.
+
+    The bootstrap ``--env-file`` cannot carry large payloads: a Railway
+    Sandbox refuses to start its shell session once the env file passes a
+    platform size limit (observed between ~750 KB and ~792 KB of encoded
+    skills). Skills therefore travel as chunked ``exec`` appends and are
+    decoded inside the sandbox before the checkpoint task runs. The base64
+    alphabet contains no shell metacharacters, so chunks are safe to embed
+    in single quotes; chunks stay well under the ~128 KB per-argv limit.
+    """
+    if not encoded:
+        return
+    sandbox.exec(
+        ["sh", "-c", "rm -f /tmp/.sahayak_skills.b64 && mkdir -p /workspace/skills"],
+        timeout_seconds=30,
+        allow_nonzero=True,
+    )
+    chunk_size = 100_000
+    for start in range(0, len(encoded), chunk_size):
+        part = encoded[start : start + chunk_size]
+        sandbox.exec(
+            ["sh", "-c", f"printf '%s' '{part}' >> /tmp/.sahayak_skills.b64"],
+            timeout_seconds=60,
+            allow_nonzero=False,
+        )
+    sandbox.exec(
+        [
+            "sh",
+            "-c",
+            "base64 -d /tmp/.sahayak_skills.b64 | tar -xzf - -C /workspace/skills"
+            " && rm -f /tmp/.sahayak_skills.b64",
+        ],
+        timeout_seconds=120,
+        allow_nonzero=False,
+    )
+
+
 def _encode_seed_dir(seed_dir: Path | None) -> str:
     """Encode verified checkpoint files for the ephemeral Sandbox bootstrap."""
     if seed_dir is None:
@@ -378,10 +416,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
         "SAHAYAK_TASK_TIMEOUT": str(int(args.timeout)),
     }
-    if skills_encoded:
-        bootstrap["SAHAYAK_TASK_SKILLS_B64"] = skills_encoded
     if seed_encoded:
         bootstrap["SAHAYAK_TASK_SEED_B64"] = seed_encoded
+    # NOTE: skills deliberately do NOT travel in the env-file — Railway
+    # Sandboxes refuse to start a shell session when the bootstrap env file
+    # exceeds a platform size limit (~750-792 KB encoded observed). Skills
+    # ship via chunked exec inside the session (_ship_skills_to_sandbox).
     if _is_true(os.environ.get("SAHAYAK_SANDBOX_DRY_RUN")):
         bootstrap["SAHAYAK_TASK_DRY_RUN"] = "1"
     args.results_dir.mkdir(parents=True, exist_ok=True)
@@ -410,6 +450,9 @@ def main(argv: list[str] | None = None) -> int:
             idle_timeout_minutes=5,
             private_network=True,
         ) as sandbox:
+            # Skills travel over exec (chunked), never in the env-file: the
+            # Sandbox cannot start a shell session with a large bootstrap env.
+            _ship_skills_to_sandbox(sandbox, skills_encoded)
             _write_control(control_path, sandbox.sandbox_id)
             stdout = sandbox.exec(
                 ["python3", "/opt/sahayak/sandbox_checkpoint_task.py"],
