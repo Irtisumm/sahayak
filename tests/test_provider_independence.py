@@ -123,10 +123,36 @@ async def test_openrouter_key_never_attached_to_other_providers(
 ) -> None:
     client = _client(
         # A current stable id (verified 2026-12-14); gemini-1.5-* is long retired.
-        _settings(model_cloud="gemini/gemini-3.5-flash-lite", openrouter_key="legacy-key")
+        _settings(
+            model_cloud="gemini/gemini-3.5-flash-lite",
+            cloud_key="gemini-key",
+            openrouter_key="legacy-key",
+        )
     )
     await client.complete("smart", [{"role": "user", "content": "hi"}])
-    assert captured["api_key"] == ""  # legacy OR key is not cross-attached
+    # Only the configured cloud key is attached; the legacy OR key is never
+    # cross-attached to another provider.
+    assert captured["api_key"] == "gemini-key"
+
+
+async def test_other_provider_without_own_key_refuses_to_transmit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    calls: list[dict[str, Any]] = []
+
+    async def _fake(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise AssertionError("must not transmit without the model's own key")
+
+    monkeypatch.setattr(litellm, "acompletion", _fake)
+    client = _client(
+        _settings(model_cloud="gemini/gemini-3.5-flash-lite", openrouter_key="legacy-key")
+    )
+    with pytest.raises(llm_router.LLMUnavailable):
+        await client.complete("smart", [{"role": "user", "content": "hi"}])
+    assert calls == []
 
 
 async def test_explicit_endpoint_wins_and_tokens_clamped(

@@ -70,9 +70,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECTS_DIR = SCRIPT_DIR.parents[1]
 
 DEFAULT_CONTEXT_DIR = SCRIPT_DIR
-DEFAULT_IMAGE = "hermes-worker:zk4417-acceptance"
+DEFAULT_IMAGE = "hermes-worker:zk4417-browser"
 BASE_IMAGE = "hermes-worker:zk4417"
 DEFAULT_BRIDGE_URL = "http://host.docker.internal:8791/v1"
+DEFAULT_NETWORK = "bridge"
+INTERNAL_NETWORK = "sahayak-hermes-internal"
+INTERNAL_BRIDGE_URL = "http://172.30.0.2:8791/v1"
+INTERNAL_RESEARCH_PROXY = "http://172.30.0.3:3128"
 DEFAULT_MODEL = ""
 DEFAULT_TOKEN_FILE = SCRIPT_DIR.parent / "sprint" / "bridge_token_v7.txt"
 DEFAULT_LEDGER = (
@@ -83,11 +87,12 @@ DEFAULT_RESULTS_ROOT = SCRIPT_DIR / "results"
 DEFAULT_TIMEOUT = 420
 # A real document task can need dependency probing, generation, repair and
 # verification. At 12 turns Hermes' extra summary call is forced to exit 1 even
-# when the artifact validates; 16 remains bounded while allowing a normal final
-# response after those steps.
-DEFAULT_MAX_TURNS = 16
+# when the artifact validates; 20 keeps complex document work bounded while
+# leaving headroom for one summary after generation and verification.
+DEFAULT_MAX_TURNS = 20
 DEFAULT_REASONING = "none"
 DEFAULT_TOOLSETS = "file,terminal,skills"
+BROWSER_TOOLSETS = "file,terminal,skills,browser"
 DEFAULT_CRON_TOOLSETS = "file,terminal,skills,cronjob"
 
 HERMES_HOME = "/opt/data"
@@ -378,7 +383,7 @@ def make_custom_task(prompt: str, slug: str) -> AcceptanceTask:
         key=valid_slug,
         title=f"Custom task: {valid_slug}",
         prompt=prompt,
-        toolsets=DEFAULT_TOOLSETS,
+        toolsets=BROWSER_TOOLSETS,
         evidence_paths=(),
         folder_name=valid_slug,
         is_custom=True,
@@ -395,6 +400,9 @@ class Config:
     image: str = DEFAULT_IMAGE
     model: str = DEFAULT_MODEL
     bridge_url: str = DEFAULT_BRIDGE_URL
+    network: str = DEFAULT_NETWORK
+    research_proxy: str = ""
+    skills_dir: Path | None = None
     token_file: Path = DEFAULT_TOKEN_FILE
     ledger_path: Path = DEFAULT_LEDGER
     results_dir: Path | None = None
@@ -405,6 +413,7 @@ class Config:
     tasks: tuple[int, ...] = ()
     custom_prompt: str | None = None
     task_slug: str = ""
+    seed_dir: Path | None = None
     dry_run: bool = False
     verbose: bool = False
     run_id: str = ""
@@ -548,9 +557,40 @@ class ImageBuildError(RuntimeError):
     pass
 
 
-def hardening_flags() -> list[str]:
-    """Container isolation flags for the acceptance worker (default bridge + NAT)."""
-    return [
+def validate_network_config(cfg: Config) -> None:
+    """Fail closed on an egress or persistence configuration drift.
+
+    Phase 5 keeps its direct bridge default. The cloud profile instead uses one
+    reviewed Compose network and fixed proxy endpoints; arbitrary network names
+    cannot be presented as an internal-only worker boundary.
+    """
+    if cfg.network not in {DEFAULT_NETWORK, INTERNAL_NETWORK}:
+        raise ValueError("worker network must be 'bridge' or 'sahayak-hermes-internal'")
+    if cfg.network == INTERNAL_NETWORK:
+        if cfg.base_url != INTERNAL_BRIDGE_URL:
+            raise ValueError("internal workers require the fixed authenticated bridge proxy URL")
+        if cfg.research_proxy != INTERNAL_RESEARCH_PROXY:
+            raise ValueError(
+                "internal workers require the controlled research proxy; "
+                "refusing to remove research capability"
+            )
+        if cfg.skills_dir is None:
+            raise ValueError("internal workers require a persistent learned-skills directory")
+    elif cfg.research_proxy:
+        raise ValueError("the controlled research proxy requires the internal worker network")
+    if cfg.skills_dir is not None:
+        skills = cfg.skills_dir.expanduser()
+        if not skills.is_absolute() or skills.is_symlink() or not skills.is_dir():
+            raise ValueError("persistent skills directory must be an existing absolute real directory")
+        if "," in str(skills):
+            raise ValueError("persistent skills directory cannot contain a comma")
+
+
+def hardening_flags(cfg: Config | None = None) -> list[str]:
+    """Container isolation flags; custom cloud workers have no direct egress."""
+    selected = cfg or Config()
+    validate_network_config(selected)
+    flags = [
         "--init",
         "--cap-drop",
         "ALL",
@@ -559,10 +599,34 @@ def hardening_flags() -> list[str]:
         "--pids-limit",
         "256",
         "--network",
-        "bridge",
-        "--add-host",
-        "host.docker.internal:host-gateway",
+        selected.network,
     ]
+    if selected.network == DEFAULT_NETWORK:
+        flags.extend(("--add-host", "host.docker.internal:host-gateway"))
+    return flags
+
+
+def research_proxy_flags(cfg: Config) -> list[str]:
+    """Route public research through the proxy but never private model traffic."""
+    if not cfg.research_proxy:
+        return []
+    values = {
+        "HTTP_PROXY": cfg.research_proxy,
+        "HTTPS_PROXY": cfg.research_proxy,
+        "http_proxy": cfg.research_proxy,
+        "https_proxy": cfg.research_proxy,
+        "NO_PROXY": "127.0.0.1,localhost,172.30.0.2",
+        "no_proxy": "127.0.0.1,localhost,172.30.0.2",
+    }
+    return [item for key, value in values.items() for item in ("-e", f"{key}={value}")]
+
+
+def persistent_skills_flags(cfg: Config) -> list[str]:
+    """Persist only learned skills; the rest of Hermes home stays on tmpfs."""
+    if cfg.skills_dir is None:
+        return []
+    source = _host_path(cfg.skills_dir.expanduser().resolve())
+    return ["--mount", f"type=bind,src={source},dst=/opt/data/skills"]
 
 
 def start_container_argv(cfg: Config, name: str) -> list[str]:
@@ -579,7 +643,7 @@ def start_container_argv(cfg: Config, name: str) -> list[str]:
         "-d",
         "--name",
         name,
-        *hardening_flags(),
+        *hardening_flags(cfg),
         "--user",
         CONTAINER_USER,
         "-e",
@@ -590,6 +654,8 @@ def start_container_argv(cfg: Config, name: str) -> list[str]:
         f"HERMES_WRITE_SAFE_ROOT={HERMES_HOME}:{ARTIFACT_ROOT}",
         "--tmpfs",
         TMPFS_OPTION,
+        *persistent_skills_flags(cfg),
+        *research_proxy_flags(cfg),
         "-w",
         ARTIFACT_ROOT,
         "--entrypoint",
@@ -629,13 +695,22 @@ def execution_prompt(task: AcceptanceTask) -> str:
         "Execute the owner's request below as a real file-producing task. Your working "
         "directory is /workspace. Create the actual requested deliverable(s) there, not "
         "merely a description or a generator script. Run any generator or tests needed, "
-        "then verify the final files exist and are non-empty before finishing. Do not "
-        "install packages; use the preinstalled tools or the standard library. For "
-        "research, use real external sources and include their URLs without inventing "
-        "facts. Keep all deliverables under /workspace and finish with a concise summary "
-        "in the owner's language. Sahayak automatically sends the finished files to the "
-        "owner in the originating chat. Do not claim that you cannot send them, offer to "
-        "email them, or tell the owner to retrieve /workspace manually.\n\n"
+        "then verify the final files exist and are non-empty before finishing. Work "
+        "efficiently: use one focused generation pass and one concise verification pass, "
+        "avoid repeated rewrites or unnecessary tool calls, and before finishing delete any "
+        "temporary generator/verification/spec scripts unless the request asked for them "
+        "(Sahayak sends every remaining file to the owner). For spreadsheets, use live "
+        "Excel formulas for requested calculations (no hard-coded calculated results and "
+        "no cells/ranges that include the formula's own cell), and reopen the saved .xlsx "
+        "to verify its sheets, formulas, and data. Do not install system packages; "
+        "project-local npm/pip installs under /workspace are allowed when a request "
+        "needs a framework or library, and the build/test must be rerun afterward. "
+        "For research, use real external "
+        "sources and include their URLs without inventing facts. Keep all deliverables "
+        "under /workspace and finish with a concise summary in the owner's language once "
+        "the deliverables are verified. Sahayak automatically sends the finished files to "
+        "the owner in the originating chat. Do not claim that you cannot send them, offer "
+        "to email them, or tell the owner to retrieve /workspace manually.\n\n"
         f"OWNER REQUEST:\n{task.prompt.strip()}"
     )
 
@@ -676,6 +751,11 @@ def auth_list_argv(name: str) -> list[str]:
 
 def copy_workspace_argv(name: str, dest: Path) -> list[str]:
     return ["docker", "cp", f"{name}:{ARTIFACT_ROOT}/.", _host_path(dest)]
+
+
+def copy_seed_argv(name: str, seed_dir: Path) -> list[str]:
+    """Copy a verified checkpoint seed into the fresh /workspace before the run."""
+    return ["docker", "cp", f"{_host_path(seed_dir)}/.", f"{name}:{ARTIFACT_ROOT}"]
 
 
 def exec_tar_argv(name: str, rel_path: str) -> list[str]:
@@ -767,6 +847,30 @@ def wait_for_container_ready(
     return False
 
 
+def persistent_skills_probe_argv(name: str) -> list[str]:
+    """Prove UID 10001 can create and remove a file on the bind-mounted skills dir."""
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "-", name)
+    command = (
+        "set -eu; test -w /opt/data/skills; "
+        f"probe=/opt/data/skills/.sahayak-write-{safe_name}; "
+        '(set -C; : > "$probe"); rm -- "$probe"'
+    )
+    return ["docker", "exec", "--user", CONTAINER_USER, name, "/bin/sh", "-c", command]
+
+
+def probe_persistent_skills(
+    name: str, *, runner: ProcessRunner = run_process
+) -> subprocess.CompletedProcess[Any]:
+    return runner(persistent_skills_probe_argv(name), timeout=DOCKER_CMD_TIMEOUT)
+
+
+def persistent_skills_ready(name: str, *, runner: ProcessRunner = run_process) -> bool:
+    try:
+        return probe_persistent_skills(name, runner=runner).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def remove_container(name: str, *, runner: ProcessRunner = run_process) -> None:
     try:
         runner(remove_container_argv(name), timeout=DOCKER_CMD_TIMEOUT)
@@ -839,6 +943,54 @@ def parse_stream(text: str) -> dict[str, Any]:
     }
 
 
+_TURN_LIMIT_SUMMARY_MARKERS = (
+    "iteration limit",
+    "couldn't generate a summary",
+    "maximum number of tool-calling iterations",
+)
+
+
+def _turn_limit_deliverable_recovery(
+    *,
+    exit_code: int | None,
+    parsed: dict[str, Any],
+    max_turns: int,
+    validation_ok: bool,
+    files: list[dict[str, Any]],
+) -> bool:
+    """Accept validated deliverables when Hermes stopped at its turn ceiling.
+
+    Hermes deliberately exits 1 when a one-shot turn hits ``max_turns``, even
+    after it has written and validated the requested files (its extra summary
+    request is outside the tool loop). Recover only when validation passed, all
+    returned files are non-empty, the result frame has no concrete error, and
+    the run actually consumed the bounded tool-round budget.
+    """
+    if exit_code != 1 or not validation_ok or not files:
+        return False
+    if any(_safe_int(entry.get("size")) <= 0 for entry in files):
+        return False
+    frames = parsed.get("result_frames")
+    if not isinstance(frames, list) or not frames:
+        return False
+    last = frames[-1]
+    if not isinstance(last, dict) or _safe_int(last.get("exit_code")) != 1:
+        return False
+    if str(last.get("error") or "").strip():
+        return False
+    return _safe_int(parsed.get("requests_upper")) >= max(1, max_turns)
+
+
+def _deliverable_summary(task: AcceptanceTask, files: list[dict[str, Any]]) -> str:
+    """Deterministic summary used when the model hit its turn limit before a final reply."""
+    names = ", ".join(
+        Path(str(entry.get("path", ""))).name for entry in files if entry.get("path")
+    )
+    if any("\u0980" <= ch <= "\u09ff" for ch in task.prompt):
+        return f"অনুরোধ করা ফাইল তৈরি ও যাচাই করা হয়েছে: {names}।"
+    return f"Created and validated the requested file(s): {names}."
+
+
 # --------------------------------------------------------------------------------------
 # Artifact collection + manifests
 # --------------------------------------------------------------------------------------
@@ -861,6 +1013,23 @@ def file_entry(target: Path, root: Path, rel: str | None = None) -> dict[str, An
     }
 
 
+def _is_heavy_cache(rel: Path) -> bool:
+    return any(
+        part in {"node_modules", ".git", "__pycache__", ".pytest_cache", ".vite"}
+        for part in rel.parts
+    )
+
+
+def prune_workspace_caches(root: Path) -> None:
+    """Drop dependency/build caches that are not owner deliverables."""
+    if not root.exists():
+        return
+    for current, dirs, _files in os.walk(root, topdown=False):
+        for name in dirs:
+            if name in {"node_modules", ".git", "__pycache__", ".pytest_cache", ".vite"}:
+                shutil.rmtree(Path(current) / name, ignore_errors=True)
+
+
 def collect_directory_artifacts(source_dir: Path, dest_dir: Path) -> list[dict[str, Any]]:
     """Copy every regular file under source_dir into dest_dir, preserving relative paths."""
     entries: list[dict[str, Any]] = []
@@ -871,6 +1040,8 @@ def collect_directory_artifacts(source_dir: Path, dest_dir: Path) -> list[dict[s
         if path.is_symlink() or not path.is_file():
             continue
         rel = path.relative_to(source_dir)
+        if _is_heavy_cache(rel):
+            continue
         target = dest_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
@@ -887,7 +1058,7 @@ def scan_collected_files(task_dir: Path) -> list[dict[str, Any]]:
         if path.is_symlink() or not path.is_file():
             continue
         rel = path.relative_to(task_dir)
-        if rel.as_posix() == MANIFEST_NAME:
+        if rel.as_posix() == MANIFEST_NAME or _is_heavy_cache(rel):
             continue
         entries.append(file_entry(path, task_dir, rel.as_posix()))
     return entries
@@ -1603,6 +1774,9 @@ def build_manifest(
         "container": container,
         "model": cfg.model or None,
         "bridge_url": cfg.base_url,
+        "worker_network": cfg.network,
+        "research_proxy": cfg.research_proxy or None,
+        "persistent_skills_dir": str(cfg.skills_dir) if cfg.skills_dir else None,
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_seconds": round(duration_seconds, 3),
@@ -1872,6 +2046,15 @@ def run_live_task(
             error = f"docker run failed ({proc.returncode}): {_as_text(proc.stderr).strip()[-500:]}"
         elif not wait_for_container_ready(container, runner=runner):
             error = "container did not become ready (seed/marker timeout)"
+        elif cfg.skills_dir is not None and not persistent_skills_ready(container, runner=runner):
+            error = "persistent skills mount is not writable by container uid 10001"
+        elif cfg.seed_dir is not None and (
+            seed_proc := runner(copy_seed_argv(container, cfg.seed_dir), timeout=COPY_TIMEOUT)
+        ).returncode != 0:
+            error = (
+                f"checkpoint seed copy failed ({seed_proc.returncode}): "
+                f"{_as_text(seed_proc.stderr).strip()[-300:]}"
+            )
         else:
             auth_proc = runner(auth_add_argv(container), timeout=DOCKER_CMD_TIMEOUT, env=auth_env)
             auth_rc = auth_proc.returncode
@@ -1910,6 +2093,7 @@ def run_live_task(
         except (OSError, subprocess.SubprocessError) as exc:
             error = (error + "; " if error else "") + f"docker cp failed: {type(exc).__name__}"
 
+        prune_workspace_caches(task_dir)
         _, evidence_notes = collect_container_evidence(container, task, task_dir, runner=runner)
         files = scan_collected_files(task_dir)
         files.sort(key=lambda e: e["path"])
@@ -1917,11 +2101,32 @@ def run_live_task(
         session_ok = (
             not timed_out and not error and exit_code == 0 and parsed.get("exit_code") in (0, None)
         )
-        status = "completed" if (session_ok and ok) else "failed"
-        if not session_ok and not error:
-            error = f"hermes exited {exit_code} (result frame {parsed.get('exit_code')})"
+        turn_limit_recovered = (
+            not timed_out
+            and not error
+            and not session_ok
+            and _turn_limit_deliverable_recovery(
+                exit_code=exit_code,
+                parsed=parsed,
+                max_turns=cfg.max_turns,
+                validation_ok=ok,
+                files=files,
+            )
+        )
+        if turn_limit_recovered:
+            status = "completed"
+            evidence_notes.append("turn_limit_recovered_with_validated_artifacts")
+            final_text = str(parsed.get("final_text", ""))
+            if not final_text.strip() or any(
+                marker in final_text.casefold() for marker in _TURN_LIMIT_SUMMARY_MARKERS
+            ):
+                parsed = {**parsed, "final_text": _deliverable_summary(task, files)}
+        else:
+            status = "completed" if (session_ok and ok) else "failed"
+            if not session_ok and not error:
+                error = f"hermes exited {exit_code} (result frame {parsed.get('exit_code')})"
 
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         error = error or f"docker/process error: {type(exc).__name__}: {exc}"
     finally:
         remove_container(container, runner=runner)
@@ -2077,6 +2282,23 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"bridge base URL (default {DEFAULT_BRIDGE_URL}; /v1 appended if absent)",
     )
     p.add_argument(
+        "--network",
+        default=DEFAULT_NETWORK,
+        choices=(DEFAULT_NETWORK, INTERNAL_NETWORK),
+        help="worker network; the internal profile has no direct external egress",
+    )
+    p.add_argument(
+        "--research-proxy",
+        default="",
+        help=f"controlled research egress (internal profile requires {INTERNAL_RESEARCH_PROXY})",
+    )
+    p.add_argument(
+        "--skills-dir",
+        type=Path,
+        default=None,
+        help="existing absolute host directory bind-mounted only at /opt/data/skills",
+    )
+    p.add_argument(
         "--token-file",
         type=Path,
         default=DEFAULT_TOKEN_FILE,
@@ -2118,6 +2340,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="results subfolder name for --custom-prompt (single safe path component)",
     )
     p.add_argument(
+        "--seed-dir",
+        type=Path,
+        default=None,
+        help="host directory whose files seed /workspace before the resumed session",
+    )
+    p.add_argument(
         "--dry-run",
         action="store_true",
         help="skip docker/hermes, generate placeholder artifacts + manifests (plumbing test)",
@@ -2132,10 +2360,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def config_from_args(args: argparse.Namespace) -> Config:
+    seed_dir = args.seed_dir.resolve() if args.seed_dir is not None else None
+    if seed_dir is not None and not seed_dir.is_dir():
+        raise ValueError("--seed-dir must be an existing directory")
     return Config(
         image=args.image,
         model=args.model,
         bridge_url=args.bridge_url,
+        network=args.network,
+        research_proxy=args.research_proxy.strip(),
+        skills_dir=args.skills_dir,
         token_file=args.token_file,
         ledger_path=args.ledger,
         results_dir=args.results_dir,
@@ -2146,6 +2380,7 @@ def config_from_args(args: argparse.Namespace) -> Config:
         tasks=parse_task_selection(args.tasks),
         custom_prompt=args.custom_prompt,
         task_slug=args.task_slug,
+        seed_dir=args.seed_dir,
         dry_run=bool(args.dry_run),
         verbose=bool(args.verbose),
     )

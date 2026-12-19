@@ -2,8 +2,14 @@
 venv/
 .git/
 .env
+.env.*
+!.env.example
 data/
 workspace/
+logs/
+var/
+backups/
+*.log
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -14,3 +20,9 @@ dist/
 build/
 docs/
 tests/
+benchmarks/cloud/
+benchmarks/hermes/*budget*.json
+benchmarks/hermes/*budget*.lock
+benchmarks/hermes/*auth*.json
+deploy/phase05-acceptance/
+deploy/hermes-phase05/

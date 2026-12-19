@@ -30,18 +30,29 @@ class Deps:
         """
         if not (settings.llm_allow_cloud and settings.llm_model_cloud):
             return None
+        rolling_window_seconds = settings.llm_budget_rolling_window_seconds
+        if rolling_window_seconds > 0:
+            # Permanent rolling window: RequestBudget sets expires_epoch=None,
+            # so no fixed deadline conflicts with the rolling window.
+            deadline_seconds = 0.0
+            rolling_window: float | None = rolling_window_seconds
+        else:
+            # Legacy fixed-deadline authorization (default).
+            deadline_seconds = settings.llm_budget_minutes * 60.0
+            rolling_window = None
         return RequestBudget(
             max_requests=settings.llm_budget_max_requests,
-            max_input_tokens=100_000,
-            max_output_tokens=4_000,
+            max_input_tokens=settings.llm_budget_max_input_tokens,
+            max_output_tokens=settings.llm_budget_max_output_tokens,
             max_cost_usd=settings.llm_budget_max_cost_usd,
-            deadline_seconds=settings.llm_budget_minutes * 60.0,
+            deadline_seconds=deadline_seconds,
             prices=dict(PRICES),
             # QA fix: persist consumption so an app restart cannot renew the
             # authorization (previously state_path was unset here).
             state_path=Path(settings.llm_budget_state_path)
             if settings.llm_budget_state_path
             else None,
+            rolling_window_seconds=rolling_window,
         )
 
     def __init__(self, settings: Settings) -> None:

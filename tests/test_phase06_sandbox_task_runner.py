@@ -1,0 +1,223 @@
+"""Offline tests for Sandbox task runner manifest/archive handling."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from core.hermes_runtime.railway_sandbox import (
+    SandboxConfigError,
+    validate_bootstrap_env,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_runner() -> ModuleType:
+    path = ROOT / "scripts" / "railway_sandbox_task_runner.py"
+    spec = importlib.util.spec_from_file_location("railway_sandbox_task_runner_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+runner = _load_runner()
+
+
+def test_manifest_artifact_paths_rewrite_to_local_extracted_files(tmp_path: Path) -> None:
+    task_dir = tmp_path / "task-slug"
+    task_dir.mkdir()
+    artifact = task_dir / "result.txt"
+    artifact.write_text("hello", encoding="utf-8")
+    digest = hashlib.sha256(b"hello").hexdigest()
+    manifest = task_dir / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "summary": "",
+                "artifacts": [
+                    {
+                        "path": "/workspace/results/task-slug/result.txt",
+                        "size": 5,
+                        "sha256": digest,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner._rewrite_manifest(manifest, task_dir, "/workspace/results/task-slug", "task-slug")
+    rewritten = json.loads(manifest.read_text(encoding="utf-8"))
+    returned = Path(rewritten["artifacts"][0]["path"])
+    assert returned == artifact.resolve()
+    assert returned.is_file()
+
+
+@pytest.mark.parametrize(
+    "path_value",
+    [
+        "/workspace/results/task-slug/../escape.txt",
+        "/workspace/results/other/result.txt",
+        "relative/result.txt",
+        "/workspace/results/task-slug/missing.txt",
+    ],
+)
+def test_manifest_artifact_paths_refuse_escape_or_missing(tmp_path: Path, path_value: str) -> None:
+    task_dir = tmp_path / "task-slug"
+    task_dir.mkdir()
+    manifest = task_dir / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "summary": "",
+                "artifacts": [{"path": path_value, "size": 1, "sha256": "0" * 64}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        runner._rewrite_manifest(manifest, task_dir, "/workspace/results/task-slug", "task-slug")
+
+
+@pytest.mark.parametrize(
+    ("size", "digest"),
+    [
+        (5, "0" * 64),
+        (6, hashlib.sha256(b"hello").hexdigest()),
+        (5, "x"),
+    ],
+)
+def test_manifest_artifact_refuses_wrong_size_or_digest(
+    tmp_path: Path, size: int, digest: str
+) -> None:
+    task_dir = tmp_path / "task-slug"
+    task_dir.mkdir()
+    (task_dir / "result.txt").write_text("hello", encoding="utf-8")
+    manifest = task_dir / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "summary": "",
+                "artifacts": [
+                    {
+                        "path": "/workspace/results/task-slug/result.txt",
+                        "size": size,
+                        "sha256": digest,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        runner._rewrite_manifest(manifest, task_dir, "/workspace/results/task-slug", "task-slug")
+
+
+@pytest.mark.parametrize("slug", ["../escape", "..", "a/b", "a\\b", "", "a..b"])
+def test_task_slug_validation_rejects_traversal(slug: str) -> None:
+    with pytest.raises(ValueError):
+        runner._validate_task_slug(slug)
+
+
+def test_archive_parser_extracts_marker_status_and_base64() -> None:
+    encoded = base64.b64encode(b"synthetic").decode()
+    stdout = (
+        "log line\n"
+        + runner.RESULT_MARKER
+        + '{"rc": 0}\n'
+        + runner.ARCHIVE_BEGIN
+        + "\n"
+        + encoded
+        + "\n"
+        + runner.ARCHIVE_END
+        + "\n"
+    )
+    rc, archive = runner._parse_archive(stdout)
+    assert rc == 0
+    assert base64.b64decode(archive) == b"synthetic"
+
+
+def test_archive_parser_rejects_missing_archive() -> None:
+    with pytest.raises(ValueError):
+        runner._parse_archive(runner.RESULT_MARKER + '{"rc": 0}\n')
+
+
+def test_seed_archive_is_bounded_and_round_trips(tmp_path: Path) -> None:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "result.txt").write_text("source artifact", encoding="utf-8")
+    (seed / "checkpoint.json").write_text("{}", encoding="utf-8")
+    assert runner._encode_seed_dir(None) == ""
+    encoded = runner._encode_seed_dir(seed)
+    raw = base64.b64decode(encoded)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        assert sorted(archive.getnames()) == ["checkpoint.json", "result.txt"]
+    staging = tmp_path / "staging"
+    runner._safe_extract(encoded, staging)
+    assert (staging / "result.txt").read_text(encoding="utf-8") == "source artifact"
+
+
+def test_skills_archive_is_safe_and_merge_preserves_existing(tmp_path: Path) -> None:
+    source_skills = tmp_path / "source-skills"
+    source_skills.mkdir()
+    (source_skills / "learned.md").write_text("new skill", encoding="utf-8")
+    encoded = runner._encode_skills_dir(source_skills)
+    raw = base64.b64decode(encoded)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        assert archive.getnames() == ["learned.md"]
+
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    runner._safe_extract(encoded, staging / "skills")
+    local = tmp_path / "local-skills"
+    local.mkdir()
+    (local / "existing.md").write_text("keep", encoding="utf-8")
+    runner._merge_skills(staging / "skills", local)
+    assert (local / "existing.md").read_text(encoding="utf-8") == "keep"
+    assert (local / "learned.md").read_text(encoding="utf-8") == "new skill"
+
+
+def test_bootstrap_env_accepts_bounded_prompt_and_rejects_bad_base64() -> None:
+    base = {
+        "SAHAYAK_BRIDGE_URL": "http://sahayak.railway.internal:8791/v1",
+        "SAHAYAK_BRIDGE_MODEL": "sahayak-qwen37-flash",
+        "SAHAYAK_BRIDGE_TOKEN": "A" * 32,
+    }
+    prompt = base64.b64encode(b"Summarize notes.").decode()
+    cleaned = validate_bootstrap_env(
+        {
+            **base,
+            "SAHAYAK_TASK_PROMPT_B64": prompt,
+            "SAHAYAK_TASK_TIMEOUT": "120",
+            "SAHAYAK_TASK_DRY_RUN": "0",
+        }
+    )
+    assert cleaned["SAHAYAK_TASK_TIMEOUT"] == "120"
+    seeded = validate_bootstrap_env(
+        {**base, "SAHAYAK_TASK_SEED_B64": base64.b64encode(b"synthetic-tar").decode()}
+    )
+    assert seeded["SAHAYAK_TASK_SEED_B64"]
+    with pytest.raises(SandboxConfigError):
+        validate_bootstrap_env({**base, "SAHAYAK_TASK_SEED_B64": "not-base64"})
+    with pytest.raises(SandboxConfigError):
+        validate_bootstrap_env({**base, "SAHAYAK_TASK_PROMPT_B64": "not-base64"})
+    with pytest.raises(SandboxConfigError):
+        validate_bootstrap_env({**base, "SAHAYAK_TASK_TIMEOUT": "9999"})
+    with pytest.raises(SandboxConfigError):
+        validate_bootstrap_env(
+            {**base, "SAHAYAK_TASK_PROMPT_B64": "!!!", "TOKEN_HARBOR_API_KEY": "x"}
+        )

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Sahayak disposable rollback rehearsal
+
+[Timer]
+OnCalendar=Sun *-*-* 04:15:00
+Persistent=true
+RandomizedDelaySec=0
+Unit=sahayak-restore-rehearsal.service
+
+[Install]
+WantedBy=timers.target

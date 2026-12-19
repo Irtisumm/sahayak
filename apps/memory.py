@@ -182,7 +182,7 @@ def _owner_scope(target: str, attr: str) -> bool:
     return owner_scope_ok(target, attr)
 
 
-def _match_pref_key(target: str, keys: list[str]) -> str | None:
+def _match_pref_key(target: str, keys: list[str], *, allow_bare_key: bool = False) -> str | None:
     """Best existing fact key whose SUBJECT is meaningfully present in the phrase.
 
     Precision rules (each fixes a live defect):
@@ -203,17 +203,19 @@ def _match_pref_key(target: str, keys: list[str]) -> str | None:
         key_set = key_concepts(key)
         if not key_set:
             continue
-        if key_set <= concepts:
-            score = 2.0 + len(key_set) / 100
-        elif len(key_set) == 1:
+        if len(key_set) == 1:
             attr = next(iter(key_set))
-            # The attribute must actually appear in the query AND belong to the
-            # owner (so "favorite color" never answers ``fruit``).
+            # Single-token keys are owner-scoped for recall queries, even when
+            # the concept maps directly (e.g. key "নাম" -> concept "name" must
+            # not answer the bare question "What is the name?"). Forget target
+            # phrases such as "codename" are bare keys by design.
             if attr not in concepts:
                 continue
-            if not _owner_scope(target, attr):
+            if not allow_bare_key and not _owner_scope(target, attr):
                 continue
-            score = 1.5
+            score = 2.0 + len(key_set) / 100
+        elif key_set <= concepts:
+            score = 2.0 + len(key_set) / 100
         else:
             # Partial match requires the HEAD/attribute token AND no conflicting
             # entity descriptor, so "favorite colour" cannot match
@@ -288,6 +290,13 @@ def extract_preferences(text: str) -> dict[str, str]:
     """Deterministically learn facts from a statement; ``{}`` for questions,
     quotes, hypotheticals and negated statements."""
     if not _is_storable_statement(text):
+        return {}
+    # A forget request must never be learned as a new statement (e.g.
+    # "আমার নাম ভুলে যাও" used to save the name literally as "ভুলে"). The
+    # legacy location-delete signal below keeps its explicit empty-value path.
+    if not _FORGET_LOCATION_RE.search(text) and (
+        detect_forget_intent(text) is not None or forget_all_requested(text)
+    ):
         return {}
     prefs: dict[str, str] = {}
 
@@ -473,7 +482,7 @@ async def forget_fact(session: AsyncSession, user_id: object, target_phrase: str
         .scalars()
         .all()
     )
-    matched = _match_pref_key(target_phrase, list(keys))
+    matched = _match_pref_key(target_phrase, list(keys), allow_bare_key=True)
 
     deleted = False
     if matched is not None:

@@ -74,6 +74,9 @@ class BridgeConfig:
     port: int = 8791
     max_output_tokens: int = MAX_OUTPUT_TOKENS_CAP
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    # Optional single-profile restriction: when set, only these explicit ids are
+    # accepted/listed. The production Hermes bridge exposes exactly one model.
+    visible_models: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
         if self.budget is None:
@@ -81,6 +84,12 @@ class BridgeConfig:
                 "BridgeConfig requires a RequestBudget; serving unbudgeted "
                 "requests is forbidden (QA finding)"
             )
+        if self.visible_models is not None:
+            if not self.visible_models:
+                raise ValueError("visible_models must contain at least one model id")
+            unknown = sorted(self.visible_models - set(MODELS))
+            if unknown:
+                raise ValueError(f"visible_models contains unknown model id(s): {unknown}")
 
 
 class BridgeError(Exception):
@@ -92,9 +101,7 @@ class BridgeError(Exception):
         self.message = message
 
 
-Completer = Callable[
-    [ModelRoute, list[dict[str, Any]], int, list[dict[str, Any]] | None], dict[str, Any]
-]
+Completer = Callable[..., dict[str, Any]]
 
 
 def _token_ok(expected: str, provided: str) -> bool:
@@ -109,14 +116,22 @@ def _clamp_tokens(requested: Any, cap: int) -> int:
     return max(1, min(value, cap))
 
 
+def _visible_model_ids(config: BridgeConfig) -> tuple[str, ...]:
+    """Model ids this bridge profile accepts and lists (single model in production)."""
+    if config.visible_models is None:
+        return tuple(sorted(MODELS))
+    return tuple(sorted(config.visible_models))
+
+
 def handle_chat(
     payload: dict[str, Any], config: BridgeConfig, completer: Completer
 ) -> dict[str, Any]:
     """Validate, bound and execute one chat completion. Single attempt."""
     model_id = str(payload.get("model") or "")
-    route = MODELS.get(model_id)
+    allowed = _visible_model_ids(config)
+    route = MODELS.get(model_id) if model_id in allowed else None
     if route is None:
-        raise BridgeError(400, f"unknown model {model_id!r}; allowed: {sorted(MODELS)}")
+        raise BridgeError(400, f"unknown model {model_id!r}; allowed: {list(allowed)}")
 
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
@@ -125,6 +140,9 @@ def handle_chat(
     tools = payload.get("tools")
     if tools is not None and not isinstance(tools, list):
         raise BridgeError(400, "tools must be a list when present")
+    tool_choice = payload.get("tool_choice")
+    if tool_choice is not None and not isinstance(tool_choice, (str, dict)):
+        raise BridgeError(400, "tool_choice must be a string or object when present")
 
     max_tokens = _clamp_tokens(payload.get("max_tokens"), config.max_output_tokens)
     est_input = max(
@@ -142,7 +160,10 @@ def handle_chat(
         raise BridgeError(429, str(exc)) from exc
     started = time.perf_counter()
     try:
-        result = completer(route, messages, max_tokens, tools)
+        if tool_choice is None:
+            result = completer(route, messages, max_tokens, tools)
+        else:
+            result = completer(route, messages, max_tokens, tools, tool_choice)
     except Exception as exc:
         raise BridgeError(502, f"upstream failed: {type(exc).__name__}") from exc
 
@@ -191,6 +212,7 @@ def make_litellm_completer() -> Completer:
         messages: list[dict[str, Any]],
         max_tokens: int,
         tools: list[dict[str, Any]] | None,
+        tool_choice: Any = None,
     ) -> dict[str, Any]:
         import litellm
 
@@ -214,6 +236,8 @@ def make_litellm_completer() -> Completer:
             kwargs["api_base"] = route.base_url
         if tools:
             kwargs["tools"] = tools
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
 
         response = litellm.completion(**kwargs)
         choice = response.choices[0]
@@ -337,7 +361,7 @@ class BridgeServer:
                         "object": "list",
                         "data": [
                             {"id": name, "object": "model", "owned_by": "sahayak"}
-                            for name in MODELS
+                            for name in _visible_model_ids(config)
                         ],
                     },
                 )

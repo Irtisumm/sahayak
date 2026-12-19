@@ -70,7 +70,10 @@ PROVIDERS: Final[dict[str, ProviderPreset]] = {
     # transport is proven. Same provider model, same key variable, explicit
     # endpoint — no custom integration code.
     # Sahayak Model Bridge: Hermes -> loopback bridge -> Sahayak LiteLLM adapter.
-    "sahayak": ProviderPreset("sahayak-bridge", "sahayak-qwen3-4b", None, "SAHAYAK_BRIDGE_TOKEN"),
+    # The single Hermes-visible model id maps to Token Harbor qwen3.7-flash.
+    "sahayak": ProviderPreset(
+        "sahayak-bridge", "sahayak-qwen37-flash", None, "SAHAYAK_BRIDGE_TOKEN"
+    ),
     "gemini_compat": ProviderPreset(
         "openai",
         "gemini-3.5-flash-lite",

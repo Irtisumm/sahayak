@@ -1,0 +1,44 @@
+#cloud-config
+# OPTIONAL Oracle Cloud Always Free prerequisite template. UNTESTED until the
+# owner creates an Oracle Cloud account, selects the tenancy home region, and
+# launches a no-cost VM. No credentials, OCIDs, or provider API calls live here.
+#
+# Official limits verified 2026-12-15 (see docs/phase06/compute-evaluation.md):
+#   - VM.Standard.A1.Flex Always Free allowance: first 1,500 OCPU hours and
+#     9,000 GB hours per month, equivalent to 2 OCPUs and 12 GB memory.
+#   - Total Always Free Block Volume storage is 200 GB; default boot volume is
+#     50 GB (keep it within the 200 GB total, including any extra volumes).
+#   - Always Free compute must run in the tenancy home region; A1 capacity can
+#     report "out of host capacity" and is not guaranteed.
+#   - Always Free compute may be reclaimed if a 7-day 95th-percentile CPU,
+#     network, and (for A1) memory utilization are each below 20%.
+#   - Oracle requires a credit/debit card for identity verification (not
+#     prepaid/virtual/single-use cards), and one Free Trial/Always Free account
+#     per person. Accounts left idle for 30 days or more may be deemed
+#     abandoned and become eligible for suspension or termination; Always Free
+#     has no SLA.
+#
+# A1.Flex is ARM64 (aarch64). The existing accepted Hermes worker image is not
+# verified on arm64; the owner must rebuild/verify it for arm64 (and verify
+# Ollama gemma3:4b CPU performance) before relying on Hermes tasks. If only the
+# 1 GB AMD micro shapes are available, they cannot run the accepted local
+# gemma3:4b normal-chat path.
+#
+# This template only installs Ubuntu 24.04 host prerequisites. It never creates
+# budgets/authorization ledgers, formats/mounts disks, or stores secrets.
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - python3.12
+  - python3.12-venv
+  - docker.io
+  - docker-compose-v2
+
+runcmd:
+  - [systemctl, enable, --now, docker]
+  - [install, -d, -m, "0755", /opt/sahayak]

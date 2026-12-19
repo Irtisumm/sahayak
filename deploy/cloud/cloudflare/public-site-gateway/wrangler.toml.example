@@ -1,0 +1,24 @@
+# Placeholder-only Wrangler configuration for the optional public-site gateway.
+# Copy to wrangler.toml, fill in the owner's private R2 bucket name, exact
+# manifest key, and an owner-approved route/custom domain before deploying.
+# Nothing here is deployed by the repository or tests.
+name = "sahayak-public-site-gateway"
+main = "worker.mjs"
+compatibility_date = "2026-12-01"
+
+# Keep the Worker unexposed until the owner explicitly configures a route or
+# custom domain below; the repository creates no public listener by default.
+workers_dev = false
+
+[[r2_buckets]]
+binding = "SITE_BUCKET"
+bucket_name = "replace-with-private-sahayak-bucket"
+
+[vars]
+# Must match SAHAYAK_CF_PUBLISH_PREFIX + "/sites/" + SAHAYAK_CF_PUBLISH_SITE + "/manifest.json"
+SITE_MANIFEST_KEY = "sahayak/public/sites/replace-with-site-slug/manifest.json"
+MAX_RESPONSE_BYTES = "10485760"
+MAX_MANIFEST_BYTES = "524288"
+
+# Owner-only exposure example (uncomment and replace with the owner's domain):
+# routes = [{ pattern = "public.example.com", custom_domain = true }]

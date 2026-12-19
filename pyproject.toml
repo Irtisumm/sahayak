@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cloud-r2 = ["boto3>=1.35,<2.0"]
 dev = [
     "pytest>=9.2,<10.0",
     "pytest-asyncio>=1.5,<2.0",
@@ -45,6 +46,9 @@ include = ["apps*", "core*"]
 line-length = 100
 target-version = "py312"
 src = ["apps", "core", "tests"]
+# Vendored third-party skill packs and hyphen-named adapter payloads are
+# shipped verbatim for the worker, not linted as project code.
+extend-exclude = ["skills_repo", "plugins"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
@@ -64,6 +68,10 @@ known-first-party = ["apps", "core"]
 python_version = "3.12"
 plugins = ["pydantic.mypy"]
 files = ["apps", "core", "tests"]
+# Vendored skill packs and hyphen-named adapter payload dirs are not project
+# modules; `mypy .` would otherwise scan them and fail on duplicate/invalid
+# package names (skills_repo/*/scripts/agent.py, plugins/model-providers/*).
+exclude = ["skills_repo/", "plugins/"]
 warn_redundant_casts = true
 warn_unused_ignores = true
 warn_return_any = true

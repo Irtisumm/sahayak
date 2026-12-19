@@ -93,8 +93,11 @@ def _ok(result: Any) -> httpx.Response:
     return httpx.Response(200, json={"ok": True, "result": result})
 
 
-@pytest_asyncio.fixture(scope="session", autouse=True)
+@pytest_asyncio.fixture(autouse=True)
 async def _shared_db() -> Any:
+    # StaticPool keeps one SQLite connection for the in-memory database. It must
+    # not cross function-scoped event loops: concurrent InlineQueue work would
+    # otherwise acquire an aiosqlite mutex bound to a previous test's loop.
     factory = build_session_factory(URL)
     await create_all(factory)
     yield factory
@@ -130,12 +133,15 @@ def mock() -> TelegramMock:
     return TelegramMock()
 
 
-@pytest.fixture
-def fake_deps(settings: Settings, mock: TelegramMock) -> Deps:
+@pytest_asyncio.fixture
+async def fake_deps(settings: Settings, mock: TelegramMock) -> Any:
     deps = Deps(settings)
     deps.adapters["telegram"] = mock.adapter
     deps.queue = InlineQueue()
-    return deps
+    yield deps
+    # InlineQueue jobs hold SQLite connections. Drain/cancel them before the
+    # next function-scoped event loop reuses the session-scoped in-memory DB.
+    await deps.queue.close()
 
 
 async def bootstrap_owner(deps: Deps) -> None:

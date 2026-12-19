@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,9 +21,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from apps.agent_tasks import (
     TASK_ACK,
     AgentTaskAcknowledgement,
+    active_agent_tasks,
     agent_task_enabled,
+    agent_task_status,
+    cancel_agent_task,
+    pause_agent_task,
+    resume_agent_task,
     schedule_agent_task,
 )
+from apps.approval_workflow import create_form_approval, handle_approval_callback
 from apps.bridge import (
     _OLLAMA_DOWN_NOTICE,
     assemble_context_block,
@@ -32,6 +38,12 @@ from apps.bridge import (
     deterministic_tool_answer,
     is_compound_request,
     render_memory_status,
+)
+from apps.coding_task import (
+    BUILD_ACK,
+    BUILD_USAGE,
+    parse_build_command,
+    schedule_build,
 )
 from apps.memory import (
     answer_memory_query,
@@ -48,6 +60,13 @@ from apps.memory import (
     save_preferences,
     summarize_old_turns,
 )
+from apps.natural_language import handle_owner_text
+from apps.research_task import (
+    RESEARCH_ACK,
+    RESEARCH_USAGE,
+    parse_research_command,
+    schedule_research,
+)
 from core.agent.executor import chat_with_tools
 from core.channels.schema import UnifiedMessage
 from core.db.models import Conversation, MemoryFact, Message, Outbox, UserPreference
@@ -62,10 +81,6 @@ if TYPE_CHECKING:
     from core.deps import Deps
 
 log = structlog.get_logger("apps.worker.handlers")
-
-# Serializes event processing within one process (LITE MODE is single-process;
-# cross-process duplicate deliveries are prevented by the PID file lock).
-_EVENT_PROCESS_LOCK = asyncio.Lock()
 
 _REPO = Path(__file__).resolve().parents[2]
 _VERSION = "0.1.0"
@@ -93,6 +108,14 @@ _HELP = (
     "/memory — আপনার প্রোফাইল, স্কিল ও মেমোরি\n"
     "/model [local|cloud|auto|fake] — LLM মোড\n"
     "/task <text> — ফাইল, কোড বা গবেষণার কাজ চালান\n"
+    "/research <বিষয়> | <URL1> <URL2> — যাচাইকৃত সূত্রসহ রিপোর্ট\n"
+    "/build new <বর্ণনা> — নতুন ওয়েব প্রজেক্ট\n"
+    "/build <project_id> <পরিবর্তন> — প্রজেক্ট follow-up\n"
+    "/tasks — চলমান কাজের তালিকা\n"
+    "/taskstatus <slug> — কাজের অবস্থা\n"
+    "/taskpause <slug> — কাজ সাময়িকভাবে থামান\n"
+    "/taskresume <slug> — থামানো বা বিঘ্নিত কাজ আবার শুরু করুন\n"
+    "/taskcancel <slug> — কাজ বাতিল করুন\n"
     "/reset — কনটেক্সট রিসেট"
 )
 _TASK_USAGE = "ব্যবহার: /task <text>"
@@ -133,8 +156,84 @@ def _task_intent(text: str) -> bool:
     )
 
 
+def _hermes_route_kind(
+    result: Any,
+    *,
+    task_cls: Any = None,
+    tool_cls: Any = None,
+) -> str:
+    """Classify a Hermes ``smart_reply`` result defensively.
+
+    The route marker classes live in ``apps.hermes_integration`` and may be
+    absent in another revision, so match by optional ``isinstance`` first and
+    then by class name / marker attributes (duck typing). Returns ``"task"``,
+    ``"tool"``, ``"reply"``, ``"empty"`` or ``"unknown"``; never raises on a
+    missing class.
+    """
+    if result is None:
+        return "empty"
+    if task_cls is not None and isinstance(result, task_cls):
+        return "task"
+    if tool_cls is not None and isinstance(result, tool_cls):
+        return "tool"
+    name = type(result).__name__
+    if name == "HermesTaskRoute":
+        return "task"
+    if name == "HermesToolRoute":
+        return "tool"
+    if isinstance(result, str):
+        return "reply" if result.strip() else "empty"
+    for attr in ("route_kind", "route_type", "route"):
+        marker = getattr(result, attr, None)
+        if isinstance(marker, str):
+            folded = marker.casefold()
+            if "task" in folded:
+                return "task"
+            if "tool" in folded:
+                return "tool"
+    if hasattr(result, "tool") or hasattr(result, "tool_name"):
+        return "tool"
+    if hasattr(result, "prompt"):
+        return "task"
+    return "unknown"
+
+
 def now_utc() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+class _ConversationGate:
+    """One FIFO gate per conversation; freed once no turn uses it."""
+
+    __slots__ = ("lock", "users")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
+
+
+# Per-conversation ordering (NOT a process-wide lock): turns in the same chat
+# process FIFO, while unrelated chats run concurrently, so a slow LLM/Hermes
+# turn on one conversation never stalls another. The dict is bounded by the
+# number of active conversations and entries are removed when the last turn
+# (holder or waiter) exits, so it cannot grow without bound across restarts.
+_CONVERSATION_GATES: dict[object, _ConversationGate] = {}
+
+
+@asynccontextmanager
+async def _conversation_gate(key: object) -> Any:
+    gate = _CONVERSATION_GATES.get(key)
+    if gate is None:
+        gate = _ConversationGate()
+        _CONVERSATION_GATES[key] = gate
+    gate.users += 1
+    try:
+        async with gate.lock:
+            yield
+    finally:
+        gate.users -= 1
+        if gate.users <= 0 and _CONVERSATION_GATES.get(key) is gate:
+            _CONVERSATION_GATES.pop(key, None)
 
 
 async def process_event(deps: Deps, event_id: str) -> None:
@@ -165,94 +264,110 @@ async def process_event(deps: Deps, event_id: str) -> None:
         await session.commit()
     # Transaction closed - everything below runs with NO database lock held.
     # If this worker crashes, lease recovery clears the abandoned claim.
-    # A per-process lock additionally serializes duplicate deliveries (the
-    # PID lock prevents cross-process duplicates).
-    async with _EVENT_PROCESS_LOCK:
-        started = time.monotonic()
-        unified: UnifiedMessage | None = None
-        try:
-            unified = UnifiedMessage.model_validate(content)
-            if unified.type == "text":
-                try:
-                    await deps.adapters["telegram"].send_typing(unified.chat_id)
-                except Exception:
-                    log.debug("typing_indicator_failed", event_id=uid)
-
-            reply = await _route(deps, inbound, unified)
-        except asyncio.CancelledError:
-            # Shutdown/cancellation mid-brain: release the lease (event stays
-            # pending) so a later run can process it. No error reply - the
-            # message is not lost. Re-raise so cancellation propagates.
-            log.warning("process_event.cancelled", event_id=event_id)
-            from core.gateway.events import release_event
-
-            async with deps.session_factory() as session:
-                await release_event(session, uid, token)
-                await session.commit()
-            raise
-        except Exception:
-            log.exception("process_event.failed", event_id=event_id)
-            # Terminal failure is deliberate: LLM unavailability is already
-            # handled inside _chat_reply (deterministic fallback / notice) and
-            # never raises here, so a generic exception signals a defect rather
-            # than a transient hiccup. Auto-retrying it would spam the user
-            # with repeated error notices; instead we finalize the event and
-            # deliver ONE honest error reply. A true crash (no exception
-            # handling) leaves the event pending with a live lease, and recovery
-            # re-enqueues it once the lease expires.
-            from core.gateway.events import finalize_event
-
-            async with deps.session_factory() as session:
-                finalized = await finalize_event(session, uid, token, status="failed")
-                if finalized and unified is not None:
+    # Event claims (not a process-wide lock) make duplicate delivery safe, and
+    # the per-conversation FIFO gate preserves in-chat ordering without
+    # serializing unrelated conversations.
+    started = time.monotonic()
+    unified: UnifiedMessage | None = None
+    gate_key = (
+        ("conversation", conversation_id)
+        if conversation_id is not None
+        else ("chat", content.get("chat_id") or str(uid))
+    )
+    try:
+        async with _conversation_gate(gate_key):
+            try:
+                unified = UnifiedMessage.model_validate(content)
+                if unified.type == "text":
                     try:
-                        await _enqueue_reply(
-                            session, conversation_id, unified.chat_id, _ERROR_REPLY, uid
+                        await deps.adapters["telegram"].send_typing(unified.chat_id)
+                    except Exception:
+                        log.debug("typing_indicator_failed", event_id=uid)
+
+                reply = await _route(deps, inbound, unified)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("process_event.failed", event_id=event_id)
+                # Terminal failure is deliberate: LLM unavailability is already
+                # handled inside _chat_reply (deterministic fallback / notice)
+                # and never raises here, so a generic exception signals a defect
+                # rather than a transient hiccup. Auto-retrying it would spam
+                # the user with repeated error notices; instead we finalize the
+                # event and deliver ONE honest error reply. A true crash (no
+                # exception handling) leaves the event pending with a live
+                # lease, and recovery re-enqueues it once the lease expires.
+                from core.gateway.events import finalize_event
+
+                async with deps.session_factory() as session:
+                    finalized = await finalize_event(
+                        session, uid, token, status="failed", commit=False
+                    )
+                    if not finalized:
+                        await session.rollback()
+                        log.warning("process_event.claim_expired", event_id=event_id)
+                        return
+                    if unified is not None:
+                        try:
+                            await _enqueue_reply(
+                                session, conversation_id, unified.chat_id, _ERROR_REPLY, uid
+                            )
+                        except Exception:
+                            log.exception("error_reply_failed", event_id=event_id)
+                    await session.commit()
+            else:
+                # TX-2 (short): ATOMIC finalization - the reply/outbox entry, the
+                # history compression and the event completion commit together.
+                # Finalizing requires our own lease token: a stale worker whose
+                # claim expired cannot finalize (zero rows match) and its result
+                # is discarded with the rolled-back transaction.
+                from core.gateway.events import finalize_event
+
+                async with deps.session_factory() as session:
+                    finalized = await finalize_event(
+                        session, uid, token, status="processed", commit=False
+                    )
+                    if not finalized:
+                        await session.rollback()
+                        log.warning("process_event.claim_expired", event_id=event_id)
+                        return
+                    if not isinstance(reply, AgentTaskAcknowledgement):
+                        await _enqueue_reply(session, conversation_id, unified.chat_id, reply, uid)
+                    try:
+                        conversation = await session.get(Conversation, conversation_id)
+                        if conversation is not None and conversation.user_id is not None:
+                            await summarize_old_turns(
+                                session,
+                                conversation.user_id,
+                                conversation_id,
+                                recent_keep=deps.settings.memory_max_messages,
+                            )
+                        await prune_messages(
+                            session,
+                            conversation_id,
+                            keep=deps.settings.memory_max_messages,
                         )
                     except Exception:
-                        log.exception("error_reply_failed", event_id=event_id)
-                await session.commit()
-        else:
-            # TX-2 (short): ATOMIC finalization - the reply/outbox entry, the
-            # history compression and the event completion commit together.
-            # Finalizing requires our own lease token: a stale worker whose
-            # claim expired cannot finalize (zero rows match) and its result
-            # is discarded with the rolled-back transaction.
-            from core.gateway.events import finalize_event
+                        log.warning("memory.prune_failed", exc_info=True)
+                    await session.commit()
+    except asyncio.CancelledError:
+        # Shutdown/cancellation mid-brain or while waiting for the per-conversation
+        # gate: release the lease (event stays pending) so a later run can process
+        # it. No error reply - the message is not lost. Re-raise so cancellation
+        # propagates.
+        log.warning("process_event.cancelled", event_id=event_id)
+        from core.gateway.events import release_event
 
-            async with deps.session_factory() as session:
-                finalized = await finalize_event(
-                    session, uid, token, status="processed", commit=False
-                )
-                if not finalized:
-                    await session.rollback()
-                    log.warning("process_event.claim_expired", event_id=event_id)
-                    return
-                if not isinstance(reply, AgentTaskAcknowledgement):
-                    await _enqueue_reply(session, conversation_id, unified.chat_id, reply, uid)
-                try:
-                    conversation = await session.get(Conversation, conversation_id)
-                    if conversation is not None and conversation.user_id is not None:
-                        await summarize_old_turns(
-                            session,
-                            conversation.user_id,
-                            conversation_id,
-                            recent_keep=deps.settings.memory_max_messages,
-                        )
-                    await prune_messages(
-                        session,
-                        conversation_id,
-                        keep=deps.settings.memory_max_messages,
-                    )
-                except Exception:
-                    log.warning("memory.prune_failed", exc_info=True)
-                await session.commit()
-        # Lightweight latency metric (no message content logged).
-        log.info(
-            "turn.metrics",
-            event_id=event_id,
-            total_ms=int((time.monotonic() - started) * 1000),
-        )
+        async with deps.session_factory() as session:
+            await release_event(session, uid, token)
+            await session.commit()
+        raise
+    # Lightweight latency metric (no message content logged).
+    log.info(
+        "turn.metrics",
+        event_id=event_id,
+        total_ms=int((time.monotonic() - started) * 1000),
+    )
 
     await deps.queue.enqueue("dispatch_outbox")
 
@@ -319,8 +434,15 @@ async def _route(deps: Deps, inbound: Message, unified: UnifiedMessage) -> str:
             await session.commit()
         return reply
     if unified.type == "callback":
+        if unified.callback_data:
+            return await handle_approval_callback(
+                deps, unified.chat_id, unified.callback_data
+            )
         return _CALLBACK_REPLY
     if unified.type == "text":
+        natural = await handle_owner_text(deps, unified.chat_id, unified.text or "")
+        if natural is not None:
+            return natural
         return await _chat_reply(deps, inbound, unified)
     return _UNSUPPORTED_REPLY
 
@@ -480,21 +602,58 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
         schedule_agent_task(deps, unified.chat_id, text)
         return AgentTaskAcknowledgement(TASK_ACK)
 
-    # Hermes integration (owner-approved): when the bridge is configured,
-    # route the smart path through Hermes → bridge → Token Harbor.
-    # Falls open to the existing chat_with_tools path on any failure.
-    bridge_configured = bool(os.environ.get("SAHAYAK_BRIDGE_TOKEN"))
+    # Hermes integration (owner-approved): when a loopback bridge client is
+    # available, route the smart path through Hermes → bridge → Token Harbor.
+    # The supervisor intentionally scrubs SAHAYAK_BRIDGE_TOKEN from the app and
+    # provides the scoped loopback credential via LLM_CLOUD_*; HermesBridgeConfig
+    # resolves that pairing without exposing any upstream provider credential.
+    # The model can select three outcomes: a chat reply (str), a Hermes worker
+    # task (HermesTaskRoute) or the lightweight registry-tool path
+    # (HermesToolRoute). Route classes are matched defensively so this module
+    # keeps working if the integration revision omits/adds one.
+    bridge_config: Any | None = None
+    try:
+        from apps import hermes_integration as hermes
+
+        config_cls = getattr(hermes, "HermesBridgeConfig", None)
+        if callable(config_cls):
+            bridge_config = config_cls.from_env()
+    except Exception:
+        log.warning("hermes.integration_failed", exc_info=True)
+        bridge_config = None
+    bridge_configured = bool(getattr(bridge_config, "token", ""))
     if bridge_configured:
         try:
-            from apps.hermes_integration import HermesBridgeConfig, HermesIntegration
+            from apps import hermes_integration as hermes
 
-            hi = HermesIntegration(deps, HermesBridgeConfig.from_env())
-            hermes_reply = await hi.smart_reply(text)
-            if hermes_reply:
-                return hermes_reply
+            integration_cls = getattr(hermes, "HermesIntegration", None)
+            if integration_cls is not None and bridge_config is not None:
+                hi = integration_cls(deps, bridge_config)
+                hermes_reply = await hi.smart_reply(text)
+                route_kind = _hermes_route_kind(
+                    hermes_reply,
+                    task_cls=getattr(hermes, "HermesTaskRoute", None),
+                    tool_cls=getattr(hermes, "HermesToolRoute", None),
+                )
+                if route_kind == "task":
+                    schedule_agent_task(deps, unified.chat_id, text)
+                    return AgentTaskAcknowledgement(TASK_ACK)
+                if route_kind == "reply" and isinstance(hermes_reply, str):
+                    return hermes_reply
+                if route_kind == "tool":
+                    # Model selected the lightweight registry path: continue
+                    # below to chat_with_tools without another classifier or
+                    # bridge call.
+                    log.info("hermes.route", route="tool")
+                elif route_kind != "empty":
+                    log.warning(
+                        "hermes.unknown_route",
+                        route_type=type(hermes_reply).__name__,
+                    )
         except Exception:
             log.warning("hermes.integration_failed", exc_info=True)
-        # Fall through to chat_with_tools if Hermes fails or returns empty
+        # Fall through to chat_with_tools if Hermes fails, returns empty,
+        # or selects the lightweight registry-tool path.
 
     messages = [{"role": "system", "content": render_system_prompt(deps.settings)}, *recent]
     if context_block:
@@ -602,6 +761,89 @@ async def _handle_command(
             return _TASK_DISABLED_REPLY
         schedule_agent_task(deps, unified.chat_id, task_text)
         return AgentTaskAcknowledgement(TASK_ACK)
+    if command == "research":
+        topic, urls = parse_research_command(unified.text or "")
+        if not topic:
+            return RESEARCH_USAGE
+        schedule_research(deps, unified.chat_id, topic, urls)
+        return AgentTaskAcknowledgement(RESEARCH_ACK)
+    if command == "build":
+        project_id, instruction = parse_build_command(unified.text or "")
+        if not instruction:
+            return BUILD_USAGE
+        schedule_build(deps, unified.chat_id, project_id, instruction)
+        return AgentTaskAcknowledgement(BUILD_ACK)
+    if command == "tasks":
+        tasks = active_agent_tasks(unified.chat_id)
+        if not tasks:
+            return "এখন কোনো সক্রিয় কাজ নেই।"
+        lines = ["সক্রিয় কাজ:"]
+        lines.extend(
+            f"- {item.slug} — {item.status} — {item.goal[:80]}" for item in tasks
+        )
+        return "\n".join(lines)
+    if command == "taskstatus":
+        if not args:
+            return "ব্যবহার: /taskstatus <slug>"
+        snapshot = await agent_task_status(deps, unified.chat_id, args[0])
+        if snapshot is None:
+            return "কাজটি পাওয়া যায়নি, অথবা এটি আপনার নয়।"
+        progress = tuple(getattr(snapshot, "progress", ()) or ())
+        artifacts = tuple(getattr(snapshot, "artifacts", ()) or ())
+        lines = [
+            f"কাজ: {args[0]}",
+            f"অবস্থা: {snapshot.status}",
+            f"ধাপ: {len(progress)}",
+            f"ফাইল: {len(artifacts)}",
+        ]
+        if progress:
+            lines.append("সর্বশেষ: " + str(progress[-1])[:300])
+        if bool(getattr(snapshot, "partial", False)):
+            lines.append("ফলাফল: অসম্পূর্ণ (যাচাইকৃত অংশ সংরক্ষিত)")
+        if bool(getattr(snapshot, "paused", False)):
+            lines.append("অবস্থা: সাময়িকভাবে থামানো হয়েছে (/taskresume দিয়ে চালু করুন)")
+        checkpoint = getattr(snapshot, "checkpoint", None)
+        if checkpoint:
+            lines.append("চেকপয়েন্ট: সংরক্ষিত")
+        return "\n".join(lines)
+    if command == "taskpause":
+        if not args:
+            return "ব্যবহার: /taskpause <slug>"
+        if await pause_agent_task(deps, unified.chat_id, args[0]):
+            return "কাজটি সাময়িকভাবে থামানো হয়েছে। /taskresume দিয়ে আবার চালু করুন।"
+        return "সক্রিয় কাজটি পাওয়া যায়নি, অথবা এটি আপনার নয়।"
+    if command == "taskresume":
+        if not args:
+            return "ব্যবহার: /taskresume <slug>"
+        result = await resume_agent_task(deps, unified.chat_id, args[0])
+        if result.status == "resumed":
+            return "কাজটি আবার চালু হয়েছে।"
+        if result.status == "scheduled":
+            return (
+                "সংরক্ষিত চেকপয়েন্ট ও যাচাইকৃত ফাইল থেকে কাজটি আবার শুরু করেছি — "
+                f"নতুন কাজ: {result.slug}"
+            )
+        if result.status == "already_running":
+            return "কাজটি এখনই চলছে; থামানোর অনুরোধ নেই।"
+        if result.status == "disabled":
+            return _TASK_DISABLED_REPLY
+        if result.status == "not_found":
+            return "কাজটি পাওয়া যায়নি, অথবা এটি আপনার নয়।"
+        return f"কাজটি আবার শুরু করা যায়নি: {result.reason}"
+    if command == "taskcancel":
+        if not args:
+            return "ব্যবহার: /taskcancel <slug>"
+        if await cancel_agent_task(deps, unified.chat_id, args[0]):
+            return "বাতিলের অনুরোধ পাঠানো হয়েছে। কাজটি নিরাপদ সীমায় থেমে যাবে।"
+        return "সক্রিয় কাজটি পাওয়া যায়নি, অথবা এটি আপনার নয়।"
+    if command == "form":
+        if len(args) < 2:
+            return "ব্যবহার: /form <url> name=value [name=value ...]"
+        try:
+            await create_form_approval(deps, unified.chat_id, args[0], args[1:])
+        except (ValueError, PermissionError) as exc:
+            return f"ফর্ম অনুমোদন তৈরি করা যায়নি: {exc}"
+        return "অনুমোদনের অনুরোধ পাঠানো হয়েছে; বোতামে অনুমোদন বা বাতিল করুন।"
     if command == "status":
         return await _status(deps, session)
     if command == "model":

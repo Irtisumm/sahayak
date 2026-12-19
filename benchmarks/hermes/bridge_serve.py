@@ -7,11 +7,14 @@ loopback token passed via their environment - never a provider key.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +22,13 @@ WT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(WT))
 sys.path.insert(0, str(WT / "benchmarks" / "cloud"))
 
-from _creds import resolve  # noqa: E402
+try:  # Local dev uses the ACL-restricted bench resolver; cloud images use env secrets.
+    from _creds import resolve
+except ModuleNotFoundError:
+
+    def resolve(name: str) -> str:  # type: ignore[misc]
+        return os.environ.get(name, "").strip()
+
 
 from core.api_budget import Price, RequestBudget  # noqa: E402
 from core.model_bridge import (  # noqa: E402
@@ -31,13 +40,87 @@ from core.model_bridge import (  # noqa: E402
 
 # Fixed acceptance ledgers remain untouched as audit evidence. Normal operation
 # uses this separately activated rolling authorization; the launcher never mints
-# or renews it and the activation marker binds every cap below.
+# or renews it and the activation marker binds every cap below. These are the
+# owner-approved ceilings; env overrides may only lower them.
 DAILY_WINDOW_SECONDS = 86_400.0
-DAILY_MAX_REQUESTS = 200
-DAILY_MAX_INPUT = 4_000_000
-DAILY_MAX_OUTPUT = 200_000
-DAILY_MAX_COST = 0.10
+DAILY_MAX_REQUESTS = 1000
+DAILY_MAX_INPUT = 10_000_000
+DAILY_MAX_OUTPUT = 500_000
+DAILY_MAX_COST = 1.0
 LEDGER = WT / "benchmarks" / "hermes" / "daily_budget.json"
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeLimits:
+    max_requests: int
+    max_input_tokens: int
+    max_output_tokens: int
+    max_cost_usd: float
+
+
+def bridge_limits_from_env(env: dict[str, str] | None = None) -> BridgeLimits:
+    """Return the active rolling cap; env may only lower the approved ceilings."""
+    source = os.environ if env is None else env
+
+    def lower_int(name: str, default: int) -> int:
+        raw = source.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+        if value < 1 or value > default:
+            raise ValueError(f"{name} must be between 1 and {default}")
+        return value
+
+    max_requests = lower_int("SAHAYAK_BRIDGE_MAX_REQUESTS", DAILY_MAX_REQUESTS)
+    max_input = lower_int("SAHAYAK_BRIDGE_MAX_INPUT_TOKENS", DAILY_MAX_INPUT)
+    max_output = lower_int("SAHAYAK_BRIDGE_MAX_OUTPUT_TOKENS", DAILY_MAX_OUTPUT)
+    raw_cost = source.get("SAHAYAK_BRIDGE_MAX_COST_USD", "").strip()
+    if raw_cost:
+        try:
+            max_cost = float(raw_cost)
+        except ValueError as exc:
+            raise ValueError("SAHAYAK_BRIDGE_MAX_COST_USD must be a number") from exc
+        if not math.isfinite(max_cost) or max_cost <= 0 or max_cost > DAILY_MAX_COST:
+            raise ValueError(f"SAHAYAK_BRIDGE_MAX_COST_USD must be > 0 and <= {DAILY_MAX_COST}")
+    else:
+        max_cost = DAILY_MAX_COST
+    return BridgeLimits(
+        max_requests=max_requests,
+        max_input_tokens=max_input,
+        max_output_tokens=max_output,
+        max_cost_usd=max_cost,
+    )
+
+
+def bridge_host_from_env() -> str:
+    """Bind loopback locally or one explicit VPS gateway IP; never a wildcard."""
+
+    raw = os.environ.get("SAHAYAK_BRIDGE_HOST", "127.0.0.1").strip()
+    try:
+        host = ipaddress.ip_address(raw)
+    except ValueError as exc:
+        raise ValueError("SAHAYAK_BRIDGE_HOST must be one explicit IP address") from exc
+    if host.is_unspecified or host.is_multicast:
+        raise ValueError("SAHAYAK_BRIDGE_HOST refuses wildcard/multicast listeners")
+    return str(host)
+
+
+PRODUCTION_VISIBLE_MODEL = "sahayak-qwen37-flash"
+
+
+def bridge_visible_model_from_env() -> str:
+    """Return the single Hermes-visible model fixed to Token Harbor qwen3.7-flash."""
+
+    raw = os.environ.get("SAHAYAK_BRIDGE_VISIBLE_MODEL", PRODUCTION_VISIBLE_MODEL).strip()
+    if raw != PRODUCTION_VISIBLE_MODEL:
+        raise ValueError(
+            "SAHAYAK_BRIDGE_VISIBLE_MODEL is fixed to "
+            f"{PRODUCTION_VISIBLE_MODEL!r} (Token Harbor qwen3.7-flash), got {raw!r}"
+        )
+    return raw
 
 
 class _Recorder:
@@ -46,9 +129,14 @@ class _Recorder:
         self._inner = make_litellm_completer()
 
     def __call__(
-        self, route: Any, messages: list[dict[str, Any]], max_tokens: int, tools: Any
+        self,
+        route: Any,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        tools: Any,
+        tool_choice: Any = None,
     ) -> dict[str, Any]:
-        result = self._inner(route, messages, max_tokens, tools)
+        result = self._inner(route, messages, max_tokens, tools, tool_choice)
         self.usage.append(dict(result.get("usage") or {}))
         return result
 
@@ -90,11 +178,16 @@ def main() -> int:
         print("REFUSED: SAHAYAK_BRIDGE_TOKEN absent", flush=True)
         return 2
 
+    try:
+        limits = bridge_limits_from_env()
+    except ValueError as exc:
+        print(f"REFUSED: {exc}", flush=True)
+        return 2
     budget = RequestBudget(
-        max_requests=DAILY_MAX_REQUESTS,
-        max_input_tokens=DAILY_MAX_INPUT,
-        max_output_tokens=DAILY_MAX_OUTPUT,
-        max_cost_usd=DAILY_MAX_COST,
+        max_requests=limits.max_requests,
+        max_input_tokens=limits.max_input_tokens,
+        max_output_tokens=limits.max_output_tokens,
+        max_cost_usd=limits.max_cost_usd,
         deadline_seconds=DAILY_WINDOW_SECONDS,
         rolling_window_seconds=DAILY_WINDOW_SECONDS,
         prices={"qwen3.7-flash": Price(0.03, 0.13)},
@@ -104,7 +197,7 @@ def main() -> int:
     if budget.exhausted or budget.remaining_requests <= 0:
         print(f"STOP: rolling authorization currently exhausted ({ledger})", flush=True)
         return 1
-    print(f"bridge up: rolling requests={budget.used_requests}/{DAILY_MAX_REQUESTS}", flush=True)
+    print(f"bridge up: rolling requests={budget.used_requests}/{limits.max_requests}", flush=True)
 
     recorder = _Recorder()
     # Thinking models burn output tokens on reasoning, and native document
@@ -113,11 +206,20 @@ def main() -> int:
     # cap unchanged while allowing one complete native-skill action.
     max_out = int(os.environ.get("SAHAYAK_BRIDGE_MAX_OUTPUT", "8192"))
     print(f"bridge inference: per-response output cap={max_out}", flush=True)
+    try:
+        host = bridge_host_from_env()
+        visible_model = bridge_visible_model_from_env()
+    except ValueError as exc:
+        print(f"REFUSED: {exc}", flush=True)
+        return 2
+    print(f"bridge inference: single Hermes-visible model={visible_model}", flush=True)
     config = BridgeConfig(
         token=token,
+        host=host,
         port=8791,
         max_output_tokens=max_out,
         budget=budget,
+        visible_models=frozenset({visible_model}),
     )
     server = BridgeHTTPServer(
         (config.host, config.port),

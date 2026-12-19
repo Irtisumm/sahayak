@@ -14,12 +14,12 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.channels.schema import OutgoingDocument, OutgoingMessage
 from core.channels.telegram import TelegramAPIError
-from core.db.models import Message, Outbox
+from core.db.models import Event, Message, Outbox
 
 if TYPE_CHECKING:
     from core.deps import Deps
@@ -27,7 +27,45 @@ if TYPE_CHECKING:
 log = structlog.get_logger("core.gateway.outbox")
 
 _MAX_ATTEMPTS = 6
-_CLAIM_TIMEOUT_SECONDS = 60
+# Long enough for one bounded send/recovery (Telegram HTTP timeout 30s plus
+# bounded R2 retries). A restarted single-instance runtime reclaims abandoned
+# claims immediately at startup instead of waiting for this lease to expire.
+_CLAIM_TIMEOUT_SECONDS = 300
+
+
+async def recover_abandoned_claims(deps: Deps) -> dict[str, int]:
+    """Reclaim DB work abandoned by a previous process at Lite startup.
+
+    Callers MUST hold the single-instance runtime lock before calling this:
+    every other Lite process is gone, so a ``sending`` outbox row or a claimed
+    pending event belongs to a dead process. Never call it while another
+    dispatcher or worker may be live. Claims are returned to the normal
+    claim-based path; no outbox row or event payload is deleted.
+
+    At-least-once delivery still applies: a row sent just before a crash is
+    resent because its outcome was never recorded.
+    """
+    async with deps.session_factory() as session:
+        outbox_result = await session.execute(
+            update(Outbox)
+            .where(Outbox.status == "sending")
+            .values(status="pending", locked_until=None)
+        )
+        # Pending events with a retained lease token can be re-enqueued and
+        # reclaimed immediately once the token is released. Processed/failed
+        # events are never touched.
+        event_result = await session.execute(
+            update(Event)
+            .where(Event.status == "pending", Event.claim_token.is_not(None))
+            .values(claim_token=None, claimed_at=None)
+        )
+        await session.commit()
+    counts = {
+        "outbox_sending": int(getattr(outbox_result, "rowcount", 0) or 0),
+        "events_claimed": int(getattr(event_result, "rowcount", 0) or 0),
+    }
+    log.info("recovery.startup_claims_reset", **counts)
+    return counts
 
 
 async def dispatch_outbox(deps: Deps) -> int:
@@ -58,10 +96,11 @@ async def dispatch_outbox(deps: Deps) -> int:
                 # Not stranding: the event stays pending+claimable, so the next
                 # sweep returns it again (no token was cleared).
                 log.exception("event.recovery_reenqueue_failed", event_id=str(recovered_id))
-        await _recover_expired_claims(session)
+        recovered_claims = await _recover_expired_claims(session)
         pending_ids = await _due_pending_ids(session)
         for oid in pending_ids:
-            if not await _try_claim(session, oid):
+            claimed_until = await _try_claim(session, oid)
+            if claimed_until is None:
                 continue
             row = await session.get(Outbox, oid)
             if row is None:
@@ -75,13 +114,24 @@ async def dispatch_outbox(deps: Deps) -> int:
                     "id": row.id,
                     "channel": row.channel,
                     "chat_id": row.chat_id or "",
+                    "dedupe_key": row.dedupe_key,
+                    "claimed_until": claimed_until,
                     "payload": dict(row.payload or {}),
                 }
             )
         await session.commit()
+        if recovered_claims:
+            log.warning("outbox.recovered_expired_claims", count=recovered_claims)
 
     # Phase 2 — send (no database transaction held during network I/O).
     for item in claimed:
+        # A large batch or a slow recovery can outlive the original batch-wide
+        # claim deadline. Renew this row's lease with a conditional UPDATE
+        # before sending; if another dispatcher already recovered the expired
+        # row, this dispatcher lost ownership and must NOT send it.
+        if not await _renew_claim(deps, item["id"], item["claimed_until"]):
+            log.warning("outbox.claim_lost", id=item["id"])
+            continue
         outcome: tuple[str, str]
         try:
             adapter = deps.adapters.get(item["channel"] or "")
@@ -89,6 +139,15 @@ async def dispatch_outbox(deps: Deps) -> int:
                 outcome = ("dead", "missing adapter")
             elif item["payload"].get("type") == "document":
                 document = OutgoingDocument.model_validate(item["payload"])
+                # Optional R2 recovery may materialize only a verified missing
+                # artifact. The row is still sent only after Telegram succeeds.
+                from apps.agent_artifact_recovery import recover_missing_document
+
+                await recover_missing_document(
+                    document.path,
+                    settings=deps.settings,
+                    dedupe_key=item.get("dedupe_key"),
+                )
                 message_id = await adapter.send_document(
                     item["chat_id"], document.path, caption=document.caption
                 )
@@ -144,32 +203,62 @@ async def dispatch_outbox(deps: Deps) -> int:
     return sent
 
 
-async def _recover_expired_claims(session: AsyncSession) -> None:
-    """Return timed-out ``sending`` rows to ``pending`` so they can be retried."""
-    await session.execute(
+async def _recover_expired_claims(session: AsyncSession) -> int:
+    """Return timed-out (or NULL-lease) ``sending`` rows to ``pending``."""
+    result = await session.execute(
         update(Outbox)
-        .where(Outbox.status == "sending", Outbox.locked_until < func.now())
-        .values(status="pending")
+        .where(
+            Outbox.status == "sending",
+            Outbox.locked_until.is_(None) | (Outbox.locked_until < _now()),
+        )
+        .values(status="pending", locked_until=None)
     )
+    return int(getattr(result, "rowcount", 0) or 0)
 
 
 async def _due_pending_ids(session: AsyncSession) -> list[int]:
     stmt = (
         select(Outbox.id)
-        .where(Outbox.status == "pending", Outbox.next_try_at <= func.now())
+        .where(
+            Outbox.status == "pending",
+            Outbox.next_try_at.is_(None) | (Outbox.next_try_at <= _now()),
+        )
         .order_by(Outbox.id)
     )
     result = await session.execute(stmt)
     return list(result.scalars().all())
 
 
-async def _try_claim(session: AsyncSession, oid: int) -> bool:
-    """Atomically claim ``oid`` if it is still pending; True only for the winner."""
+async def _try_claim(session: AsyncSession, oid: int) -> datetime | None:
+    """Atomically claim ``oid`` if it is still pending; return the lease or None.
+
+    Only the single winner (rowcount == 1) proceeds to send the row.
+    """
+    claimed_until = _now() + timedelta(seconds=_CLAIM_TIMEOUT_SECONDS)
     result = await session.execute(
         update(Outbox)
         .where(Outbox.id == oid, Outbox.status == "pending")
-        .values(status="sending", locked_until=_now() + timedelta(seconds=_CLAIM_TIMEOUT_SECONDS))
+        .values(status="sending", locked_until=claimed_until)
     )
+    if getattr(result, "rowcount", 0) == 1:
+        return claimed_until
+    return None
+
+
+async def _renew_claim(deps: Deps, oid: int, claimed_until: datetime) -> bool:
+    """Extend our own still-held claim; False means ownership was lost."""
+    new_until = _now() + timedelta(seconds=_CLAIM_TIMEOUT_SECONDS)
+    async with deps.session_factory() as session:
+        result = await session.execute(
+            update(Outbox)
+            .where(
+                Outbox.id == oid,
+                Outbox.status == "sending",
+                Outbox.locked_until == claimed_until,
+            )
+            .values(locked_until=new_until)
+        )
+        await session.commit()
     return getattr(result, "rowcount", 0) == 1
 
 

@@ -38,5 +38,7 @@ def configure_logging(level: str = "INFO", *, json_logs: bool = True) -> None:
         processors=[*shared_processors, renderer],
         wrapper_class=structlog.make_filtering_bound_logger(min_level),
         logger_factory=structlog.PrintLoggerFactory(sys.stderr),
-        cache_logger_on_first_use=True,
+        # Resolve the active pipeline per call so runtime reconfiguration and
+        # test log capture cannot retain a stale cached processor chain.
+        cache_logger_on_first_use=False,
     )

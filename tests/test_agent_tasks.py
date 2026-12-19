@@ -9,6 +9,7 @@ import uuid
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -83,12 +84,15 @@ def _write_manifest(
     artifacts: list[Path],
     *,
     summary: str = "ওয়েবসাইট তৈরি হয়েছে।",
+    ok: bool = True,
+    status: str | None = None,
+    partial: bool = False,
 ) -> Path:
     task_dir = results_dir / slug
     task_dir.mkdir(parents=True)
     manifest = task_dir / "manifest.json"
     payload = {
-        "ok": True,
+        "ok": ok,
         "summary": summary,
         "artifacts": [
             {
@@ -99,6 +103,8 @@ def _write_manifest(
             for path in artifacts
         ],
         "spend": {"requests": 1},
+        "status": status,
+        "partial": partial,
     }
     manifest.write_text(json.dumps(payload), encoding="utf-8")
     return manifest
@@ -300,11 +306,12 @@ async def test_task_success_enqueues_one_ack_summary_and_documents(
     assert all("ফাইল" in payload["caption"] for payload in payloads[2:])
     assert len(calls) == 1
     argv = calls[0]["args"]
+    expected_launcher = "py" if agent_tasks.os.name == "nt" else agent_tasks.sys.executable
     assert argv == (
-        "py",
+        expected_launcher,
         str(runner.resolve()),
         "--custom-prompt",
-        _TASK_PROMPT,
+        _TASK_PROMPT + agent_tasks.TASK_RUNTIME_GUARD,
         "--task-slug",
         slug,
         "--results-dir",
@@ -341,9 +348,83 @@ async def test_unconfigured_ledger_preserves_runner_invocation(
     assert len(calls) == 1
     argv = calls[0]
     assert "--ledger" not in argv
-    assert argv[:2] == ("py", str(runner.resolve()))
+    expected_launcher = "py" if agent_tasks.os.name == "nt" else agent_tasks.sys.executable
+    assert argv[:2] == (expected_launcher, str(runner.resolve()))
     assert argv[argv.index("--token-file") + 1] == str(token_file)
     assert _TOKEN_CONTENT not in repr(calls)
+
+
+async def test_cloud_worker_options_reach_real_runner_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _runner, _token_file, _ = _configure(monkeypatch, tmp_path)
+    skills = tmp_path / "persistent-skills"
+    skills.mkdir()
+    monkeypatch.setenv("SAHAYAK_TASK_NETWORK", agent_tasks.TASK_INTERNAL_NETWORK)
+    monkeypatch.setenv("SAHAYAK_TASK_BRIDGE_URL", "http://172.30.0.2:8791")
+    monkeypatch.setenv("SAHAYAK_TASK_RESEARCH_PROXY", agent_tasks.TASK_INTERNAL_RESEARCH_PROXY)
+    monkeypatch.setenv("SAHAYAK_TASK_SKILLS_DIR", str(skills))
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        calls.append(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    config = AgentTaskConfig.from_env()
+    assert config.enabled
+
+    await agent_tasks._run_subprocess(config, "task-cloud", "create a file")
+
+    argv = calls[0]
+    assert argv[argv.index("--network") + 1] == agent_tasks.TASK_INTERNAL_NETWORK
+    assert argv[argv.index("--bridge-url") + 1] == agent_tasks.TASK_INTERNAL_BRIDGE_URL
+    assert argv[argv.index("--research-proxy") + 1] == agent_tasks.TASK_INTERNAL_RESEARCH_PROXY
+    assert argv[argv.index("--skills-dir") + 1] == str(skills.resolve())
+    assert _TOKEN_CONTENT not in repr(calls)
+
+
+@pytest.mark.parametrize("missing", ["research", "skills"])
+def test_internal_worker_requires_research_and_persistent_skills(
+    missing: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _configure(monkeypatch, tmp_path)
+    skills = tmp_path / "persistent-skills"
+    skills.mkdir()
+    monkeypatch.setenv("SAHAYAK_TASK_NETWORK", agent_tasks.TASK_INTERNAL_NETWORK)
+    monkeypatch.setenv("SAHAYAK_TASK_BRIDGE_URL", agent_tasks.TASK_INTERNAL_BRIDGE_URL)
+    monkeypatch.setenv(
+        "SAHAYAK_TASK_RESEARCH_PROXY",
+        "" if missing == "research" else agent_tasks.TASK_INTERNAL_RESEARCH_PROXY,
+    )
+    monkeypatch.setenv("SAHAYAK_TASK_SKILLS_DIR", "" if missing == "skills" else str(skills))
+
+    config = AgentTaskConfig.from_env()
+    assert config.runner is None
+    assert not config.enabled
+
+
+async def test_linux_runner_uses_current_python_and_new_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner, _, _ = _configure(monkeypatch, tmp_path)
+    calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    config = AgentTaskConfig.from_env()
+    monkeypatch.setattr(agent_tasks.os, "name", "posix")
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+
+    await agent_tasks._run_subprocess(config, "task-linux", "create a file")
+
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv[:2] == (agent_tasks.sys.executable, str(runner.resolve()))
+    assert kwargs["start_new_session"] is True
+    assert "creationflags" not in kwargs
 
 
 async def test_nonzero_subprocess_enqueues_bengali_failure(
@@ -412,6 +493,79 @@ async def test_missing_manifest_enqueues_honest_failure(
     assert "ফলাফলের ফাইল পাওয়া যায়নি" in payloads[1]["text"]
 
 
+async def test_nonzero_with_verified_partial_report_delivers_honest_partial(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    _, _, results_dir = _configure(monkeypatch, tmp_path)
+    prompt = "১০টি জার্মান বিশ্ববিদ্যালয় নিয়ে গবেষণা রিপোর্ট তৈরি করো"
+    slug = agent_tasks._task_slug("12345", prompt)
+    report = tmp_path / "partial_research.md"
+    report.write_text("# Verified partial research\n\nSource: https://example.de\n", encoding="utf-8")
+    blocked = tmp_path / "blocked.html"
+    blocked.write_bytes(b"")
+    _write_manifest(
+        results_dir,
+        slug,
+        [report, blocked],
+        summary="The report is complete.",  # deliberately untrusted
+        ok=False,
+        status="partial",
+        partial=True,
+    )
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        return FakeProcess(returncode=1)
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    fake_deps.queue = SpyingQueue()
+    await agent_tasks.run_agent_task(fake_deps, "12345", prompt)
+
+    payloads = await _outbox_payloads(fake_deps)
+    assert [payload.get("type", "text") for payload in payloads] == [
+        "text",
+        "text",
+        "document",
+    ]
+    assert payloads[0]["text"] == agent_tasks.TASK_ACK
+    assert payloads[1]["text"].startswith(agent_tasks._PARTIAL_REPLY)
+    assert "সংরক্ষিত অংশ" in payloads[1]["text"]
+    assert "The report is complete" not in payloads[1]["text"]
+    assert payloads[2]["path"] == str(report.resolve())
+    assert "অসম্পূর্ণ" in payloads[2]["caption"]
+
+
+async def test_nonzero_with_only_unrelated_html_stays_failure(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    _, _, results_dir = _configure(monkeypatch, tmp_path)
+    prompt = "১০টি জার্মান বিশ্ববিদ্যালয় নিয়ে গবেষণা রিপোর্ট তৈরি করো"
+    slug = agent_tasks._task_slug("12345", prompt)
+    wrong_page = tmp_path / "wrong.html"
+    wrong_page.write_text("<html><body>Unrelated page</body></html>", encoding="utf-8")
+    helper = tmp_path / "fetch.py"
+    helper.write_text("print('fetch')\n", encoding="utf-8")
+    _write_manifest(
+        results_dir,
+        slug,
+        [wrong_page, helper],
+        summary="I created the report.",
+        ok=False,
+        status="failed",
+    )
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        return FakeProcess(returncode=1)
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    fake_deps.queue = SpyingQueue()
+    await agent_tasks.run_agent_task(fake_deps, "12345", prompt)
+
+    payloads = await _outbox_payloads(fake_deps)
+    assert [payload.get("type", "text") for payload in payloads] == ["text", "text"]
+    assert payloads[0]["text"] == agent_tasks.TASK_ACK
+    assert payloads[1]["text"] == agent_tasks._FAILURE_REPLY
+
+
 def _command_message(args: list[str]) -> tuple[Message, UnifiedMessage]:
     inbound = Message(conversation_id=uuid.uuid4(), direction="in", role="user")
     unified = UnifiedMessage(
@@ -455,3 +609,249 @@ async def test_task_command_requires_text(fake_deps, monkeypatch) -> None:
     async with fake_deps.session_factory() as session:
         reply = await handlers._handle_command(fake_deps, session, inbound, unified)
     assert reply == "ব্যবহার: /task <text>"
+
+
+async def test_task_control_commands_show_status_and_cancel(fake_deps, monkeypatch) -> None:
+    active = SimpleNamespace(slug="task-live", status="running", goal="demo task")
+    snapshot = SimpleNamespace(
+        status="running",
+        progress=("started", "60 seconds"),
+        artifacts=(),
+        partial=False,
+    )
+    monkeypatch.setattr(handlers, "active_agent_tasks", lambda _chat: (active,))
+    monkeypatch.setattr(
+        handlers, "agent_task_status", lambda _deps, _chat, _slug: _async_value(snapshot)
+    )
+    monkeypatch.setattr(
+        handlers, "cancel_agent_task", lambda _deps, _chat, _slug: _async_value(True)
+    )
+    monkeypatch.setattr(
+        handlers, "pause_agent_task", lambda _deps, _chat, _slug: _async_value(True)
+    )
+    monkeypatch.setattr(
+        handlers,
+        "resume_agent_task",
+        lambda _deps, _chat, _slug: _async_value(
+            SimpleNamespace(status="scheduled", slug="task-resumed", reason="")
+        ),
+    )
+
+    inbound, unified = _command_message([])
+    unified.command = "tasks"
+    unified.command_args = []
+    async with fake_deps.session_factory() as session:
+        listing = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert "task-live" in listing and "running" in listing
+
+    inbound, unified = _command_message(["task-live"])
+    unified.command = "taskstatus"
+    async with fake_deps.session_factory() as session:
+        status = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert "অবস্থা: running" in status
+    assert "ধাপ: 2" in status
+
+    inbound, unified = _command_message(["task-live"])
+    unified.command = "taskcancel"
+    async with fake_deps.session_factory() as session:
+        cancelled = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert "বাতিলের অনুরোধ" in cancelled
+
+    inbound, unified = _command_message(["task-live"])
+    unified.command = "taskpause"
+    async with fake_deps.session_factory() as session:
+        paused = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert "সাময়িকভাবে থামানো" in paused
+
+    inbound, unified = _command_message(["task-live"])
+    unified.command = "taskresume"
+    async with fake_deps.session_factory() as session:
+        resumed = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert "task-resumed" in resumed
+
+
+async def _async_value(value: Any) -> Any:
+    return value
+
+
+async def test_research_and_build_commands_schedule_background_work(
+    fake_deps, monkeypatch
+) -> None:
+    research: list[tuple[str, str, list[str]]] = []
+    builds: list[tuple[str, str | None, str]] = []
+    monkeypatch.setattr(
+        handlers,
+        "schedule_research",
+        lambda _deps, chat, topic, urls: research.append((chat, topic, list(urls))),
+    )
+    monkeypatch.setattr(
+        handlers,
+        "schedule_build",
+        lambda _deps, chat, project, text: builds.append((chat, project, text)),
+    )
+
+    inbound, unified = _command_message([])
+    unified.command = "research"
+    unified.text = "/research Germany tuition | https://a.example/x https://b.example/y"
+    async with fake_deps.session_factory() as session:
+        reply = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert isinstance(reply, AgentTaskAcknowledgement)
+    assert research == [
+        ("12345", "Germany tuition", ["https://a.example/x", "https://b.example/y"])
+    ]
+
+    inbound, unified = _command_message([])
+    unified.command = "research"
+    unified.text = "/research TU Darmstadt M.Sc. IT Security"
+    async with fake_deps.session_factory() as session:
+        reply = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert isinstance(reply, AgentTaskAcknowledgement)
+    assert research[-1] == ("12345", "TU Darmstadt M.Sc. IT Security", [])
+
+    inbound, unified = _command_message([])
+    unified.command = "build"
+    unified.text = "/build new a portfolio"
+    async with fake_deps.session_factory() as session:
+        reply = await handlers._handle_command(fake_deps, session, inbound, unified)
+    assert isinstance(reply, AgentTaskAcknowledgement)
+    assert builds == [("12345", None, "a portfolio")]
+
+
+async def _run_delivery_with_artifacts(
+    fake_deps,
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    prompt: str,
+    names: list[str],
+) -> list[dict[str, Any]]:
+    _configure(monkeypatch, tmp_path)
+    files = []
+    for name in names:
+        path = tmp_path / name
+        path.write_bytes(b"synthetic artifact")
+        files.append(path)
+    slug = agent_tasks._task_slug("12345", prompt)
+    _write_manifest(tmp_path / "results", slug, files)
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        return FakeProcess()
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    fake_deps.queue = SpyingQueue()
+    await agent_tasks.run_agent_task(fake_deps, "12345", prompt)
+    payloads = await _outbox_payloads(fake_deps)
+    return [payload for payload in payloads if payload.get("type") == "document"]
+
+
+async def test_telegram_delivery_excludes_spreadsheet_helper_scripts_and_spec(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    documents = await _run_delivery_with_artifacts(
+        fake_deps,
+        monkeypatch,
+        tmp_path,
+        prompt="Create an Excel spreadsheet for my monthly expenses and send it to me.",
+        names=[
+            "monthly_expense_tracker.xlsx",
+            "create_expense_tracker.py",
+            "verify_final.py",
+            "monthly_expenses_spec.json",
+        ],
+    )
+    assert [Path(item["path"]).name for item in documents] == ["monthly_expense_tracker.xlsx"]
+
+
+async def test_telegram_delivery_keeps_requested_code_files_and_filters_helper(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    documents = await _run_delivery_with_artifacts(
+        fake_deps,
+        monkeypatch,
+        tmp_path,
+        prompt=(
+            "Create a Python CLI with expense_cli.py, test_expense_cli.py, and "
+            "pytest_output.txt. Send me the files."
+        ),
+        names=[
+            "expense_cli.py",
+            "test_expense_cli.py",
+            "pytest_output.txt",
+            "verify.py",
+        ],
+    )
+    assert [Path(item["path"]).name for item in documents] == [
+        "expense_cli.py",
+        "test_expense_cli.py",
+        "pytest_output.txt",
+    ]
+
+
+async def test_telegram_delivery_keeps_website_assets_and_filters_helper(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    documents = await _run_delivery_with_artifacts(
+        fake_deps,
+        monkeypatch,
+        tmp_path,
+        prompt="Create a website with index.html, style.css, and script.js.",
+        names=["index.html", "style.css", "script.js", "fetch_assets.py"],
+    )
+    assert [Path(item["path"]).name for item in documents] == [
+        "index.html",
+        "style.css",
+        "script.js",
+    ]
+
+
+async def test_long_task_sends_durable_progress_notices(fake_deps, monkeypatch) -> None:
+    """Progress notices are durable, honest, and bounded by elapsed runtime."""
+    sent: list[tuple[str, str]] = []
+
+    async def fake_enqueue(_deps, _chat_id, entries):
+        for payload, key in entries:
+            sent.append((payload["text"], key))
+
+    sleeps: list[float] = []
+    real_sleep = agent_tasks.asyncio.sleep
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) >= 3:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    monkeypatch.setattr(agent_tasks, "_enqueue_payloads", fake_enqueue)
+    monkeypatch.setattr(agent_tasks.asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await agent_tasks._send_progress_updates(
+            fake_deps, "12345", "task-progress", timeout_seconds=900
+        )
+
+    assert sleeps == [60.0, 120.0, 120.0]
+    assert len(sent) == 2
+    assert all("কাজটি এখনো চলছে" in text for text, _ in sent)
+    assert [key for _, key in sent] == [
+        "agent-task:task-progress:progress:1",
+        "agent-task:task-progress:progress:2",
+    ]
+
+
+def test_sandbox_control_file_is_owner_scoped_and_validated(tmp_path: Path) -> None:
+    runner = tmp_path / "railway_sandbox_task_runner.py"
+    runner.write_text("# fake\n", encoding="utf-8")
+    token = tmp_path / "token.txt"
+    token.write_text("synthetic-token", encoding="utf-8")
+    config = AgentTaskConfig(
+        runner=runner.resolve(), token_file=token, results_dir=tmp_path / "results"
+    )
+    assert agent_tasks._remote_worker_expected(config) is True
+    control = agent_tasks._sandbox_control_path(config, "task-remote")
+    control.parent.mkdir(parents=True)
+    control.write_text('{"sandbox_id": "sbx-abc_123"}', encoding="utf-8")
+    assert agent_tasks._read_sandbox_id(control) == "sbx-abc_123"
+    control.write_text('{"sandbox_id": "../../etc/passwd"}', encoding="utf-8")
+    assert agent_tasks._read_sandbox_id(control) is None
+    control.write_text("not-json", encoding="utf-8")
+    assert agent_tasks._read_sandbox_id(control) is None

@@ -18,11 +18,9 @@ sahayak = ProviderProfile(
     auth_type="api_key",
     # The bridge answers with a single JSON body, not SSE.
     supports_streaming=False,
-    fallback_models=(
-        "sahayak-qwen3-4b",
-        "sahayak-gemini-flash-lite",
-        "sahayak-gpt-4o-mini",
-    ),
+    # Exactly one Hermes-visible model is accepted. A provider/model fallback
+    # would make the manifest's executed-model evidence ambiguous.
+    fallback_models=(),
 )
 
 register_provider(sahayak)

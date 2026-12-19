@@ -1,0 +1,23 @@
+[Unit]
+Description=Sahayak integrity-verified online backup of all persistent Lite state
+After=sahayak-lite.service
+Wants=sahayak-lite.service
+
+[Service]
+Type=oneshot
+User=sahayak
+Group=sahayak
+WorkingDirectory=/opt/sahayak/current
+StateDirectory=sahayak-backups
+ExecStart=/opt/sahayak/current/.venv/bin/python /opt/sahayak/current/scripts/cloud_ops.py backup --data-root /var/lib/sahayak/data --backup-dir /var/lib/sahayak-backups
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/sahayak-backups
+SyslogIdentifier=sahayak-backup

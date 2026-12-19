@@ -30,9 +30,7 @@ import pytest
 _RUNNER_PATH = Path(
     os.environ.get(
         "ACCEPTANCE_RUNNER_PATH",
-        str(
-            Path(__file__).resolve().parents[2] / "hermes-dev" / "acceptance" / "run_acceptance.py"
-        ),
+        str(Path(__file__).resolve().parents[1] / "deploy" / "phase05-acceptance" / "run_acceptance.py"),
     )
 )
 if not _RUNNER_PATH.is_file():
@@ -218,7 +216,9 @@ def test_exec_hermes_argv_contract() -> None:
     assert "-m" in argv and argv[argv.index("-m") + 1] == "sahayak-qwen37-flash"
     assert "-t" in argv and argv[argv.index("-t") + 1] == "file,terminal,skills"
     assert "--format" in argv and argv[argv.index("--format") + 1] == "stream-json"
-    assert "--max-turns" in argv and argv[argv.index("--max-turns") + 1] == "16"
+    assert "--max-turns" in argv and argv[argv.index("--max-turns") + 1] == str(
+        ra.DEFAULT_MAX_TURNS
+    )
     assert "--oneshot" in argv
     assert "-Q" in argv
     assert "--safe-mode" not in joined
@@ -247,6 +247,21 @@ def test_copy_tar_remove_builders() -> None:
         "cron/jobs.json",
     ]
     assert ra.remove_container_argv("c1") == ["docker", "rm", "-f", "c1"]
+    seed = ra.copy_seed_argv("c1", Path("C:/tmp/seed"))
+    assert seed[:2] == ["docker", "cp"]
+    assert seed[2].endswith("/tmp/seed/.")
+    assert seed[3] == "c1:/workspace"
+
+
+def test_seed_dir_must_exist_and_is_carried_into_config(tmp_path: Path) -> None:
+    parser = ra.build_parser()
+    missing = parser.parse_args(["--seed-dir", str(tmp_path / "missing")])
+    with pytest.raises(ValueError, match="--seed-dir"):
+        ra.config_from_args(missing)
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    cfg = ra.config_from_args(parser.parse_args(["--seed-dir", str(seed)]))
+    assert cfg.seed_dir == seed.resolve()
 
 
 def test_image_build_argv_and_runner_mocked(tmp_path: Path) -> None:
@@ -948,7 +963,7 @@ def test_custom_task_slug_and_prompt_validation() -> None:
     assert task.prompt == "Write a short poem about rivers."
     assert "OWNER REQUEST:" in ra.execution_prompt(task)
     assert task.prompt in ra.execution_prompt(task)
-    assert task.toolsets == ra.DEFAULT_TOOLSETS
+    assert task.toolsets == ra.BROWSER_TOOLSETS
     assert task.evidence_paths == ()
     assert ra.TASKS[0].folder == "task_01_portfolio"
 

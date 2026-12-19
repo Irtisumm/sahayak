@@ -1,0 +1,94 @@
+name: sahayak-cloud
+
+services:
+  bridge-proxy:
+    image: sahayak-hermes-bridge-proxy:phase06
+    build:
+      context: ./bridge-proxy
+      dockerfile: Dockerfile
+    container_name: sahayak-hermes-bridge-proxy
+    env_file:
+      - ${SAHAYAK_PROXY_ENV_FILE:-/etc/sahayak/hermes-proxy.env}
+    environment:
+      PROXY_LISTEN_HOST: 172.30.0.2
+      PROXY_LISTEN_PORT: "8791"
+      UPSTREAM_HOST: 172.30.0.1
+      UPSTREAM_PORT: "8791"
+      MAX_BODY: "262144"
+      MAX_RESPONSE: "4194304"
+    networks:
+      hermes-internal:
+        ipv4_address: 172.30.0.2
+    read_only: true
+    tmpfs:
+      - /tmp:size=16777216,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 192m
+    cpus: 0.50
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import socket; s=socket.create_connection(("172.30.0.2",8791),3); s.close()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  research-proxy:
+    image: sahayak-hermes-research-proxy:phase06
+    build:
+      context: ./research-proxy
+      dockerfile: Dockerfile
+    container_name: sahayak-hermes-research-proxy
+    environment:
+      PROXY_LISTEN_HOST: 172.30.0.3
+      PROXY_LISTEN_PORT: "3128"
+      MAX_BODY: "2097152"
+      MAX_RESPONSE: "16777216"
+      MAX_TUNNEL_BYTES: "33554432"
+      MAX_TUNNEL_SECONDS: "600"
+      IDLE_TIMEOUT: "60"
+    networks:
+      hermes-internal:
+        ipv4_address: 172.30.0.3
+      hermes-egress:
+    read_only: true
+    tmpfs:
+      - /tmp:size=16777216,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 96
+    mem_limit: 256m
+    cpus: 0.75
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import socket; s=socket.create_connection(("172.30.0.3",3128),3); s.close()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+networks:
+  hermes-internal:
+    name: sahayak-hermes-internal
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          gateway: 172.30.0.1
+  hermes-egress:
+    name: sahayak-hermes-egress
+    driver: bridge
+    internal: false

@@ -94,11 +94,13 @@ class LLMClient:
     async def _resolve_mode(self, override: str | None) -> str:
         mode = override or self.settings.llm_mode
         if mode == "auto":
-            if await self._local_available():
-                return "local"
+            # Token Harbor/cloud is preferred when explicitly authorized; local
+            # Ollama remains an optional runtime when no cloud route is configured.
             if self._cloud_configured():
                 return "cloud"
-            raise LLMUnavailable("Ollama reachable না এবং cloud কনফিগার করা নেই")
+            if await self._local_available():
+                return "local"
+            raise LLMUnavailable("cloud কনফিগার করা নেই এবং Ollama reachable না")
         if mode == "local":
             if await self._local_available():
                 return "local"
@@ -106,7 +108,9 @@ class LLMClient:
         if mode == "cloud":
             if self._cloud_configured():
                 return "cloud"
-            raise LLMUnavailable("cloud LLM কনফিগার করা নেই")
+            raise LLMUnavailable(
+                "cloud LLM কনফিগার করা নেই (LLM_ALLOW_CLOUD=true, model ও key প্রয়োজন)"
+            )
         return "fake"  # explicit test mode only
 
     async def _dispatch(
@@ -178,56 +182,83 @@ class LLMClient:
     async def _complete_cloud(
         self, messages: list[dict[str, Any]], max_tokens: int
     ) -> tuple[str, str, int, int]:
-        import litellm
-
-        model = self.settings.llm_model_cloud or ""
-        upstream = model.split("/", 1)[-1]
+        model = (self.settings.llm_model_cloud or "").strip()
+        # Defense-in-depth at the transmission boundary: even a direct internal
+        # dispatch cannot leave the host without explicit owner authorization,
+        # a model id, and a scoped cloud key.
+        if not self.settings.llm_allow_cloud:
+            raise LLMUnavailable("cloud LLM is not authorized (LLM_ALLOW_CLOUD=true required)")
+        if not model:
+            raise LLMUnavailable("cloud LLM model is not configured (LLM_MODEL_CLOUD)")
+        api_key = self._cloud_key_for_model(model)
+        if not api_key:
+            raise LLMUnavailable("cloud LLM API key is not configured")
         if self._budget is None:
             raise BudgetExceeded(
                 "cloud LLM requires a RequestBudget; refusing an unbudgeted outbound request"
             )
+
+        upstream = model.split("/", 1)[-1]
+        effective_max_tokens = max(
+            1, min(int(max_tokens), int(self.settings.llm_max_output_tokens))
+        )
         est_input = max(1, sum(len(str(m.get("content") or "")) for m in messages) // 3)
-        self._budget.reserve(
+        # Import/configure LiteLLM BEFORE taking a reservation: a missing optional
+        # dependency is a local failure and must never consume a request slot.
+        import litellm
+
+        litellm.suppress_debug_info = True
+        litellm.num_retries = 0
+        # Budget enforcement stays at the actual outbound inference boundary:
+        # the reservation happens BEFORE the LiteLLM call, and every retry takes
+        # its own reservation (never an unbudgeted transmission).
+        reservation = self._budget.reserve(
             upstream,
             est_input_tokens=est_input,
-            max_output_tokens=max_tokens,
+            max_output_tokens=effective_max_tokens,
         )
         # ENDPOINT ISOLATION: an explicit endpoint always wins. Otherwise the
         # OpenRouter default applies ONLY to an openrouter/* model - a blank
         # endpoint for an OpenAI/Gemini/Anthropic model must use that provider's
         # own default, never silently send its key to OpenRouter.
         is_openrouter = model.startswith("openrouter/")
-        api_base = self.settings.llm_cloud_base_url
+        api_base = (self.settings.llm_cloud_base_url or "").strip() or None
         if api_base is None and is_openrouter:
             api_base = "https://openrouter.ai/api/v1"
         # CREDENTIAL ISOLATION: the legacy OpenRouter key is only ever attached to
         # an OpenRouter model.
-        api_key = self.settings.llm_cloud_api_key or (
-            self.settings.openrouter_api_key if is_openrouter else ""
-        )
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "api_key": api_key,
-            "max_tokens": min(max_tokens, int(self.settings.llm_max_output_tokens)),
+            "max_tokens": effective_max_tokens,
             "timeout": self.settings.llm_timeout_seconds,
+            # The router owns retries (each one re-reserves the budget); LiteLLM's
+            # own retry loop must never issue unbudgeted additional transmissions.
+            "num_retries": 0,
         }
         if api_base is not None:
             kwargs["api_base"] = api_base
+
         response = await litellm.acompletion(**kwargs)
-        result = _from_response(response)
-        # QA fix: reconcile provider-reported input against the reservation so
-        # the ledger is honest when the estimate missed (tools schema, etc.).
-        if self._budget is not None:
-            usage = getattr(response, "usage", None)
-            actual_input = int(getattr(usage, "prompt_tokens", 0) or 0)
-            if actual_input:
-                self._budget.reconcile_input(
-                    model.split("/", 1)[-1],
-                    reserved_input=est_input,
-                    actual_input=actual_input,
-                )
-        return result
+        response_model, text, input_tokens, output_tokens = _from_response(response)
+        # QA fix: reconcile provider-reported usage against the reservation so the
+        # ledger is honest when the estimate missed (tools schema, etc.).
+        if input_tokens:
+            self._budget.reconcile_input(
+                upstream,
+                reserved_input=est_input,
+                actual_input=input_tokens,
+                reservation_id=reservation.reservation_id,
+            )
+        if output_tokens:
+            self._budget.reconcile_output(
+                upstream,
+                reserved_output=effective_max_tokens,
+                actual_output=output_tokens,
+                reservation_id=reservation.reservation_id,
+            )
+        return response_model, text, input_tokens, output_tokens
 
     def _fake(self, messages: list[dict[str, Any]]) -> tuple[str, str, int, int]:
         last = _last_user_text(messages)
@@ -248,8 +279,9 @@ class LLMClient:
         for i in range(attempts):
             try:
                 return await self._complete_provider(provider, alias, messages, max_tokens)
-            except BudgetExceeded:
-                # Never retried: a spent authorization must not be re-attempted.
+            except (BudgetExceeded, LLMUnavailable):
+                # Never retried: a spent authorization or a missing gate/model/key
+                # must not be re-attempted.
                 raise
             except Exception:
                 if i == attempts - 1:
@@ -283,12 +315,25 @@ class LLMClient:
         A key lying in `.env` must never be enough to trigger outbound calls:
         `LLM_ALLOW_CLOUD=true` is the owner's explicit opt-in.
         """
-        key = self.settings.llm_cloud_api_key or self.settings.openrouter_api_key
-        return bool(self.settings.llm_allow_cloud and self.settings.llm_model_cloud and key)
+        model = (self.settings.llm_model_cloud or "").strip()
+        return bool(
+            self.settings.llm_allow_cloud
+            and self.settings.llm_model_cloud
+            and model
+            and self._cloud_key_for_model(model)
+        )
+
+    def _cloud_key_for_model(self, model: str | None = None) -> str:
+        """Select only the credential that belongs to the configured model/provider."""
+        selected = (model if model is not None else (self.settings.llm_model_cloud or "")).strip()
+        key = (self.settings.llm_cloud_api_key or "").strip()
+        if not key and selected.startswith("openrouter/"):
+            key = (self.settings.openrouter_api_key or "").strip()
+        return key
 
     def _error_key(self) -> str:
         """The provider credential most likely to be echoed in an error."""
-        return self.settings.llm_cloud_api_key or self.settings.openrouter_api_key
+        return self._cloud_key_for_model()
 
     def _warn_once(self, event: str, **kwargs: Any) -> None:
         if event not in self._warned:

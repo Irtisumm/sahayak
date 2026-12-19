@@ -1,0 +1,32 @@
+[Unit]
+Description=Sahayak rolling-budget model bridge (provider key stays on host)
+After=network-online.target sahayak-hermes-proxies.service
+Wants=network-online.target sahayak-hermes-proxies.service
+
+[Service]
+Type=simple
+User=sahayak
+Group=sahayak
+WorkingDirectory=/opt/sahayak/current
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/sahayak/bridge.env
+ExecStartPre=/opt/sahayak/current/.venv/bin/python /opt/sahayak/current/scripts/cloud_ops.py monitor --data-root /var/lib/sahayak/data --minimum-free-bytes 0
+ExecStart=/opt/sahayak/current/.venv/bin/python /opt/sahayak/current/benchmarks/hermes/bridge_serve.py
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/sahayak/data/state/authorization
+SyslogIdentifier=sahayak-bridge
+
+[Install]
+WantedBy=multi-user.target

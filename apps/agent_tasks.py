@@ -11,17 +11,27 @@ import asyncio
 import hashlib
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
+import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select
 
+from apps import task_control, task_records, task_recovery, website_publishing
+from apps.cloud_artifacts import config_from_settings, persist_task_artifacts
+from core.cloud.errors import CloudArtifactError, safe_log_fields
 from core.db.models import Outbox
+from core.memory.facts import contains_secret
+from core.publishing.beacon import safe_log_fields as beacon_safe_log_fields
 
 if TYPE_CHECKING:
     from core.config import Settings
@@ -31,12 +41,45 @@ log = structlog.get_logger("apps.agent_tasks")
 
 TASK_ACK = "কাজটি শুরু করেছি — তৈরি হলে ফাইল পাঠিয়ে দেব।"
 TASK_MODEL = "sahayak-qwen37-flash"
+TASK_RUNTIME_GUARD = (
+    "\n\nRuntime rules for this task: work only inside /workspace. Never write to /tmp "
+    "or any other path outside /workspace. For research, use the available web-search or "
+    "research tools first; do not substitute ad-hoc scraping for a search tool unless no "
+    "search tool is available. Never save an empty, blocked, or unrelated page as a source. "
+    "Write the final report or deliverable under /workspace and include full https:// source "
+    "URLs for every factual source you rely on."
+)
+TASK_DEFAULT_BRIDGE_URL = "http://host.docker.internal:8791/v1"
+TASK_INTERNAL_NETWORK = "sahayak-hermes-internal"
+TASK_INTERNAL_BRIDGE_URL = "http://172.30.0.2:8791/v1"
+TASK_INTERNAL_RESEARCH_PROXY = "http://172.30.0.3:3128"
 TASK_TIMEOUT_SECONDS = 15 * 60.0
 _FAILURE_REPLY = "দুঃখিত, কাজটি সম্পন্ন করা যায়নি। পরে আবার চেষ্টা করুন।"
 _TIMEOUT_REPLY = "কাজটি নির্ধারিত সময়ের মধ্যে শেষ হয়নি, তাই থামিয়ে দেওয়া হয়েছে।"
 _MANIFEST_REPLY = "কাজটি শেষ হয়েছে, কিন্তু ফলাফলের ফাইল পাওয়া যায়নি।"
+_PARTIAL_REPLY = (
+    "কাজটি সম্পূর্ণ হয়নি, তবে যেসব যাচাইকৃত অংশ তৈরি হয়েছে সেগুলো পাঠাচ্ছি। "
+    "এটি চূড়ান্ত বা সম্পূর্ণ রিপোর্ট নয়; বাকি অংশ পরে আবার চেষ্টা করা যাবে।"
+)
+_BUSY_REPLY = "এই মুহূর্তে সর্বোচ্চ দুইটি কাজ চলছে। একটি শেষ হলে আবার পাঠান, অথবা /tasks দিয়ে চলমান কাজ দেখুন।"
+_CONTROL_REGISTRY = task_control.ActiveTaskRegistry(max_concurrent=2)
 _REPO = Path(__file__).resolve().parents[1]
 _BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+_RUNNING_PROCESSES: dict[str, asyncio.subprocess.Process] = {}
+_PAUSED_TASKS: set[str] = set()
+_PAUSED_PIDS: dict[str, tuple[int, ...]] = {}
+_RESUME_INFLIGHT: dict[str, str] = {}
+RESUME_ACK = "আগের কাজের সংরক্ষিত অবস্থা থেকে আবার শুরু করেছি।"
+RESUME_USAGE = "ব্যবহার: /taskresume <slug>"
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeResult:
+    """Outcome of a live or checkpoint-based resume request."""
+
+    status: str
+    slug: str | None = None
+    reason: str = ""
 
 
 class AgentTaskAcknowledgement(str):
@@ -56,7 +99,7 @@ class ManifestArtifact(BaseModel):
 
     path: Path
     size: int = Field(ge=0)
-    sha256: str = Field(min_length=1)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
     @field_validator("path")
     @classmethod
@@ -73,6 +116,133 @@ class RunnerManifest(BaseModel):
     summary: str
     artifacts: list[ManifestArtifact]
     spend: dict[str, Any]
+    # Optional fields let a runner declare an honest partial result. Older
+    # manifests without them keep their existing meaning.
+    status: str | None = None
+    partial: bool = False
+    partial_reason: str | None = None
+    sources: list[str] = Field(default_factory=list)
+
+
+_CODE_REQUEST_MARKERS = (
+    "code",
+    "python",
+    "script",
+    "cli",
+    "software",
+    "program",
+    "api",
+    "function",
+    "কোড",
+    "স্ক্রিপ্ট",
+    "সফটওয়্যার",
+    "প্রোগ্রাম",
+    "কমান্ড",
+)
+_HELPER_SCRIPT_SUFFIXES = frozenset({".py", ".sh", ".bash", ".ps1", ".bat", ".cmd", ".rb"})
+_HELPER_SCRIPT_PREFIXES = (
+    "verify",
+    "check",
+    "chk",
+    "create",
+    "generate",
+    "build",
+    "fetch",
+    "download",
+    "inspect",
+)
+_TEMP_SUFFIXES = frozenset({".tmp", ".temp", ".bak", ".swp", ".part", ".pyc", ".lock", ".log"})
+_INTERNAL_BASENAMES = frozenset({"manifest.json"})
+_SECRET_BASENAMES = frozenset({".env", "credentials.json"})
+_SECRET_SUFFIXES = frozenset({".key", ".pem", ".token", ".p12", ".pfx"})
+_PARTIAL_DOCUMENT_SUFFIXES = frozenset(
+    {".pdf", ".md", ".docx", ".txt", ".csv", ".xlsx", ".pptx", ".odt", ".rtf"}
+)
+
+
+def _prompt_requests_code(prompt: str) -> bool:
+    folded = prompt.casefold()
+    return any(marker in folded for marker in _CODE_REQUEST_MARKERS)
+
+
+def _telegram_delivery_artifacts(
+    artifacts: list[ManifestArtifact], prompt: str
+) -> list[ManifestArtifact]:
+    """Exclude internal helper scripts/temporary files from normal Telegram delivery.
+
+    Artifact files stay in the task directory and manifest for archival; only the
+    user-facing Telegram documents are filtered. A file explicitly named by the
+    owner is always kept, and if filtering would remove everything the original
+    list is returned so a valid task never becomes an empty delivery.
+    """
+    prompt_folded = prompt.casefold()
+    code_requested = _prompt_requests_code(prompt_folded)
+    delivered: list[ManifestArtifact] = []
+    for artifact in artifacts:
+        name = artifact.path.name
+        lowered = name.casefold()
+        # The full path and the basename can both carry a credential-shaped
+        # token (e.g. a temp directory named after an API key). Never send
+        # such a path to Telegram, even when the owner named the file.
+        if contains_secret(str(artifact.path)) or contains_secret(name):
+            continue
+        explicit = lowered in prompt_folded or artifact.path.as_posix().casefold() in prompt_folded
+        if explicit:
+            delivered.append(artifact)
+            continue
+        parts = tuple(part.casefold() for part in artifact.path.parts)
+        if (
+            lowered.startswith(".")
+            or lowered in _INTERNAL_BASENAMES
+            or lowered in _SECRET_BASENAMES
+            or artifact.path.suffix.casefold() in _TEMP_SUFFIXES
+            or artifact.path.suffix.casefold() in _SECRET_SUFFIXES
+            or "__pycache__" in parts
+            or ".pytest_cache" in parts
+            or lowered.endswith("~")
+        ):
+            continue
+        if artifact.path.suffix.casefold() == ".json" and artifact.path.stem.casefold().endswith(
+            "_spec"
+        ):
+            if "json" not in prompt_folded:
+                continue
+        if artifact.path.suffix.casefold() in _HELPER_SCRIPT_SUFFIXES:
+            stem = artifact.path.stem.casefold()
+            if stem.startswith(_HELPER_SCRIPT_PREFIXES):
+                continue
+            if not code_requested and artifact.path.suffix.casefold() == ".py":
+                continue
+        delivered.append(artifact)
+    # Do not fall back to the original unfiltered list: that would re-introduce
+    # helper scripts or a secret-shaped path when every item was filtered.
+    return delivered
+
+
+def _safe_delivery_text(text: str, fallback: str) -> str:
+    """Never echo a credential-shaped model summary into Telegram."""
+    return fallback if contains_secret(text) else text
+
+
+def _partial_delivery_artifacts(
+    artifacts: list[ManifestArtifact], prompt: str, *, declared_partial: bool
+) -> list[ManifestArtifact]:
+    """Keep only non-empty, user-facing files from an incomplete task.
+
+    A runner that explicitly declares ``partial=True`` may send any non-empty
+    user-facing artifact. Without that declaration, only report/document formats
+    are eligible, so a failed scraping run cannot pass off stray HTML or a helper
+    script as the requested deliverable.
+    """
+    nonempty = [artifact for artifact in artifacts if artifact.size > 0]
+    delivered = _telegram_delivery_artifacts(nonempty, prompt)
+    if declared_partial:
+        return delivered
+    return [
+        artifact
+        for artifact in delivered
+        if artifact.path.suffix.casefold() in _PARTIAL_DOCUMENT_SUFFIXES
+    ]
 
 
 @dataclass(frozen=True)
@@ -84,6 +254,10 @@ class AgentTaskConfig:
     results_dir: Path
     timeout_seconds: float = TASK_TIMEOUT_SECONDS
     ledger: Path | None = None
+    network: str = "bridge"
+    bridge_url: str = TASK_DEFAULT_BRIDGE_URL
+    research_proxy: str = ""
+    skills_dir: Path | None = None
 
     @property
     def enabled(self) -> bool:
@@ -94,6 +268,9 @@ class AgentTaskConfig:
             and self.token_file.is_absolute()
             and self.token_file.is_file()
             and (self.ledger is None or (self.ledger.is_absolute() and self.ledger.is_file()))
+            and _valid_worker_configuration(
+                self.network, self.bridge_url, self.research_proxy, self.skills_dir
+            )
         )
 
     @classmethod
@@ -139,9 +316,62 @@ class AgentTaskConfig:
             ):
                 ledger = candidate.resolve()
                 ledger_valid = True
-        if not token_valid or not ledger_valid:
+        network = configured("SAHAYAK_TASK_NETWORK", "bridge")
+        bridge_url = configured("SAHAYAK_TASK_BRIDGE_URL", TASK_DEFAULT_BRIDGE_URL).rstrip("/")
+        if bridge_url and not bridge_url.endswith("/v1"):
+            bridge_url += "/v1"
+        research_proxy = configured("SAHAYAK_TASK_RESEARCH_PROXY")
+        raw_skills = configured("SAHAYAK_TASK_SKILLS_DIR")
+        skills_dir: Path | None = None
+        skills_valid = True
+        if raw_skills:
+            candidate = Path(raw_skills).expanduser()
+            if candidate.is_absolute() and candidate.is_dir() and not candidate.is_symlink():
+                skills_dir = candidate.resolve()
+            else:
+                skills_valid = False
+        if not token_valid or not ledger_valid or not skills_valid:
             runner = None
-        return cls(runner=runner, token_file=token_file, results_dir=results_dir, ledger=ledger)
+        config = cls(
+            runner=runner,
+            token_file=token_file,
+            results_dir=results_dir,
+            ledger=ledger,
+            network=network,
+            bridge_url=bridge_url,
+            research_proxy=research_proxy,
+            skills_dir=skills_dir,
+        )
+        if not _valid_worker_configuration(network, bridge_url, research_proxy, skills_dir):
+            return cls(
+                runner=None,
+                token_file=token_file,
+                results_dir=results_dir,
+                ledger=ledger,
+                network=network,
+                bridge_url=bridge_url,
+                research_proxy=research_proxy,
+                skills_dir=skills_dir,
+            )
+        return config
+
+
+def _valid_worker_configuration(
+    network: str, bridge_url: str, research_proxy: str, skills_dir: Path | None
+) -> bool:
+    """Validate the actual runner boundary, not merely the presence of env values."""
+    skills_valid = skills_dir is None or (
+        skills_dir.is_absolute() and skills_dir.is_dir() and not skills_dir.is_symlink()
+    )
+    if network == "bridge":
+        return bool(bridge_url) and not research_proxy and skills_valid
+    return (
+        network == TASK_INTERNAL_NETWORK
+        and bridge_url == TASK_INTERNAL_BRIDGE_URL
+        and research_proxy == TASK_INTERNAL_RESEARCH_PROXY
+        and skills_dir is not None
+        and skills_valid
+    )
 
 
 def _absolute(path: Path) -> Path:
@@ -184,8 +414,19 @@ def _task_done(task: asyncio.Task[None]) -> None:
         log.error("agent_task.background_failed", error=type(exc).__name__)
 
 
+_TASK_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+async def _task_ack_exists(deps: Deps, slug: str) -> bool:
+    async with deps.session_factory() as session:
+        row = await session.scalar(
+            select(Outbox.id).where(Outbox.dedupe_key == f"agent-task:{slug}:ack")
+        )
+    return row is not None
+
+
 async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
-    """Run one owner task and enqueue its acknowledgment, summary, and documents."""
+    """Run one owner task with per-slug serialization and durable duplicate suppression."""
 
     config = AgentTaskConfig.from_env(deps.settings)
     if not config.enabled:
@@ -193,14 +434,603 @@ async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
         return
     slug = _task_slug(chat_id, user_text)
     try:
+        _CONTROL_REGISTRY.register(
+            slug,
+            chat_id,
+            handle=asyncio.current_task(),
+            goal=user_text,
+        )
+    except task_control.ConcurrencyLimitError:
+        await _enqueue_payloads(
+            deps,
+            chat_id,
+            [({"text": _BUSY_REPLY}, f"agent-task:{slug}:busy")],
+        )
+        log.info("agent_task.concurrency_limited", task_slug=slug)
+        return
+    except task_control.DuplicateTaskError:
+        log.info("agent_task.duplicate_ignored", task_slug=slug)
+        return
+    final_status = "failed"
+    try:
+        lock = _TASK_LOCKS.setdefault(slug, asyncio.Lock())
+        async with lock:
+            if await _task_ack_exists(deps, slug):
+                log.info("agent_task.duplicate_ignored", task_slug=slug)
+                final_status = "completed"
+                return
+            await _run_agent_task_locked(deps, chat_id, user_text, config, slug)
+        snapshot = await task_records.snapshot(deps, slug, chat_id)
+        if snapshot is not None and snapshot.status == "succeeded":
+            final_status = "completed"
+        elif snapshot is not None and snapshot.status == "cancelled":
+            final_status = "cancelled"
+    except asyncio.CancelledError:
+        final_status = "cancelled"
+        raise
+    finally:
+        _CONTROL_REGISTRY.unregister(slug, chat_id, final_status=final_status)
+
+
+def active_agent_tasks(chat_id: str) -> tuple[task_control.TaskControlSnapshot, ...]:
+    """Owner-scoped snapshots of currently active tasks."""
+    return _CONTROL_REGISTRY.snapshot_all(chat_id)
+
+
+async def agent_task_status(
+    deps: Deps, chat_id: str, slug: str
+) -> task_control.TaskControlSnapshot | task_records.TaskSnapshot | None:
+    """Return the live control snapshot, or the durable record after completion."""
+    live = _CONTROL_REGISTRY.snapshot(slug, chat_id)
+    if live is not None:
+        return live
+    return await task_records.snapshot(deps, slug, chat_id)
+
+
+async def cancel_agent_task(deps: Deps, chat_id: str, slug: str) -> bool:
+    """Request cancellation and interrupt a running asyncio task if present."""
+    if not _CONTROL_REGISTRY.request_cancel(slug, chat_id):
+        return False
+    await task_records.safe(
+        "cancel_requested",
+        task_records.request_cancel(deps, slug, chat_id),
+    )
+    config = AgentTaskConfig.from_env(deps.settings)
+    if _remote_worker_expected(config):
+        sandbox_id = await _wait_for_sandbox_control(config, slug, timeout=5.0)
+        if sandbox_id is not None and not await _run_railway_control("destroy", sandbox_id):
+            log.warning("agent_task.remote_cancel_failed", task_slug=slug)
+    handle = _CONTROL_REGISTRY.get_handle(slug, chat_id)
+    if isinstance(handle, asyncio.Task) and not handle.done():
+        handle.cancel()
+    return True
+
+
+def _windows_process_order(pid: int) -> list[int]:
+    """Return the process tree deepest-first using the Windows toolhelp API."""
+    import ctypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_ulong),
+            ("cntUsage", ctypes.c_ulong),
+            ("th32ProcessID", ctypes.c_ulong),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.c_ulong),
+            ("cntThreads", ctypes.c_ulong),
+            ("th32ParentProcessID", ctypes.c_ulong),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_ulong),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    invalid = ctypes.c_void_p(-1).value
+    if snapshot in (None, invalid):
+        return [pid]
+    children: dict[int, list[int]] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            return [pid]
+        while True:
+            children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snapshot))
+
+    order: list[int] = []
+
+    def visit(current: int) -> None:
+        for child in children.get(current, ()):
+            visit(child)
+        order.append(current)
+
+    visit(pid)
+    return order
+
+
+def _windows_set_suspended(pid: int, suspend: bool) -> bool:
+    import ctypes
+
+    ntdll = ctypes.WinDLL("ntdll")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+    if not handle:
+        return False
+    try:
+        fn = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess
+        return int(fn(handle)) == 0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _suspend_process_tree(process: asyncio.subprocess.Process) -> tuple[int, ...]:
+    """Suspend the runner and all descendants; return the affected pids."""
+    if os.name == "nt":
+        order = _windows_process_order(process.pid)
+        suspended = tuple(pid for pid in order if _windows_set_suspended(pid, True))
+        if len(suspended) != len(order):
+            for pid in reversed(suspended):
+                _windows_set_suspended(pid, False)
+            return ()
+        return suspended
+    killpg = getattr(os, "killpg", None)
+    sigstop = getattr(signal, "SIGSTOP", None)
+    if killpg is None or sigstop is None:
+        return ()
+    try:
+        killpg(process.pid, sigstop)
+        return (process.pid,)
+    except OSError:
+        return ()
+
+
+def _resume_process_tree(pids: tuple[int, ...]) -> None:
+    if os.name == "nt":
+        # Resume the launcher/root first so it cannot observe suspended children.
+        for pid in reversed(pids):
+            _windows_set_suspended(pid, False)
+        return
+    sigcont = getattr(signal, "SIGCONT", None)
+    killpg = getattr(os, "killpg", None)
+    if sigcont is None or killpg is None:
+        return
+    for pid in pids:
+        try:
+            killpg(pid, sigcont)
+        except OSError:
+            continue
+
+
+def _sandbox_control_path(config: AgentTaskConfig, slug: str) -> Path:
+    return config.results_dir / slug / ".sandbox-control.json"
+
+
+def _remote_worker_expected(config: AgentTaskConfig) -> bool:
+    return config.runner is not None and "railway_sandbox_task_runner" in config.runner.name
+
+
+def _read_sandbox_id(path: Path) -> str | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = payload.get("sandbox_id") if isinstance(payload, dict) else None
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        return value
+    return None
+
+
+async def _run_railway_control(action: str, sandbox_id: str) -> bool:
+    """Pause/resume containers or destroy the remote Sandbox itself."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sandbox_id):
+        return False
+    executable = os.environ.get("RAILWAY_CLI", "railway")
+    scope: list[str] = []
+    project = (
+        os.environ.get("SAHAYAK_RAILWAY_PROJECT_ID") or os.environ.get("RAILWAY_PROJECT_ID") or ""
+    ).strip()
+    environment = (
+        os.environ.get("SAHAYAK_RAILWAY_ENVIRONMENT_ID")
+        or os.environ.get("RAILWAY_ENVIRONMENT_ID")
+        or ""
+    ).strip()
+    if project:
+        scope.extend(("--project", project))
+    if environment:
+        scope.extend(("--environment", environment))
+    if action == "destroy":
+        argv = [executable, "sandbox", "destroy", "--id", sandbox_id, *scope]
+    else:
+        verb = "pause" if action == "pause" else "unpause"
+        argv = [
+            executable,
+            "sandbox",
+            "exec",
+            "--id",
+            sandbox_id,
+            *scope,
+            "--timeout",
+            "30",
+            "--",
+            "sh",
+            "-c",
+            f"docker {verb} $(docker ps -q)",
+        ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(process.wait(), timeout=45.0)
+        return process.returncode == 0
+    except (OSError, TimeoutError):
+        return False
+
+
+async def _wait_for_sandbox_control(
+    # Wall-clock budget for polling, not an awaitable timeout (ruff ASYNC109).
+    config: AgentTaskConfig,
+    slug: str,
+    timeout: float = 30.0,  # noqa: ASYNC109
+) -> str | None:
+    path = _sandbox_control_path(config, slug)
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        sandbox_id = await asyncio.to_thread(_read_sandbox_id, path)
+        if sandbox_id:
+            return sandbox_id
+        await asyncio.sleep(0.2)
+    return None
+
+
+async def pause_agent_task(deps: Deps, chat_id: str, slug: str) -> bool:
+    """Pause a live task by suspending its actual runner process tree."""
+    live = _CONTROL_REGISTRY.snapshot(slug, chat_id)
+    if live is None:
+        return False
+    if live.status in {"paused", "pausing"}:
+        return True
+    if not _CONTROL_REGISTRY.request_pause(slug, chat_id):
+        return False
+    process: asyncio.subprocess.Process | None = None
+    for _ in range(30):
+        process = _RUNNING_PROCESSES.get(slug)
+        if process is not None and process.returncode is None:
+            break
+        await asyncio.sleep(0.1)
+    if process is None or process.returncode is not None:
+        _CONTROL_REGISTRY.request_resume(slug, chat_id)
+        return False
+    suspended = _suspend_process_tree(process)
+    if not suspended:
+        _CONTROL_REGISTRY.request_resume(slug, chat_id)
+        return False
+    _PAUSED_TASKS.add(slug)
+    _PAUSED_PIDS[slug] = suspended
+    config = AgentTaskConfig.from_env(deps.settings)
+    if _remote_worker_expected(config):
+        sandbox_id = await _wait_for_sandbox_control(config, slug, timeout=20.0)
+        if sandbox_id is None or not await _run_railway_control("pause", sandbox_id):
+            _resume_process_tree(suspended)
+            _PAUSED_TASKS.discard(slug)
+            _PAUSED_PIDS.pop(slug, None)
+            _CONTROL_REGISTRY.request_resume(slug, chat_id)
+            log.warning("agent_task.remote_pause_failed", task_slug=slug)
+            return False
+    if not _CONTROL_REGISTRY.acknowledge_pause(slug, chat_id):
+        _resume_process_tree(suspended)
+        _PAUSED_TASKS.discard(slug)
+        _PAUSED_PIDS.pop(slug, None)
+        return False
+    await task_records.safe(
+        "pause",
+        task_records.set_pause_state(deps, slug, paused=True),
+    )
+    log.info("agent_task.paused", task_slug=slug, processes=len(suspended))
+    return True
+
+
+async def resume_agent_task(deps: Deps, chat_id: str, slug: str) -> ResumeResult:
+    """Resume a suspended task, or rebuild a new task from a saved checkpoint."""
+    live = _CONTROL_REGISTRY.snapshot(slug, chat_id)
+    if live is not None:
+        if live.status not in {"paused", "pausing"}:
+            return ResumeResult("already_running", slug)
+        config = AgentTaskConfig.from_env(deps.settings)
+        if _remote_worker_expected(config):
+            sandbox_id = await _wait_for_sandbox_control(config, slug, timeout=10.0)
+            if sandbox_id is None or not await _run_railway_control("resume", sandbox_id):
+                log.warning("agent_task.remote_resume_failed", task_slug=slug)
+                return ResumeResult("not_resumable", slug, "remote Sandbox did not resume")
+        pids = _PAUSED_PIDS.pop(slug, None)
+        if pids:
+            _resume_process_tree(pids)
+        _PAUSED_TASKS.discard(slug)
+        if not _CONTROL_REGISTRY.request_resume(slug, chat_id):
+            return ResumeResult("not_resumable", slug, "task is cancelling")
+        await task_records.safe(
+            "resume",
+            task_records.set_pause_state(deps, slug, paused=False),
+        )
+        log.info("agent_task.resumed", task_slug=slug)
+        return ResumeResult("resumed", slug)
+
+    snapshot = await task_records.snapshot(deps, slug, chat_id)
+    if snapshot is None:
+        return ResumeResult("not_found", slug)
+    return await _resume_from_checkpoint(deps, chat_id, snapshot)
+
+
+async def _resume_from_checkpoint(
+    deps: Deps, chat_id: str, snapshot: task_records.TaskSnapshot
+) -> ResumeResult:
+    if snapshot.cancel_requested or snapshot.status == "cancelled":
+        return ResumeResult("not_resumable", snapshot.task_id, "task was cancelled")
+    if snapshot.status == "running":
+        # The process is gone (no live handle); the restart left a stale record.
+        await task_recovery.mark_interrupted(deps, snapshot.task_id)
+        refreshed = await task_records.snapshot(deps, snapshot.task_id, chat_id)
+        if refreshed is None:
+            return ResumeResult("not_found", snapshot.task_id)
+        snapshot = refreshed
+    if snapshot.status != "failed":
+        return ResumeResult("not_resumable", snapshot.task_id, f"status is {snapshot.status}")
+    if "interrupted" not in (snapshot.error or "").lower():
+        return ResumeResult(
+            "not_resumable", snapshot.task_id, "task did not stop at an interrupted checkpoint"
+        )
+    has_checkpoint = bool(snapshot.checkpoint)
+    has_work = any(text.strip() for text in snapshot.progress) or any(
+        artifact.get("verified") is True for artifact in snapshot.artifacts
+    )
+    if not has_work and not has_checkpoint:
+        return ResumeResult(
+            "not_resumable", snapshot.task_id, "no checkpoint or verified work to reuse"
+        )
+    existing = _RESUME_INFLIGHT.get(snapshot.task_id)
+    if existing:
+        return ResumeResult("scheduled", existing)
+    config = AgentTaskConfig.from_env(deps.settings)
+    if not config.enabled:
+        return ResumeResult("disabled", snapshot.task_id, "agent task runtime is disabled")
+    new_slug = _resume_slug(chat_id, snapshot.task_id)
+    seed_dir, inherited, checkpoint_path = await asyncio.to_thread(
+        _stage_resume_seed, config.results_dir, new_slug, snapshot
+    )
+    prompt = task_recovery.build_resume_prompt(
+        snapshot,
+        artifacts=inherited,
+        checkpoint_path=checkpoint_path,
+    )
+    background = asyncio.create_task(
+        run_resumed_agent_task(
+            deps,
+            chat_id,
+            snapshot,
+            new_slug=new_slug,
+            seed_dir=seed_dir,
+            prompt=prompt,
+            inherited_artifacts=inherited,
+        ),
+        name=f"sahayak-resume-{new_slug}",
+    )
+    _BACKGROUND_TASKS.add(background)
+    _RESUME_INFLIGHT[snapshot.task_id] = new_slug
+    background.add_done_callback(_task_done)
+
+    def _clear(_task: asyncio.Task[None], source_id: str = snapshot.task_id) -> None:
+        _RESUME_INFLIGHT.pop(source_id, None)
+
+    background.add_done_callback(_clear)
+    log.info("agent_task.resume_scheduled", source=snapshot.task_id, task_slug=new_slug)
+    return ResumeResult("scheduled", new_slug)
+
+
+def _resume_slug(chat_id: str, source_task_id: str) -> str:
+    digest = hashlib.sha256(
+        f"{chat_id}\0resume\0{source_task_id}\0{time.time_ns()}".encode()
+    ).hexdigest()[:16]
+    return f"task-{digest}"
+
+
+def _within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve(strict=True).relative_to(root.resolve(strict=True))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _seed_name(name: str, used: set[str], index: int) -> str:
+    candidate = str(Path(name)).lstrip("/")
+    if not candidate or ".." in Path(candidate).parts:
+        candidate = f"artifact-{index}"
+    if candidate in used:
+        path = Path(candidate)
+        candidate = str(path.with_name(f"{path.stem}-{index}{path.suffix}"))
+    used.add(candidate)
+    return candidate
+
+
+def _stage_resume_seed(
+    results_dir: Path, new_slug: str, snapshot: task_records.TaskSnapshot
+) -> tuple[Path, list[dict[str, Any]], str | None]:
+    """Copy only verified artifacts/checkpoint into a fresh seed workspace."""
+    root = results_dir.resolve()
+    task_dir = results_dir / new_slug
+    seed = task_dir / "seed"
+    seed.mkdir(parents=True, exist_ok=True)
+    used: set[str] = set()
+    inherited: list[dict[str, Any]] = []
+    for index, artifact in enumerate(snapshot.artifacts, 1):
+        if artifact.get("verified") is not True:
+            continue
+        raw = str(artifact.get("path") or "").strip()
+        if not raw:
+            continue
+        source = Path(raw)
+        if not source.is_file() or not _within(source, root):
+            continue
+        task_root = root / snapshot.task_id
+        try:
+            relative = source.resolve().relative_to(task_root.resolve())
+        except ValueError:
+            relative = Path(source.name)
+        name = _seed_name(relative.as_posix(), used, index)
+        target = seed / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        digest = _sha256_file(target)
+        if artifact.get("sha256") and digest != artifact.get("sha256"):
+            target.unlink(missing_ok=True)
+            continue
+        inherited.append(
+            {
+                "path": f"/workspace/{name}",
+                "size": target.stat().st_size,
+                "sha256": digest,
+                "verified": True,
+            }
+        )
+    checkpoint_path: str | None = None
+    if snapshot.checkpoint:
+        source = Path(snapshot.checkpoint)
+        if source.is_file() and _within(source, root):
+            name = _seed_name(f"checkpoint-{source.name}", used, 999)
+            target = seed / name
+            shutil.copy2(source, target)
+            checkpoint_path = f"/workspace/{name}"
+        elif source.is_dir() and _within(source, root):
+            target = seed / "checkpoint"
+            shutil.copytree(source, target, dirs_exist_ok=True)
+            checkpoint_path = "/workspace/checkpoint"
+    return seed, inherited, checkpoint_path
+
+
+async def run_resumed_agent_task(
+    deps: Deps,
+    chat_id: str,
+    source: task_records.TaskSnapshot,
+    *,
+    new_slug: str,
+    seed_dir: Path,
+    prompt: str,
+    inherited_artifacts: list[dict[str, Any]],
+) -> None:
+    """Run a checkpoint-resumed task with the same delivery/approval boundaries."""
+    config = AgentTaskConfig.from_env(deps.settings)
+    if not config.enabled:
+        return
+    try:
+        _CONTROL_REGISTRY.register(
+            new_slug,
+            chat_id,
+            handle=asyncio.current_task(),
+            goal=source.goal,
+        )
+    except task_control.ConcurrencyLimitError:
+        await _enqueue_payloads(
+            deps,
+            chat_id,
+            [({"text": _BUSY_REPLY}, f"agent-task:{new_slug}:busy")],
+        )
+        return
+    except task_control.DuplicateTaskError:
+        return
+    final_status = "failed"
+    try:
+        lock = _TASK_LOCKS.setdefault(new_slug, asyncio.Lock())
+        async with lock:
+            await _run_agent_task_locked(
+                deps,
+                chat_id,
+                source.goal,
+                config,
+                new_slug,
+                prompt=prompt,
+                resume_from=source,
+                seed_dir=seed_dir,
+                inherited_artifacts=inherited_artifacts,
+            )
+        snapshot = await task_records.snapshot(deps, new_slug, chat_id)
+        if snapshot is not None and snapshot.status == "succeeded":
+            final_status = "completed"
+        elif snapshot is not None and snapshot.status == "cancelled":
+            final_status = "cancelled"
+    except asyncio.CancelledError:
+        final_status = "cancelled"
+        raise
+    finally:
+        _CONTROL_REGISTRY.unregister(new_slug, chat_id, final_status=final_status)
+
+
+async def _run_agent_task_locked(
+    deps: Deps,
+    chat_id: str,
+    user_text: str,
+    config: AgentTaskConfig,
+    slug: str,
+    *,
+    prompt: str | None = None,
+    resume_from: task_records.TaskSnapshot | None = None,
+    seed_dir: Path | None = None,
+    inherited_artifacts: list[dict[str, Any]] | None = None,
+) -> None:
+    goal = resume_from.goal if resume_from is not None else user_text
+    ack = RESUME_ACK if resume_from is not None else TASK_ACK
+    try:
         # This is deliberately the first durable action. The handler returns the
         # same text synchronously but skips its own outbox insertion for this type.
         await _enqueue_payloads(
             deps,
             chat_id,
-            [({"text": TASK_ACK}, f"agent-task:{slug}:ack")],
+            [({"text": ack}, f"agent-task:{slug}:ack")],
         )
-        await _run_subprocess(config, slug, user_text)
+        await task_records.safe(
+            "create",
+            task_records.create_or_touch(deps, slug, chat_id, goal),
+        )
+        if resume_from is not None:
+            await task_records.safe(
+                "seed_resume",
+                task_records.seed_resumed_state(
+                    deps,
+                    slug,
+                    resume_from,
+                    artifacts=inherited_artifacts or (),
+                    checkpoint=(Path(resume_from.checkpoint) if resume_from.checkpoint else None),
+                ),
+            )
+        progress_task = asyncio.create_task(
+            _send_progress_updates(deps, chat_id, slug, config.timeout_seconds)
+        )
+        try:
+            await _run_subprocess(
+                config,
+                slug,
+                prompt or user_text,
+                chat_id=chat_id,
+                seed_dir=seed_dir,
+            )
+        finally:
+            progress_task.cancel()
+            try:
+                await progress_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                # Progress is non-gating: a durable-outbox failure during a
+                # progress tick must never turn a successful Hermes task into
+                # a false failure notice.
+                log.warning("agent_task.progress_failed", task_slug=slug)
         manifest_path = config.results_dir / slug / "manifest.json"
         try:
             manifest = await asyncio.to_thread(_read_manifest, manifest_path)
@@ -210,18 +1040,69 @@ async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
                 task_slug=slug,
                 error=type(exc).__name__,
             )
+            await task_records.safe(
+                "failed_manifest",
+                task_records.mark_failed(deps, slug, "manifest_unavailable"),
+            )
             await _enqueue_failure(deps, chat_id, slug, _MANIFEST_REPLY)
             return
         if not manifest.ok:
+            partial_artifacts = _partial_delivery_artifacts(
+                manifest.artifacts,
+                user_text,
+                declared_partial=manifest.partial or manifest.status == "partial",
+            )
+            if partial_artifacts:
+                await task_records.safe(
+                    "partial",
+                    task_records.mark_partial(
+                        deps,
+                        slug,
+                        partial_artifacts,
+                        "Hermes returned a non-complete manifest with verified artifacts",
+                    ),
+                )
+                await _enqueue_partial(deps, chat_id, slug, partial_artifacts)
+                log.info(
+                    "agent_task.partial_delivered",
+                    task_slug=slug,
+                    artifacts=len(partial_artifacts),
+                )
+                return
             log.warning("agent_task.manifest_not_ok", task_slug=slug)
+            await task_records.safe(
+                "failed_manifest",
+                task_records.mark_failed(deps, slug, "manifest_not_ok"),
+            )
             await _enqueue_failure(deps, chat_id, slug, _FAILURE_REPLY)
             return
 
-        summary = manifest.summary.strip() or "কাজটি সম্পন্ন হয়েছে।"
+        summary = _safe_delivery_text(
+            manifest.summary.strip() or "কাজটি সম্পন্ন হয়েছে।",
+            "কাজটি সম্পন্ন হয়েছে।",
+        )
+        # Optional autonomous website publishing is strictly non-gating: when
+        # disabled it performs no site reads/network and leaves behavior intact.
+        try:
+            published = await website_publishing.publish_task_site(
+                task_dir=config.results_dir / slug,
+                artifacts=manifest.artifacts,
+                task_slug=slug,
+            )
+        except Exception as exc:
+            log.warning(
+                "agent_task.beacon_publish_failed",
+                task_slug=slug,
+                **beacon_safe_log_fields(exc),
+            )
+            published = None
+        if published is not None:
+            summary = f"{summary}\n\nলাইভ ওয়েবসাইট: {published.url}"
         entries: list[tuple[dict[str, Any], str]] = [
             ({"text": summary}, f"agent-task:{slug}:summary")
         ]
-        for index, artifact in enumerate(manifest.artifacts):
+        delivery_artifacts = _telegram_delivery_artifacts(manifest.artifacts, user_text)
+        for index, artifact in enumerate(delivery_artifacts):
             caption = f"আপনার তৈরি ফাইল: {artifact.path.name[:120]}"
             entries.append(
                 (
@@ -230,28 +1111,198 @@ async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
                 )
             )
         await _enqueue_payloads(deps, chat_id, entries)
-        log.info("agent_task.completed", task_slug=slug, artifacts=len(manifest.artifacts))
+        await task_records.safe(
+            "succeeded",
+            task_records.mark_succeeded(deps, slug, summary, delivery_artifacts),
+        )
+        # Archival is deliberately non-gating: the accepted local files and
+        # durable Telegram outbox remain authoritative if optional R2 fails.
+        try:
+            await persist_task_artifacts(
+                config.results_dir / slug,
+                config=config_from_settings(deps.settings),
+            )
+        except CloudArtifactError as exc:
+            log.warning(
+                "agent_task.r2_archive_failed",
+                task_slug=slug,
+                **safe_log_fields(exc),
+            )
+        except Exception as exc:
+            log.warning(
+                "agent_task.r2_archive_failed",
+                task_slug=slug,
+                error_code="unexpected_error",
+                error_type=type(exc).__name__,
+            )
+        log.info(
+            "agent_task.completed",
+            task_slug=slug,
+            artifacts=len(delivery_artifacts),
+            internal_files_excluded=max(0, len(manifest.artifacts) - len(delivery_artifacts)),
+        )
     except AgentTaskTimeout:
         log.warning("agent_task.timeout", task_slug=slug)
+        await task_records.safe(
+            "timeout",
+            task_records.mark_failed(deps, slug, "timeout"),
+        )
         await _enqueue_failure(deps, chat_id, slug, _TIMEOUT_REPLY)
     except asyncio.CancelledError:
+        await task_records.safe(
+            "cancelled",
+            task_records.mark_cancelled(deps, slug),
+        )
         raise
     except Exception as exc:
         # Subprocess stdout/stderr may contain sensitive material and is never logged.
         log.warning("agent_task.failed", task_slug=slug, error=type(exc).__name__)
+        await task_records.safe(
+            "failed",
+            task_records.mark_failed(deps, slug, f"agent_task_error:{type(exc).__name__}"),
+        )
         await _enqueue_failure(deps, chat_id, slug, _FAILURE_REPLY)
 
 
-async def _run_subprocess(config: AgentTaskConfig, slug: str, user_text: str) -> None:
-    """Invoke the py launcher with bounded runtime and no inherited standard input."""
+async def _send_progress_updates(
+    deps: Deps, chat_id: str, slug: str, timeout_seconds: float
+) -> None:
+    """Durable bounded progress notices while a long Hermes task is running."""
+    timeout = max(0.0, float(timeout_seconds or 0.0))
+    interval = 60.0 if timeout >= 180 else max(5.0, timeout / 3)
+    elapsed = 0.0
+    sequence = 0
+    while True:
+        await asyncio.sleep(interval)
+        elapsed += interval
+        sequence += 1
+        if slug in _PAUSED_TASKS:
+            # A suspended runner is not making progress; do not send a false tick.
+            continue
+        text = f"কাজটি এখনো চলছে… {elapsed:.0f} সেকেন্ড অতিবাহিত। শেষ হলে ফলাফল বা ফাইল পাঠাব।"
+        await _enqueue_payloads(
+            deps,
+            chat_id,
+            [({"text": text}, f"agent-task:{slug}:progress:{sequence}")],
+        )
+        await task_records.safe(
+            "progress",
+            task_records.append_progress(deps, slug, text),
+        )
+        if timeout >= 240:
+            interval = max(interval, 120.0)
+
+
+_RUNNER_ENV_EXACT_BLOCKLIST = frozenset(
+    {
+        "SAHAYAK_BRIDGE_TOKEN",
+        "MASTER_ENCRYPTION_KEY",
+        "JWT_SECRET",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+    }
+)
+_RUNNER_ENV_PREFIX_BLOCKLIST = (
+    "TOKEN_HARBOR_",
+    "LLM_CLOUD_",
+    "OPENAI_",
+    "GEMINI_",
+    "OPENROUTER_",
+    "ANTHROPIC_",
+    "SAHAYAK_R2_",
+)
+_RUNNER_ENV_SUFFIX_BLOCKLIST = (
+    "_API_KEY",
+    "_SECRET",
+    "_SECRET_KEY",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASSWD",
+)
+
+
+def _runner_environment() -> dict[str, str]:
+    """Host process env minus upstream/provider credentials.
+
+    The Sahayak Lite process may hold ``LLM_CLOUD_API_KEY`` for normal chat, but
+    the Hermes acceptance runner (and therefore the worker boundary) must only
+    receive the scoped bridge token file path — never an upstream provider key.
+    """
+    clean: dict[str, str] = {}
+    for name, value in os.environ.items():
+        upper = name.upper()
+        # The trusted local Sandbox runner uses the Railway CLI, which requires
+        # project authentication. These tokens stay in the main container; they
+        # are stripped from the Railway CLI Sandbox bootstrap env by
+        # core.hermes_runtime.railway_sandbox.sanitized_cli_env and never enter
+        # the worker container.
+        if upper in {"RAILWAY_TOKEN", "RAILWAY_API_TOKEN"}:
+            clean[name] = value
+            continue
+        if upper in _RUNNER_ENV_EXACT_BLOCKLIST:
+            continue
+        if upper.startswith(_RUNNER_ENV_PREFIX_BLOCKLIST):
+            continue
+        if upper.endswith(_RUNNER_ENV_SUFFIX_BLOCKLIST):
+            continue
+        clean[name] = value
+    return clean
+
+
+async def _communicate_with_pause(
+    # Wall-clock budget for the runner wait, not an awaitable timeout (ASYNC109).
+    process: asyncio.subprocess.Process,
+    slug: str,
+    timeout: float,  # noqa: ASYNC109
+) -> None:
+    """Wait for the runner, extending the deadline by time spent paused."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    communicate = asyncio.create_task(process.communicate())
+    paused_since: float | None = None
+    try:
+        while True:
+            now = loop.time()
+            paused = slug in _PAUSED_TASKS
+            if paused:
+                paused_since = now if paused_since is None else paused_since
+                await asyncio.sleep(0.2)
+                continue
+            if paused_since is not None:
+                deadline += now - paused_since
+                paused_since = None
+            remaining = deadline - now
+            if remaining <= 0:
+                raise TimeoutError
+            done, _ = await asyncio.wait({communicate}, timeout=min(0.5, max(0.05, remaining)))
+            if communicate in done:
+                communicate.result()
+                return
+    finally:
+        if not communicate.done():
+            communicate.cancel()
+            with suppress(asyncio.CancelledError):
+                await communicate
+
+
+async def _run_subprocess(
+    config: AgentTaskConfig,
+    slug: str,
+    user_text: str,
+    *,
+    chat_id: str = "",
+    seed_dir: Path | None = None,
+) -> None:
+    """Invoke the platform Python launcher with bounded runtime and no inherited input."""
 
     if not config.enabled:
         raise AgentTaskError("agent task configuration is unavailable")
     assert config.runner is not None  # narrowed by config.enabled
+    task_prompt = user_text if TASK_RUNTIME_GUARD in user_text else user_text + TASK_RUNTIME_GUARD
     args = [
         str(config.runner),
         "--custom-prompt",
-        user_text,
+        task_prompt,
         "--task-slug",
         slug,
         "--results-dir",
@@ -265,8 +1316,22 @@ async def _run_subprocess(config: AgentTaskConfig, slug: str, user_text: str) ->
     ]
     if config.ledger is not None:
         args.extend(("--ledger", str(config.ledger)))
+    if config.network != "bridge" or config.bridge_url != TASK_DEFAULT_BRIDGE_URL:
+        args.extend(("--network", config.network, "--bridge-url", config.bridge_url))
+    if config.research_proxy:
+        args.extend(("--research-proxy", config.research_proxy))
+    if config.skills_dir is not None:
+        args.extend(("--skills-dir", str(config.skills_dir)))
+    if seed_dir is not None:
+        args.extend(("--seed-dir", str(seed_dir)))
+    control_path = _sandbox_control_path(config, slug)
+    control_path.parent.mkdir(parents=True, exist_ok=True)
+    control_path.unlink(missing_ok=True)
+    runner_env = _runner_environment()
+    runner_env["SAHAYAK_TASK_CONTROL_FILE"] = str(control_path)
     options: dict[str, Any] = {
         "cwd": str(config.runner.parent),
+        "env": runner_env,
         "stdin": subprocess.DEVNULL,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
@@ -275,11 +1340,17 @@ async def _run_subprocess(config: AgentTaskConfig, slug: str, user_text: str) ->
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
-    process = await asyncio.create_subprocess_exec("py", *args, **options)
+    launcher = "py" if os.name == "nt" else sys.executable
+    process = await asyncio.create_subprocess_exec(launcher, *args, **options)
+    _RUNNING_PROCESSES[slug] = process
     try:
         # Output is intentionally discarded, not logged: the runner owns its own
         # diagnostics and could otherwise expose sensitive provider responses.
-        await asyncio.wait_for(process.communicate(), timeout=config.timeout_seconds)
+        # Allow the runner to finish bounded archive extraction / cleanup after
+        # the worker's own deadline; keep the grace proportional for tiny task
+        # timeouts (and tests).
+        cleanup_grace = min(180.0, config.timeout_seconds * 0.25)
+        await _communicate_with_pause(process, slug, config.timeout_seconds + cleanup_grace)
     except TimeoutError as exc:
         await _kill_process_tree(process)
         raise AgentTaskTimeout("acceptance runner timed out") from exc
@@ -289,12 +1360,30 @@ async def _run_subprocess(config: AgentTaskConfig, slug: str, user_text: str) ->
     except Exception:
         await _kill_process_tree(process)
         raise
+    finally:
+        _RUNNING_PROCESSES.pop(slug, None)
+        _PAUSED_TASKS.discard(slug)
+        _PAUSED_PIDS.pop(slug, None)
+        control_path.unlink(missing_ok=True)
     if process.returncode != 0:
-        raise AgentTaskError(f"acceptance runner exited with status {process.returncode}")
+        # A failed Hermes session may still leave a verified manifest and
+        # artifacts (partial research, a report plus a failed helper script).
+        # Let the caller decide between honest partial delivery and failure;
+        # only a genuinely missing manifest becomes a hard runner failure.
+        manifest_path = config.results_dir / slug / "manifest.json"
+        if not manifest_path.is_file():
+            raise AgentTaskError(f"acceptance runner exited with status {process.returncode}")
+        log.warning(
+            "agent_task.runner_nonzero_with_manifest",
+            task_slug=slug,
+            returncode=process.returncode,
+        )
 
 
-async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
-    """Kill the runner and its descendants, then reap the direct child."""
+async def _kill_process_tree(
+    process: asyncio.subprocess.Process, *, graceful_seconds: float = 15.0
+) -> None:
+    """Terminate the runner tree, allowing Sandbox/token cleanup before SIGKILL."""
 
     if process.returncode is not None:
         return
@@ -313,6 +1402,23 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
             await asyncio.wait_for(killer.wait(), timeout=10.0)
         else:
             killpg = getattr(os, "killpg", None)
+            sigterm = getattr(signal, "SIGTERM", None)
+            sigcont = getattr(signal, "SIGCONT", None)
+            try:
+                if killpg is not None and sigcont is not None:
+                    # A stopped process may not act on SIGTERM until continued.
+                    killpg(process.pid, sigcont)
+                if killpg is not None and sigterm is not None:
+                    killpg(process.pid, sigterm)
+                else:
+                    process.terminate()
+            except OSError:
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=graceful_seconds)
+                return
+            except TimeoutError:
+                pass
             sigkill = getattr(signal, "SIGKILL", None)
             try:
                 if killpg is not None and sigkill is not None:
@@ -331,10 +1437,53 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
         await process.wait()
 
 
-def _read_manifest(path: Path) -> RunnerManifest:
-    """Read and validate a manifest off the event loop (never the token file)."""
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    return RunnerManifest.model_validate(json.loads(path.read_text(encoding="utf-8")))
+
+def _read_manifest(path: Path) -> RunnerManifest:
+    """Read and verify a manifest off the event loop (never the token file)."""
+
+    manifest = RunnerManifest.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    for artifact in manifest.artifacts:
+        try:
+            resolved = artifact.path.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError("manifest artifact is unavailable") from exc
+        if not resolved.is_file():
+            raise ValueError("manifest artifact is not a regular file")
+        if resolved.stat().st_size != artifact.size:
+            raise ValueError("manifest artifact size does not match")
+        if _sha256_file(resolved) != artifact.sha256:
+            raise ValueError("manifest artifact sha256 does not match")
+    return manifest
+
+
+async def _enqueue_partial(
+    deps: Deps, chat_id: str, slug: str, artifacts: list[ManifestArtifact]
+) -> None:
+    """Deliver a verified partial result without ever calling it complete."""
+    lines = [_PARTIAL_REPLY, "", "সংরক্ষিত অংশ:"]
+    lines.extend(f"- {artifact.path.name[:120]} ({artifact.size} bytes)" for artifact in artifacts)
+    entries: list[tuple[dict[str, Any], str]] = [
+        ({"text": "\n".join(lines)}, f"agent-task:{slug}:partial:summary")
+    ]
+    for index, artifact in enumerate(artifacts):
+        entries.append(
+            (
+                {
+                    "type": "document",
+                    "path": str(artifact.path),
+                    "caption": f"অসম্পূর্ণ কাজের যাচাইকৃত ফাইল: {artifact.path.name[:120]}",
+                },
+                f"agent-task:{slug}:partial:artifact:{index}",
+            )
+        )
+    await _enqueue_payloads(deps, chat_id, entries)
 
 
 async def _enqueue_failure(deps: Deps, chat_id: str, slug: str, text: str) -> None:

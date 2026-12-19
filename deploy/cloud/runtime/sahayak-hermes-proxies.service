@@ -1,0 +1,27 @@
+[Unit]
+Description=Sahayak internal Hermes bridge and controlled research proxies
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=sahayak
+Group=sahayak
+SupplementaryGroups=docker
+WorkingDirectory=/opt/sahayak/current
+Environment=SAHAYAK_PROXY_ENV_FILE=/etc/sahayak/hermes-proxy.env
+EnvironmentFile=-/etc/sahayak/docker.env
+ExecStartPre=/usr/bin/test -f /etc/sahayak/hermes-proxy.env
+ExecStart=/usr/bin/docker compose -f /opt/sahayak/current/deploy/cloud/hermes/compose.yaml up -d --remove-orphans
+ExecReload=/usr/bin/docker compose -f /opt/sahayak/current/deploy/cloud/hermes/compose.yaml up -d --remove-orphans
+ExecStop=/usr/bin/docker compose -f /opt/sahayak/current/deploy/cloud/hermes/compose.yaml stop
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

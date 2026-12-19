@@ -1,0 +1,19 @@
+[Unit]
+Description=Sahayak persistent-state and service health check
+
+[Service]
+Type=oneshot
+User=sahayak
+Group=sahayak
+WorkingDirectory=/opt/sahayak/current
+ExecStart=/opt/sahayak/current/.venv/bin/python /opt/sahayak/current/scripts/cloud_ops.py monitor --data-root /var/lib/sahayak/data --services sahayak-lite.service,sahayak-bridge.service,sahayak-hermes-proxies.service,ollama.service --minimum-free-bytes 536870912 --status-file /var/lib/sahayak/data/runtime-status.json --max-heartbeat-age-seconds 300
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+SyslogIdentifier=sahayak-monitor

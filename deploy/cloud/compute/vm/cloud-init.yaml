@@ -1,0 +1,32 @@
+#cloud-config
+# Provider-agnostic Ubuntu 24.04 LTS prerequisite template for the portable
+# Sahayak Phase 6 systemd VM path. UNTESTED: apply only with owner approval.
+#
+# This template installs only host prerequisites. It does not clone a release,
+# create provider resources, configure secrets, format disks, or start Sahayak.
+# After cloud-init:
+#   1. Stage the approved release at /opt/sahayak/current.
+#   2. Restore verified persistent state to /var/lib/sahayak/data.
+#   3. Run deploy/cloud/compute/vm/bootstrap.sh as root, fill /etc/sahayak
+#      placeholders on the host, then run bootstrap.sh --activate.
+#
+# The accepted normal-chat path also needs host Ollama (ollama.service with
+# gemma3:4b) and the owner-built worker image; neither is installed here.
+# Docker Engine provides the host daemon needed by the Hermes worker launcher;
+# do not replace it with Docker-in-Docker (not part of the accepted topology).
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - python3.12
+  - python3.12-venv
+  - docker.io
+  - docker-compose-v2
+
+runcmd:
+  - [systemctl, enable, --now, docker]
+  - [install, -d, -m, "0755", /opt/sahayak]

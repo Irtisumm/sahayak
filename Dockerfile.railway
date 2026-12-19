@@ -1,0 +1,65 @@
+# syntax=docker/dockerfile:1
+# Railway Service image for the permanent Sahayak Lite runtime + local budgeted
+# Token Harbor bridge + optional private worker proxy (supervised in-container).
+# No nested Docker and no Hermes worker container: the host-side Sandbox worker is
+# not bundled, and only the two required bridge/proxy entrypoint scripts are copied.
+# Build context is the repository root; only explicit runtime paths are copied.
+
+FROM python:3.14.11-slim AS builder
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/opt/venv
+WORKDIR /build
+RUN pip install --no-cache-dir uv
+COPY pyproject.toml uv.lock README.md ./
+COPY apps ./apps
+COPY core ./core
+RUN uv sync --frozen --no-dev
+
+FROM python:3.14.11-slim AS runtime
+ARG RAILWAY_CLI_VERSION=5.88.0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl tar util-linux findutils \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://github.com/railwayapp/cli/releases/download/v${RAILWAY_CLI_VERSION}/railway-v${RAILWAY_CLI_VERSION}-x86_64-unknown-linux-musl.tar.gz" -o /tmp/railway.tgz \
+    && tar -xzf /tmp/railway.tgz -C /usr/local/bin railway \
+    && chmod 0755 /usr/local/bin/railway \
+    && rm /tmp/railway.tgz \
+    && railway --version \
+    && groupadd --system --gid 10001 sahayak \
+    && useradd --system --uid 10001 --gid sahayak --home-dir /app --shell /sbin/nologin sahayak \
+    && mkdir -p /data/sahayak /run/sahayak \
+    && chown -R 10001:10001 /data/sahayak /run/sahayak
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH="/app" \
+    SAHAYAK_DATA_ROOT="/data/sahayak" \
+    SAHAYAK_LITE_DATA_DIR="/data/sahayak" \
+    SAHAYAK_APP_DIR="/app"
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=10001:10001 pyproject.toml uv.lock README.md alembic.ini ./
+COPY --chown=10001:10001 apps ./apps
+COPY --chown=10001:10001 core ./core
+COPY --chown=10001:10001 migrations ./migrations
+COPY --chown=10001:10001 prompts ./prompts
+COPY --chown=10001:10001 scripts ./scripts
+COPY --chown=10001:10001 deploy/railway/entrypoint.sh /app/deploy/railway/entrypoint.sh
+# scripts/railway_supervisor.py resolves these exact paths from ROOT=/app.
+# benchmarks/cloud (including _creds) and all other benchmarks/deploy files are
+# intentionally absent; bridge_serve.py falls back to TOKEN_HARBOR_API_KEY env.
+COPY --chown=10001:10001 benchmarks/hermes/bridge_serve.py /app/benchmarks/hermes/bridge_serve.py
+COPY --chown=10001:10001 deploy/cloud/hermes/bridge-proxy/bridge_proxy.py /app/deploy/cloud/hermes/bridge-proxy/bridge_proxy.py
+# Runtime status/lock/DB paths are on the Railway volume mounted at /data/sahayak.
+# The relative ./data default is also redirected to the volume for compatibility.
+RUN chmod 0755 /app/deploy/railway/entrypoint.sh \
+    && ln -s /data/sahayak /app/data
+# The entrypoint starts as root only to repair Railway's root-owned volume
+# mount, then re-executes itself through setpriv as UID/GID 10001 before any
+# application or supervisor process starts.
+USER root
+STOPSIGNAL SIGTERM
+CMD ["/app/deploy/railway/entrypoint.sh"]

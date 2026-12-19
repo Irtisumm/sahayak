@@ -11,7 +11,7 @@ format:
 	$(PYTHON) -m ruff format .
 
 typecheck:
-	$(PYTHON) -m mypy .
+	$(PYTHON) -m mypy
 
 test:
 	$(PYTHON) -m pytest -q

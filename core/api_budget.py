@@ -58,6 +58,9 @@ PRICES: Final[dict[str, Price]] = {
     "gpt-4o-mini": Price(0.15, 0.60),
     "gemini-3.5-flash-lite": Price(0.10, 0.40),
     "qwen3.7-flash": Price(0.03, 0.13),
+    # Local budgeted bridge's single Hermes-visible alias maps to the same
+    # upstream Token Harbor model and must reserve at the same price.
+    "sahayak-qwen37-flash": Price(0.03, 0.13),
     "qwen3:4b": Price(0.0, 0.0),  # local: no billed cost
 }
 

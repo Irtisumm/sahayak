@@ -1,0 +1,38 @@
+[Unit]
+Description=Sahayak permanent Lite runtime (SQLite, InlineQueue, Telegram polling)
+After=docker.service network-online.target ollama.service sahayak-hermes-proxies.service
+Wants=network-online.target ollama.service sahayak-hermes-proxies.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=sahayak
+Group=sahayak
+SupplementaryGroups=docker
+WorkingDirectory=/var/lib/sahayak
+StateDirectory=sahayak
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/sahayak/sahayak.env
+EnvironmentFile=-/etc/sahayak/docker.env
+EnvironmentFile=-/etc/sahayak/r2.env
+ExecStartPre=/opt/sahayak/current/.venv/bin/python -m apps.persistence_audit --database /var/lib/sahayak/data/sahayak.db
+ExecStartPre=/opt/sahayak/current/.venv/bin/python /opt/sahayak/current/scripts/cloud_ops.py monitor --data-root /var/lib/sahayak/data --minimum-free-bytes 536870912 --check-hermes-config
+ExecStart=/opt/sahayak/current/.venv/bin/python -m apps.run_lite
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/sahayak
+SyslogIdentifier=sahayak-lite
+
+[Install]
+WantedBy=multi-user.target

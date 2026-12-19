@@ -13,13 +13,17 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import pytest_asyncio
 
+from apps import hermes_integration as hermes_module
 from apps.hermes_integration import (
     DEFAULT_BRIDGE_MODEL,
     MEMORY_CONTEXT_HEADER,
     HermesBridgeConfig,
     HermesIntegration,
+    HermesTaskRoute,
+    HermesToolRoute,
 )
 from apps.integration_demo import OBSERVATORY_VALUE, LifecycleHarness
 
@@ -69,6 +73,49 @@ def _capturing_bridge(
     return httpx.MockTransport(handler)
 
 
+def _task_tool_bridge(captured: list[dict[str, Any]]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "request_hermes_task",
+                                        "arguments": '{"prompt":"original request"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _task_content_bridge(captured: list[dict[str, Any]]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_completion(
+                '{"tool": "request_hermes_task", "arguments": {"prompt": "original request"}}'
+            ),
+        )
+
+    return httpx.MockTransport(handler)
+
+
 def _integration(
     harness: LifecycleHarness, transport: httpx.AsyncBaseTransport
 ) -> HermesIntegration:
@@ -76,6 +123,7 @@ def _integration(
         harness.deps,
         HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
         transport=transport,
+        enable_task_classifier=False,
     )
 
 
@@ -132,6 +180,7 @@ async def test_fallback_to_deterministic_pipeline_on_connection_error(
     reply = await integration.smart_reply("What is 6*7?")
 
     assert attempted["count"] == 1
+    assert isinstance(reply, str)
     assert "42" in reply
 
 
@@ -148,6 +197,7 @@ async def test_fallback_recalls_memory_when_bridge_is_unreachable(
 
     reply = await integration.smart_reply("What is my observatory?")
 
+    assert isinstance(reply, str)
     assert OBSERVATORY_VALUE in reply
 
 
@@ -169,6 +219,7 @@ async def test_fallback_on_non_200_unauthorized_and_empty_completion(
 
     for integration in (unauthorized, empty, bad_json):
         reply = await integration.smart_reply("What is 6*7?")
+        assert isinstance(reply, str)
         assert "42" in reply
 
 
@@ -188,7 +239,58 @@ async def test_missing_token_falls_back_without_calling_the_bridge(
 
     reply = await integration.smart_reply("What is 8*8?")
 
+    assert isinstance(reply, str)
     assert "64" in reply
+
+
+def test_supervisor_loopback_cloud_env_enables_bridge_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scrubbed app child can resolve the supervisor-injected loopback bridge."""
+    for name in (
+        "SAHAYAK_BRIDGE_TOKEN",
+        "SAHAYAK_BRIDGE_URL",
+        "SAHAYAK_BRIDGE_MODEL",
+        "LLM_CLOUD_API_KEY",
+        "LLM_CLOUD_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_CLOUD_BASE_URL", "http://127.0.0.1:8791/v1")
+    monkeypatch.setenv("LLM_CLOUD_API_KEY", "qa-only-loopback-bridge-token")
+
+    config = HermesBridgeConfig.from_env()
+
+    assert config.token == "qa-only-loopback-bridge-token"
+    assert config.url == "http://127.0.0.1:8791/v1"
+
+
+def test_remote_provider_cloud_env_is_never_promoted_to_bridge_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider endpoint/key must not become the app's bridge credential."""
+    for name in ("SAHAYAK_BRIDGE_TOKEN", "SAHAYAK_BRIDGE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_CLOUD_BASE_URL", "https://tokenharbor.invalid/v1")
+    monkeypatch.setenv("LLM_CLOUD_API_KEY", "qa-only-provider-key")
+
+    config = HermesBridgeConfig.from_env()
+
+    assert config.token == ""
+    assert config.url == "http://127.0.0.1:8791/v1"
+
+
+def test_loopback_cloud_fallback_requires_v1_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loopback URL without the bridge API path is not accepted."""
+    for name in ("SAHAYAK_BRIDGE_TOKEN", "SAHAYAK_BRIDGE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LLM_CLOUD_BASE_URL", "http://127.0.0.1:8791")
+    monkeypatch.setenv("LLM_CLOUD_API_KEY", "qa-only-loopback-bridge-token")
+
+    config = HermesBridgeConfig.from_env()
+
+    assert config.token == ""
 
 
 async def test_bridge_failure_without_deterministic_match_returns_notice(
@@ -203,4 +305,393 @@ async def test_bridge_failure_without_deterministic_match_returns_notice(
 
     reply = await integration.smart_reply("Tell me something interesting about penguins.")
 
+    assert isinstance(reply, str)
     assert reply.strip() != ""
+
+
+async def test_model_tool_call_routes_natural_request_to_hermes(
+    harness: LifecycleHarness,
+) -> None:
+    """The task-routing tool returns a route using the owner's original text."""
+    captured: list[dict[str, Any]] = []
+    integration = _integration(harness, _task_tool_bridge(captured))
+    request = "Please research this with verified sources and send me a PDF."
+
+    result = await integration.smart_reply(request)
+
+    assert result == HermesTaskRoute(prompt=request)
+    body = captured[0]
+    tool_names = [tool["function"]["name"] for tool in body["tools"]]
+    assert "request_hermes_task" in tool_names
+    assert body["tool_choice"] == "auto"
+    assert body["messages"][-1]["content"] == request
+
+
+async def test_model_content_json_routes_natural_request_to_hermes(
+    harness: LifecycleHarness,
+) -> None:
+    """Models that emit the task protocol as content still reach Hermes."""
+    captured: list[dict[str, Any]] = []
+    integration = _integration(harness, _task_content_bridge(captured))
+    request = "Please research this and send me the findings."
+
+    result = await integration.smart_reply(request)
+
+    assert result == HermesTaskRoute(prompt=request)
+
+
+def _classifier_tool_response(tool: str, arguments: str = "{}") -> dict[str, Any]:
+    return {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "route-call",
+                            "type": "function",
+                            "function": {"name": tool, "arguments": arguments},
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+
+
+def _classifier_bridge(captured: list[dict[str, Any]], *, tool: str) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json=_classifier_tool_response(tool))
+
+    return httpx.MockTransport(handler)
+
+
+def _routing_bridge(
+    captured: list[dict[str, Any]],
+    *,
+    classifier_tool: str,
+    classifier_arguments: str = "{}",
+    reply: str = "স্বাভাবিক উত্তর",
+) -> httpx.MockTransport:
+    """Bridge that answers classifier calls and normal chat replies distinctly."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        if body.get("tool_choice") == "required":
+            return httpx.Response(
+                200, json=_classifier_tool_response(classifier_tool, classifier_arguments)
+            )
+        return httpx.Response(200, json=_completion(reply))
+
+    return httpx.MockTransport(handler)
+
+
+async def test_task_classifier_routes_natural_request_before_reply(
+    harness: LifecycleHarness,
+) -> None:
+    """A model classifier can select Hermes work before normal inference."""
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_classifier_bridge(captured, tool="request_hermes_task"),
+    )
+    request = "Please research this and send me the findings."
+
+    result = await integration.smart_reply(request)
+
+    assert result == HermesTaskRoute(prompt=request)
+    body = captured[0]
+    assert body["tool_choice"] == "required"
+    assert {tool["function"]["name"] for tool in body["tools"]} == {
+        "route_chat",
+        "route_tool",
+        "route_hermes_task",
+    }
+    assert len(captured) == 1
+
+
+async def test_task_classifier_lets_ordinary_conversation_reply_normally(
+    harness: LifecycleHarness,
+) -> None:
+    """A chat classification falls through to the normal bridge reply."""
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_classifier_bridge(captured, tool="route_chat"),
+    )
+
+    result = await integration.smart_reply("Tell me a short joke about penguins.")
+
+    assert isinstance(result, str)
+    assert result.strip() != ""
+    assert len(captured) == 2
+    assert captured[0]["tool_choice"] == "required"
+
+
+# ── semantic research routing + safe fallbacks ──────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("request_text", "tool_name", "expected_cls"),
+    [
+        (
+            "Please research the benefits of using SQLite for small applications and send me the findings.",
+            "route_hermes_task",
+            HermesTaskRoute,
+        ),
+        (
+            "Please research the benefits of using SQLite for small applications and send me the findings.",
+            "route_tool",
+            HermesToolRoute,
+        ),
+        (
+            "Please research recent peer-reviewed evidence about using SQLite in small applications "
+            "and send me what you find.",
+            "route_hermes_task",
+            HermesTaskRoute,
+        ),
+    ],
+    ids=["natural-research-hermes", "natural-research-tool", "verified-sources-hermes"],
+)
+async def test_natural_research_never_routes_to_chat(
+    harness: LifecycleHarness,
+    request_text: str,
+    tool_name: str,
+    expected_cls: type,
+) -> None:
+    """Research/evidence requests return a tool or Hermes route, never plain chat."""
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_routing_bridge(captured, classifier_tool=tool_name),
+    )
+
+    result = await integration.smart_reply(request_text)
+
+    assert isinstance(result, expected_cls)
+    assert not isinstance(result, str)
+    assert result.prompt == request_text
+    assert len(captured) == 1
+    assert captured[0]["tool_choice"] == "required"
+    system = captured[0]["messages"][0]["content"].casefold()
+    assert "must not use route_chat" in system
+    assert "real source retrieval" in system
+
+
+async def test_research_requiring_verified_sources_is_never_chat(
+    harness: LifecycleHarness,
+) -> None:
+    request_text = (
+        "Please research recent peer-reviewed evidence about using SQLite in small applications "
+        "and send me what you find."
+    )
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_routing_bridge(captured, classifier_tool="route_hermes_task"),
+    )
+
+    result = await integration.smart_reply(request_text)
+
+    assert result == HermesTaskRoute(prompt=request_text)
+    assert not isinstance(result, str)
+    assert len(captured) == 1
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "What time is it?",
+        "What's the temperature in Cumilla right now?",
+        "What is 6*7?",
+    ],
+    ids=["time", "weather", "calculator"],
+)
+async def test_time_weather_calculator_route_to_registry_tool(
+    harness: LifecycleHarness, utterance: str
+) -> None:
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_routing_bridge(captured, classifier_tool="route_tool"),
+    )
+
+    result = await integration.smart_reply(utterance)
+
+    assert result == HermesToolRoute(prompt=utterance)
+    assert len(captured) == 1
+    assert captured[0]["tool_choice"] == "required"
+
+
+async def test_ordinary_chat_stays_chat_and_carries_source_attribution_rule(
+    harness: LifecycleHarness,
+) -> None:
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_routing_bridge(
+            captured, classifier_tool="route_chat", reply="আমি ভালো আছি, ধন্যবাদ।"
+        ),
+    )
+
+    result = await integration.smart_reply("How are you today?")
+
+    assert result == "আমি ভালো আছি, ধন্যবাদ।"
+    assert len(captured) == 2
+    assert captured[0]["tool_choice"] == "required"
+    assert captured[1]["tool_choice"] == "auto"
+    system = captured[1]["messages"][0]["content"]
+    assert "SOURCE ATTRIBUTION" in system
+    assert "source URLs" in system
+
+
+async def test_contextual_followup_reaches_classifier_with_bounded_context(
+    harness: LifecycleHarness,
+) -> None:
+    await harness.send(
+        "Create a PDF report about rooftop rainwater harvesting for a housing society."
+    )
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_routing_bridge(captured, classifier_tool="route_hermes_task"),
+    )
+    follow_up = "same topic but shorter"
+
+    result = await integration.smart_reply(follow_up)
+
+    assert result == HermesTaskRoute(prompt=follow_up)
+    assert len(captured) == 1
+    system = captured[0]["messages"][0]["content"]
+    assert "rainwater" in system.casefold()
+    assert captured[0]["messages"][-1] == {"role": "user", "content": follow_up}
+
+
+@pytest.mark.parametrize(
+    "failure_kind",
+    [
+        "plain_prose",
+        "unknown_tool_call",
+        "invalid_route_json",
+        "empty_choices",
+        "http_500",
+        "non_json_body",
+    ],
+)
+async def test_malformed_classifier_output_falls_back_safely_to_chat(
+    harness: LifecycleHarness, failure_kind: str
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        if body.get("tool_choice") != "required":
+            return httpx.Response(200, json=_completion("নিরাপদ উত্তর"))
+        if failure_kind == "plain_prose":
+            return httpx.Response(200, json=_completion("I think this might be a research task."))
+        if failure_kind == "unknown_tool_call":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "unknown",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_weather",
+                                            "arguments": "{}",
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        if failure_kind == "invalid_route_json":
+            return httpx.Response(
+                200, json=_completion('{"route": "launch_missiles", "confidence": 0.9}')
+            )
+        if failure_kind == "empty_choices":
+            return httpx.Response(200, json={"choices": []})
+        if failure_kind == "http_500":
+            return httpx.Response(500, json={"error": {"message": "upstream down"}})
+        return httpx.Response(200, content=b"not-json")
+
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await integration.smart_reply("Please research this and send me the findings.")
+
+    assert result == "নিরাপদ উত্তর"
+    assert len(captured) == 2
+    assert captured[0]["tool_choice"] == "required"
+
+
+async def test_route_decision_diagnostics_are_content_free(
+    harness: LifecycleHarness, monkeypatch: Any
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    class _Recorder:
+        def info(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+        def warning(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+    monkeypatch.setattr(hermes_module, "log", _Recorder())
+    request_text = "Please research the benefits of SQLite and send me the findings."
+    reason = "private reason marker: research with verified sources"
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_routing_bridge(
+            captured,
+            classifier_tool="route_hermes_task",
+            classifier_arguments=json.dumps({"reason": reason, "confidence": 0.92}),
+        ),
+    )
+
+    result = await integration.smart_reply(request_text)
+
+    assert result == HermesTaskRoute(prompt=request_text)
+    route_events = [fields for event, fields in events if event == "hermes.route_decision"]
+    assert len(route_events) == 1
+    fields = route_events[0]
+    assert fields["route"] == "hermes_task"
+    assert fields["confidence_bucket"] == "high"
+    assert fields["reason_chars"] == len(reason)
+    assert isinstance(fields["context_present"], bool)
+    assert set(fields) == {"route", "confidence_bucket", "reason_chars", "context_present"}
+    serialized = json.dumps(fields, ensure_ascii=False)
+    assert request_text not in serialized
+    assert reason not in serialized
+
+
+def test_chat_system_prompt_requires_real_source_retrieval_and_attribution() -> None:
+    prompt_path = Path(__file__).resolve().parents[1] / "prompts" / "chat_system.yaml"
+    text = prompt_path.read_text(encoding="utf-8")
+    assert "source retrieval" in text
+    assert "source URL" in text
+    assert "মেমোরি থেকে উত্তর দিও না" in text

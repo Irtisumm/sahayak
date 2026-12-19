@@ -42,6 +42,18 @@ def test_extract_questions_are_not_saves() -> None:
     assert extract_preferences("তুমি কে?") == {}
 
 
+def test_extract_forget_requests_are_not_learned() -> None:
+    assert extract_preferences("আমার নাম ভুলে যাও") == {}
+    assert extract_preferences("ভুলে যাও আমার নাম") == {}
+
+
+def test_bengali_name_key_matches_forget_target() -> None:
+    from apps.memory import _match_pref_key
+
+    assert _match_pref_key("আমার নাম", ["নাম"]) == "নাম"
+    assert _match_pref_key("ভুলে যাও আমার নাম", ["নাম"]) == "নাম"
+
+
 # ── persistence ─────────────────────────────────────────────────────────────
 
 

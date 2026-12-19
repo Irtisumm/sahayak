@@ -1,0 +1,13 @@
+# Railway Service config-as-code (auto-discovered railway.toml).
+# Verified schema: https://docs.railway.com/reference/config-as-code (accessed 2026-12-15)
+# That page marks Config as Code deprecated but states legacy files work until 2027-01-01.
+# Background Telegram-polling process: no HTTP listener, no healthcheckPath,
+# no public domain, and a single replica (SQLite + single-instance lock).
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile.railway"
+
+[deploy]
+startCommand = "/app/deploy/railway/entrypoint.sh"
+restartPolicyType = "ALWAYS"
+restartPolicyMaxRetries = 10

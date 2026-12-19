@@ -204,8 +204,8 @@ def match_concepts(text: str) -> set[str]:
 
 
 def key_concepts(key: str) -> set[str]:
-    """Stemmed concept set for a stored key."""
-    return {stem_bengali(t.lower()) for t in tokens(key)}
+    """Stemmed + alias-mapped concept set for a stored key."""
+    return {ALIASES.get(s := stem_bengali(t.lower()), s) for t in tokens(key)}
 
 
 _POSSESSIVE = r"(?:আমার|my|amar)"

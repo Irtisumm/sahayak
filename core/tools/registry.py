@@ -21,6 +21,7 @@ Available tools:
 Rules:
 - Use get_current_time for anything about today/date/time/day-of-week. NEVER answer day/date/time from memory — you have no clock.
 - Use web_search for prices, news and current facts you cannot know. NEVER invent prices.
+- After web_search, cite every source you relied on as a full absolute URL, including the https:// scheme. A bare domain is not valid attribution.
 - Use get_weather for weather at a place.
 - Use calculator for arithmetic and calculations (numbers and + - * / only).
 - If no tool is needed, answer directly in Bengali — never output JSON then.

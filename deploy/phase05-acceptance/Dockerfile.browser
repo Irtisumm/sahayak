@@ -1,0 +1,39 @@
+# Browser-enabled extension of the accepted worker image.
+# Base: hermes-worker:zk4417-acceptance (Python 3.14, Hermes pinned, file/terminal/skills).
+# Adds Debian Chromium + Node/npm so Hermes's native browser toolset and React builds work
+# inside the existing isolated worker. No hosted browser service is used.
+FROM hermes-worker:zk4417-acceptance
+
+USER root
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      chromium \
+      nodejs \
+      npm \
+      ca-certificates \
+      fonts-liberation \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /etc/hermes \
+ && printf '%s\n' /usr/bin/chromium > /etc/hermes/chromium-executable-path \
+ && chmod 0644 /etc/hermes/chromium-executable-path
+
+# Hermes's launcher reads the baked marker above; keep the Playwright-style path for
+# any browser harness that expects a browser store under the Hermes tools directory.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/tools
+
+# Verify Chromium and Node as the runtime user before the image is accepted.
+USER 10001:10001
+RUN chromium --version \
+ && node --version \
+ && npm --version \
+ && chromium --headless --no-sandbox --disable-gpu --dump-dom \
+      'data:text/html,<html><body><h1>SAHAYAK_BROWSER_OK</h1></body></html>' \
+      | grep -q SAHAYAK_BROWSER_OK
+
+WORKDIR /workspace
