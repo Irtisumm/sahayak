@@ -302,6 +302,18 @@ def test_negative_missing_phase6_assets_detected_explicitly(tmp_path: Path) -> N
         (base_fixture / relative).unlink(missing_ok=True)
     # Likewise, explicitly construct the missing durable scheduler condition.
     (base_fixture / "core/scheduler/engine.py").unlink(missing_ok=True)
+    # The fixture copies git-tracked files only, so every deployment asset is
+    # now present once a commit exists. Construct each remaining negative
+    # condition explicitly instead of relying on untracked-file absence: the
+    # release under test carries no deployment/storage configuration, no
+    # restart units or Railway entrypoint, and no worker image definitions.
+    shutil.rmtree(base_fixture / "deploy/cloud", ignore_errors=True)
+    for relative in (
+        "deploy/railway/entrypoint.sh",
+        "railway.toml",
+        "deploy/phase05-acceptance/Dockerfile.browser",
+    ):
+        (base_fixture / relative).unlink(missing_ok=True)
     work = tmp_path / "work"
     gate_list = (
         "persistent_paths,restart_recovery_units,backup_rollback_rehearsal,"
@@ -314,7 +326,10 @@ def test_negative_missing_phase6_assets_detected_explicitly(tmp_path: Path) -> N
         assert gates[gate_id]["status"] == "FAIL", gate_id
         assert gates[gate_id]["checks"], f"{gate_id} must report explicit checks"
         assert any(check["status"] == "FAIL" for check in gates[gate_id]["checks"])
-    assert "phase6_deployment_storage_config_present" in failed_check_names(
+    # Persistent-paths negativity is proven by the deterministic entrypoint
+    # preflight probe: deploy/cloud texts include runtime sources, so file
+    # removal alone cannot empty that scan.
+    assert "railway_entrypoint_persistent_volume_and_preflight" in failed_check_names(
         gates["persistent_paths"]
     )
     assert "accepted_runtime_restart_unit_present" in failed_check_names(
@@ -324,8 +339,13 @@ def test_negative_missing_phase6_assets_detected_explicitly(tmp_path: Path) -> N
     assert "worker_network_internal_only_no_published_ports" in failed_check_names(
         gates["hermes_worker_isolation"]
     )
-    assert "r2_optional_integration_asset_present" in failed_check_names(gates["r2_optional"])
-    assert "scheduler_implementation_exists_not_stub" in failed_check_names(
+    # Implementation deletion is proven by the deterministic import/no-network
+    # probe, not by the file-name scan (other runtime files legitimately
+    # reference R2 entrypoints).
+    assert "r2_disabled_import_and_settings_make_no_network_call" in failed_check_names(
+        gates["r2_optional"]
+    )
+    assert "schedules_table_survives_db_reopen" in failed_check_names(
         gates["scheduler_durability"]
     )
     assert payload["overall"]["deployment_readiness"] == "FAIL"
