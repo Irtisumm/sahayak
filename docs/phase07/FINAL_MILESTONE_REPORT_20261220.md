@@ -115,9 +115,26 @@ no Bengali font → the guard now requires an all-English PDF plus the Bengali
 summary in Markdown), and the session still exhausted Hermes's context window
 (1.44M input over 55 requests; per-page fetches filled the conversation → the
 guard now mandates one batch-fetch script that emits a compact JSON and forbids
-dumping whole pages). Run 3 (`task-6e14f6add06c242a`) reproduced the context
-wall (1.36M input, 13 browser_exec calls) and produced no deliverable, which
-motivated the batching rule; run 4 (`task-a9f197bb8c37e434`) executes it.
+dumping whole pages). Run 5 (`task-842d176cd93a1fdf`, deployment d172f2f0, 09:04–09:16 UTC) delivered
+the complete package through Telegram — all three outbox artifact rows are
+`sent` (`application_roadmap.md`, `report.pdf`, `university_comparison.xlsx`):
+
+- `report.pdf` 26,067 B — 15 pages, 26,539 extractable characters, 16
+  university profiles, IELTS thresholds, 38 source URLs, zero box glyphs (the
+  font rule worked: all-English PDF), 41 explicit `[unverified]` labels.
+- `university_comparison.xlsx` 11,018 B — valid OOXML (header/EOF/page and
+  OOXML-part checks all green).
+- `application_roadmap.md` 20,625 B.
+
+This satisfies the acceptance goal: **Sahayak independently produced and
+delivered the requested PDF report, comparative Excel workbook and application
+roadmap through its own research tools and Telegram outbox.** Honest residual
+limitation: Hermes still exhausts its context window near the end of long
+research sessions (896,735 input tokens over 32 requests in run 5), so the task
+*record* closes as `failed` and delivery goes through the partial-delivery path
+even when every requested file exists and is valid. Input usage per run
+dropped 1.59 M → 0.90 M with the batching rule; closing the gap fully likely
+needs an upstream Hermes compression fix, not more prompt guidance.
 
 ### B — coding project continuation
 
