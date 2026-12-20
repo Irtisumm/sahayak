@@ -154,6 +154,8 @@ class Settings(BaseSettings):
     sahayak_task_bridge_url: str = "http://host.docker.internal:8791/v1"
     sahayak_task_research_proxy: str = ""
     sahayak_task_skills_dir: str = ""
+    # Worker wall-clock budget; apps/agent_tasks.py clamps it to 300..3600.
+    sahayak_task_timeout_seconds: float = 1800.0
 
     # Optional R2 artifact archive/recovery. SecretStr keeps credentials out of
     # Settings reprs; the R2 adapter unwraps them only when explicitly enabled.

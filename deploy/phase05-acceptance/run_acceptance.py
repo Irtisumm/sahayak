@@ -104,6 +104,8 @@ def worker_max_turns() -> int:
     if not 16 <= value <= 240:
         raise ValueError("SAHAYAK_WORKER_MAX_TURNS must be 16..240")
     return value
+
+
 DEFAULT_REASONING = "none"
 DEFAULT_TOOLSETS = "file,terminal,skills"
 BROWSER_TOOLSETS = "file,terminal,skills,browser"
@@ -687,11 +689,8 @@ def research_proxy_flags(cfg: Config) -> list[str]:
     from urllib.parse import urlsplit
 
     bridge_host = (urlsplit(cfg.bridge_url).hostname or "").strip().lower()
-    no_proxy_hosts = ",".join(
-        host
-        for host in ("127.0.0.1", "localhost", "host.docker.internal", bridge_host)
-        if host
-    )
+    ordered = ("127.0.0.1", "localhost", "host.docker.internal", bridge_host)
+    no_proxy_hosts = ",".join(dict.fromkeys(host for host in ordered if host))
     values = {
         "HTTP_PROXY": cfg.research_proxy,
         "HTTPS_PROXY": cfg.research_proxy,
