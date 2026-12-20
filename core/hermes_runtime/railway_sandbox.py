@@ -58,6 +58,7 @@ from urllib.parse import urlsplit
 SANDBOX_MODEL = "sahayak-qwen37-flash"
 MAX_IDLE_TIMEOUT_MINUTES = 24 * 60
 MIN_WORKER_TOKEN_LENGTH = 16
+MAX_WORKER_OUTPUT_TOKENS = 16_384
 
 _CHECKPOINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -310,8 +311,12 @@ def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
             max_out = int(cleaned["SAHAYAK_BRIDGE_MAX_OUTPUT"])
         except ValueError as exc:
             raise SandboxConfigError("SAHAYAK_BRIDGE_MAX_OUTPUT must be an integer") from exc
-        if not 1 <= max_out <= 8192:
-            raise SandboxConfigError("SAHAYAK_BRIDGE_MAX_OUTPUT must be 1..8192")
+        # 16k studio ceiling: Bengali tool arguments tokenize poorly and an
+        # 8192-token answer cut a large write_file action off mid-JSON.
+        if not 1 <= max_out <= MAX_WORKER_OUTPUT_TOKENS:
+            raise SandboxConfigError(
+                f"SAHAYAK_BRIDGE_MAX_OUTPUT must be 1..{MAX_WORKER_OUTPUT_TOKENS}"
+            )
     for path_key in ("SAHAYAK_TASK_RESULTS_DIR", "SAHAYAK_TASK_SKILLS_DIR"):
         if path_key in cleaned and not cleaned[path_key].startswith("/"):
             raise SandboxConfigError(f"{path_key} must be an absolute Sandbox path")

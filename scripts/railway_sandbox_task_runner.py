@@ -408,7 +408,8 @@ def main(argv: list[str] | None = None) -> int:
         "SAHAYAK_BRIDGE_URL": bridge_url,
         "SAHAYAK_BRIDGE_MODEL": args.model,
         "SAHAYAK_BRIDGE_TOKEN": token,
-        "SAHAYAK_BRIDGE_MAX_OUTPUT": "8192",
+        "SAHAYAK_BRIDGE_MAX_OUTPUT": os.environ.get("SAHAYAK_BRIDGE_MAX_OUTPUT", "16384").strip()
+        or "16384",
         "SAHAYAK_TASK_RESULTS_DIR": "/workspace/results",
         "SAHAYAK_TASK_SKILLS_DIR": "/workspace/skills",
         "SAHAYAK_TASK_RUN_ID": slug,

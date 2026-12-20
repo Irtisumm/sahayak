@@ -66,7 +66,11 @@ TASK_RUNTIME_GUARD = (
     "Time budget rule: finish collecting data by roughly HALF of your available runtime, then "
     "stop collecting and write the deliverables with what you have. Do not let fetching consume "
     "the entire session - a complete deliverable built from partial verified data beats an "
-    "exhausted session with no files."
+    "exhausted session with no files.\n"
+    "Large-write rule: never emit one enormous tool call. Create each deliverable with a short "
+    "first write (a header or the generator script), then extend it with follow-up appends of a "
+    "few thousand characters each. A single very large write can be cut off mid-action and the "
+    "whole deliverable is lost; several small writes always land."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so

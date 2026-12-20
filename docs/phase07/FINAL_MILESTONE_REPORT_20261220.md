@@ -71,8 +71,8 @@ awesome-harness-engineering patterns.
 
 ## 4. Test and quality state
 
-- `pytest tests` — 1764 passing (see run log in the session), `ruff check`,
-  `ruff format --check`, and `mypy` clean on touched modules.
+- `pytest tests` — 1764 passed, 6 skipped (symlink-only skips), 0 failed;
+  `ruff check`, `ruff format --check`, and `mypy` clean on touched modules.
 - Stale expectations that drifted during the sprint were corrected (pids 512,
   max-turns from configuration, internal-worker `NO_PROXY` list, Settings ↔
   `.env.example` mirror for `SAHAYAK_TASK_TIMEOUT_SECONDS`).

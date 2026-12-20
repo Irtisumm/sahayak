@@ -22,7 +22,7 @@ def _env_values(**overrides: Any) -> dict[str, str]:
         "SAHAYAK_BRIDGE_URL": "http://bridge-proxy.railway.internal:8791/v1",
         "SAHAYAK_BRIDGE_MODEL": "sahayak-qwen37-flash",
         "SAHAYAK_BRIDGE_TOKEN": TOKEN,
-        "SAHAYAK_BRIDGE_MAX_OUTPUT": "8192",
+        "SAHAYAK_BRIDGE_MAX_OUTPUT": "16384",
     }
     values.update({key: value for key, value in overrides.items() if value is not None})
     return values
@@ -182,7 +182,7 @@ def test_bootstrap_env_file_accepts_scoped_worker_config(tmp_path: Path) -> None
     env = rs.parse_bootstrap_env_file(_env_file(tmp_path))
     assert env["SAHAYAK_BRIDGE_MODEL"] == "sahayak-qwen37-flash"
     assert env["SAHAYAK_BRIDGE_TOKEN"] == TOKEN
-    assert env["SAHAYAK_BRIDGE_MAX_OUTPUT"] == "8192"
+    assert env["SAHAYAK_BRIDGE_MAX_OUTPUT"] == "16384"
 
 
 @pytest.mark.parametrize(

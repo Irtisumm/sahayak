@@ -206,7 +206,7 @@ def main() -> int:
     # skills can emit sizeable tool arguments. A 2048-token response cap was
     # observed cutting a PDF action off mid-JSON; keep the rolling daily output
     # cap unchanged while allowing one complete native-skill action.
-    max_out = int(os.environ.get("SAHAYAK_BRIDGE_MAX_OUTPUT", "8192"))
+    max_out = int(os.environ.get("SAHAYAK_BRIDGE_MAX_OUTPUT", "16384"))
     print(f"bridge inference: per-response output cap={max_out}", flush=True)
     try:
         host = bridge_host_from_env()
