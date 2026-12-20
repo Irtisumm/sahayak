@@ -8,13 +8,16 @@ left to the model unchanged.
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
-from apps import agent_tasks, approval_workflow, form_workflow
+import structlog
+
+from apps import agent_tasks, approval_workflow, clarifications, form_workflow
 
 if TYPE_CHECKING:
     from core.deps import Deps
+
+log = structlog.get_logger("apps.natural_language")
 
 _APPROVE = (
     "approve",
@@ -76,13 +79,9 @@ _CANCEL = ("cancel", "stop", "abort", "বাতিল", "বন্ধ করো
 
 
 def _contains(text: str, phrases: tuple[str, ...]) -> bool:
-    for phrase in phrases:
-        if phrase.isascii():
-            if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text):
-                return True
-        elif phrase in text:
-            return True
-    return False
+    # Unicode-aware whole-word matching (Bengali phrases must not match inside
+    # unrelated words: 'না' inside 'তুলনা', 'থাক' inside 'থাকবে').
+    return clarifications.contains_any(text, phrases)
 
 
 def _ordinal(text: str) -> int | None:
@@ -153,17 +152,29 @@ async def handle_owner_text(deps: Deps, chat_id: str, text: str) -> str | None:
     lowered = cleaned.casefold()
 
     # A pending clarification (the assistant asked 3-4 questions before a big
-    # task) takes precedence: the owner's next message is the answer, and the
-    # original intent resumes automatically.
-    from apps import clarifications
-
+    # task) takes precedence: the owner's next message is classified first, so
+    # an unrelated chat line or a brand-new task is not swallowed as an answer.
     pending_clarification = await clarifications.load_pending(deps, chat_id)
     if pending_clarification is not None:
-        if clarifications.is_cancel(lowered):
+        kind = clarifications.classify_reply(cleaned, pending_clarification)
+        if kind == "cancel":
             await clarifications.clear_pending(deps, chat_id)
             return "ঠিক আছে, সেই কাজটি বাতিল করেছি। নতুন কিছু লাগলে বলো।"
+        if kind == "new_task":
+            # The owner moved on: drop the stale clarification and let normal
+            # routing handle the new message.
+            await clarifications.clear_pending(deps, chat_id)
+            log.info("clarification.abandoned_for_new_task")
+            return None
+        if kind == "unrelated":
+            # Greeting / thanks etc.: keep the pending questions and let the
+            # normal chat pipeline answer.
+            return None
         prompt = clarifications.compose_resumed_prompt(
-            pending_clarification.intent, pending_clarification.questions, cleaned
+            pending_clarification.intent,
+            pending_clarification.questions,
+            cleaned,
+            correction=kind == "correction",
         )
         if agent_tasks.agent_task_enabled(deps):
             await clarifications.clear_pending(deps, chat_id)

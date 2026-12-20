@@ -31,16 +31,96 @@ CLARIFICATION_TTL_SECONDS = 48 * 3600
 MAX_QUESTIONS = 4
 _MARKER = re.compile(r"\[CLARIFY\]\s*(.+)$", re.MULTILINE)
 _NUMBERED = re.compile(r"(?:^|\n)\s*(?:[১-৯1-9][\.\)\:]|[(\s]*[১-৯1-9][)\.])\s*", re.MULTILINE)
+# Unicode-aware word characters: Latin, digits, underscore and the Bengali
+# block (letters + combining vowel signs/marks). Used so short Bengali phrases
+# match as whole words, never as substrings of unrelated words (না in তুলনা,
+# থাক in থাকবে).
+_WORD_CHARS = r"A-Za-z0-9_\u0980-\u09FF"
 _CANCEL_WORDS = (
     "cancel",
     "nevermind",
     "never mind",
     "forget it",
     "বাতিল",
+    "বাতিল করো",
     "থাক",
+    "থাক না",
     "দরকার নেই",
     "শেষ করো",
 )
+_NEW_TASK_MARKERS = (
+    "new task",
+    "another task",
+    "different task",
+    "new request",
+    "নতুন কাজ",
+    "আরেকটা কাজ",
+    "আরেকটি কাজ",
+    "অন্য একটা কাজ",
+    "অন্য কাজ",
+    "নতুন অনুরোধ",
+    "এখন অন্য",
+)
+_CORRECTION_MARKERS = (
+    "actually",
+    "instead",
+    "correction",
+    "i meant",
+    "আসলে",
+    "বরং",
+    "সংশোধন",
+    "ভুল করে",
+    "এটা নয়",
+    "ওটা নয়",
+)
+_SMALLTALK = (
+    "hi",
+    "hello",
+    "hey",
+    "thanks",
+    "thank you",
+    "ok thanks",
+    "how are you",
+    "হাই",
+    "হ্যালো",
+    "ধন্যবাদ",
+    "কেমন আছো",
+    "কেমন আছেন",
+    "ভালো থেকো",
+)
+_TASK_VERBS = (
+    "করো",
+    "তৈরি করো",
+    "বানাও",
+    "লিখে দাও",
+    "লিখো",
+    "গবেষণা করো",
+    "create",
+    "build",
+    "make",
+    "write",
+    "generate",
+    "research",
+    "prepare",
+    "fix",
+    "analyze",
+    "analyse",
+)
+
+
+def contains_phrase(text: str, phrase: str) -> bool:
+    """Whole-word phrase match for ASCII and Bengali text."""
+
+    if not phrase:
+        return False
+    if phrase.isascii():
+        return re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", text) is not None
+    pattern = rf"(?<![{_WORD_CHARS}]){re.escape(phrase)}(?![{_WORD_CHARS}])"
+    return re.search(pattern, text) is not None
+
+
+def contains_any(text: str, phrases: tuple[str, ...]) -> bool:
+    return any(contains_phrase(text, phrase) for phrase in phrases)
 
 
 @dataclass(frozen=True)
@@ -80,7 +160,9 @@ def extract_questions(reply: str) -> tuple[str, ...]:
     return questions[:MAX_QUESTIONS]
 
 
-def compose_resumed_prompt(intent: str, questions: tuple[str, ...], answers_text: str) -> str:
+def compose_resumed_prompt(
+    intent: str, questions: tuple[str, ...], answers_text: str, *, correction: bool = False
+) -> str:
     """Build the task prompt that resumes the original request with answers."""
 
     lines = [intent.strip() or "(অস্পষ্ট কাজ)"]
@@ -89,6 +171,11 @@ def compose_resumed_prompt(intent: str, questions: tuple[str, ...], answers_text
         lines.append("The owner answered the clarifying questions:")
         lines.append(f"Questions: {' | '.join(questions)}")
     lines.append(f"Owner's answers: {answers_text.strip()[:2000]}")
+    if correction:
+        lines.append(
+            "Note: the owner's reply is a correction/clarification of an earlier answer; "
+            "apply it as the final instruction."
+        )
     lines.append("Proceed with the task using these answers; do not ask the same questions again.")
     return "\n".join(lines)
 
@@ -157,7 +244,48 @@ async def clear_pending(deps: Deps, chat_id: str) -> bool:
 
 def is_cancel(text: str) -> bool:
     lowered = (text or "").strip().casefold()
-    return any(word in lowered for word in _CANCEL_WORDS)
+    return contains_any(lowered, _CANCEL_WORDS)
+
+
+def _overlaps_pending(text: str, pending: PendingClarification) -> bool:
+    """True when the message shares a meaningful token with the pending task."""
+
+    pending_text = f"{pending.intent} {' '.join(pending.questions)}".casefold()
+    pending_tokens = {
+        tok for tok in re.findall(rf"[{_WORD_CHARS}]+", pending_text) if len(tok) >= 3
+    }
+    message_tokens = {tok for tok in re.findall(rf"[{_WORD_CHARS}]+", text) if len(tok) >= 3}
+    return bool(pending_tokens & message_tokens)
+
+
+def classify_reply(text: str, pending: PendingClarification) -> str:
+    """Classify an owner message received while a clarification is pending.
+
+    Returns one of: ``answer``, ``cancel``, ``correction``, ``new_task``,
+    ``unrelated``. Conservative by design: an ambiguous short reply is an
+    answer; only explicit markers or a long unrelated imperative request move
+    the conversation elsewhere.
+    """
+
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return "unrelated"
+    lowered = cleaned.casefold()
+    if is_cancel(lowered):
+        return "cancel"
+    if contains_any(lowered, _NEW_TASK_MARKERS):
+        return "new_task"
+    if contains_any(lowered, _CORRECTION_MARKERS):
+        return "correction"
+    if len(cleaned) <= 32 and contains_any(lowered, _SMALLTALK):
+        return "unrelated"
+    if (
+        len(cleaned) >= 80
+        and contains_any(lowered, _TASK_VERBS)
+        and not _overlaps_pending(lowered, pending)
+    ):
+        return "new_task"
+    return "answer"
 
 
 async def maybe_capture(deps: Deps, chat_id: str, user_text: str, reply: str) -> str:

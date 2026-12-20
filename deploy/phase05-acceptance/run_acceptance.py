@@ -1411,7 +1411,27 @@ def validate_task(
             checks.append(Check("custom:requested_pdf", bool(pdfs), "PDF deliverable required"))
         if any(word in prompt for word in ("excel", "xlsx", "spreadsheet", "এক্সেল", "স্প্রেডশিট")):
             checks.append(Check("custom:requested_xlsx", bool(xlsx), "XLSX deliverable required"))
-        if any(word in prompt for word in ("website", "ওয়েবসাইট", "ওয়েব পেজ")):
+        # A research prompt mentioning official "websites" is not a request to
+        # build one: require an explicit website-creation phrase.
+        website_requested = any(
+            phrase in prompt
+            for phrase in (
+                "website বানাও",
+                "website তৈরি",
+                "website create",
+                "create a website",
+                "build a website",
+                "make a website",
+                "website build",
+                "ওয়েবসাইট বানাও",
+                "ওয়েবসাইট তৈরি",
+                "ওয়েব পেজ",
+                "landing page",
+                "ল্যান্ডিং পেজ",
+                "portfolio website",
+            )
+        )
+        if website_requested:
             checks.append(Check("custom:requested_html", bool(html), "HTML deliverable required"))
         for rel, path in pdfs:
             checks.extend(

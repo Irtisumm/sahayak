@@ -1,0 +1,22 @@
+আগের রিপোর্ট প্যাকেজ ও সেটি তৈরি করা জেনারেটর স্ক্রিপ্টগুলো /workspace-এ সিড করা আছে: report.pdf, university_comparison.xlsx, application_roadmap.md, generate_pdf.py (fpdf2; এর ভেতরে university_data তালিকা আছে), generate_excel.py (openpyxl; এর ভেতরে ডেটা আছে), fetched_data.json, university_fetch_results.json।
+
+পুরো গবেষণা নতুন করে করো না এবং জেনারেটর দুটি নতুন করে লেখো না — শুধু ডেটা সংশোধন করে স্ক্রিপ্ট চালিয়ে তিনটি ফাইল হালনাগাদ করো। ধাপে ধাপে সংক্ষেপে কাজ করো (মোট ~১৫-২০টি টুল কলের মধ্যে শেষ করো; বড় আউটপুট প্রিন্ট করো না)।
+
+সংশোধন:
+১) "Hasso Plattner School (UNI Mannheim)" সারিটি বাদ দাও — HPI একটি বেসরকারি প্রতিষ্ঠান (পটসডাম বিশ্ববিদ্যালয়-সংশ্লিষ্ট), পাবলিক বিশ্ববিদ্যালয় নয়। generate_pdf.py ও generate_excel.py থেকে সেই এন্ট্রি মুছে দাও।
+২) TU Berlin সারি: TU Berlin-এর অফিসিয়াল মাস্টার্স প্রোগ্রাম তালিকায় "M.Sc. Computational Network Engineering" নামে কোনো প্রোগ্রাম নেই (যাচাই করা)। TU Berlin-এর অফিসিয়াল প্রোগ্রাম "Computer Science (Informatik) (M.Sc.)" দিয়ে সারিটি ঠিক করো; ভাষা/ভর্তির শর্ত যাচাই করতে না পারলে [unverified] লেবেল দাও।
+৩) HPI-এর বদলে আরেকটি পাবলিক বিশ্ববিদ্যালয়ের ইংরেজি-ভাষার Cybersecurity/IT-Security মাস্টার্স প্রোগ্রাম যোগ করার চেষ্টা করো — শুধুমাত্র অফিসিয়াল ওয়েবসাইট থেকে যাচাই করে (ব্রাউজার/পাইথন, প্রক্সি কনফিগার করা আছে)। ~৬টি টুল কলের মধ্যে যাচাইযোগ্য প্রোগ্রাম না পেলে নতুন সারি যোগ করো না; ১৫টি সারি (TU Berlin সংশোধিতসহ) রেখে দাও এবং তা রিপোর্টে উল্লেখ করো। কোনো URL অনুমান করে লিখো না।
+৪) যেসব সারির অফিসিয়াল URL বা দাবি যাচাই করা যায়নি সেগুলোতে [unverified] লেবেল রাখো; আগের ভুল হোস্ট (itasec.rwth-aachen.de, gsse.cns.kit.edu) ব্যবহার কোরো না — সঠিক অফিসিয়াল URL না জানলে সারির URL [unverified] হিসেবে চিহ্নিত করো বা বাদ দাও।
+
+তারপর:
+৫) generate_pdf.py ও generate_excel.py চালিয়ে report.pdf ও university_comparison.xlsx নতুন করে তৈরি করো (python3)। স্ক্রিপ্টে সামান্য ভুল থাকলে ন্যূনতম সংশোধন করো।
+৬) বাংলা সারসংক্ষেপ: bengali_summary.py নামে ছোট স্ক্রিপ্ট লেখো যা fpdf2 দিয়ে এক পাতার "বাংলা সারসংক্ষেপ" তৈরি করে:
+   - pdf.add_font("NotoSansBengali", "", "/usr/local/share/fonts/sahayak-bengali/NotoSansBengali-Regular.ttf")
+   - pdf.set_font("NotoSansBengali", size=14); pdf.set_text_shaping(True)
+   - ৮-১২ লাইনে গবেষণার সারমর্ম ও কী কী সংশোধন হলো লেখো (বাংলা যুক্তাক্ষর/মাত্রা ঠিকভাবে রেন্ডার হবে)।
+   bengali_summary.pdf বানাও এবং pypdf দিয়ে report.pdf-এর প্রথম পাতায় সেটি যুক্ত করো (PdfWriter: প্রথমে bengali_summary.pdf তারপর পুরনো report.pdf-এর পাতাগুলো)।
+৭) report.pdf-এ একটি সংক্ষিপ্ত "Corrections" অংশ (ইংরেজি) যোগ করো — কোন সারি বদলালো/বাদ গেল ও কেন (HPI বেসরকারি; TU Berlin প্রোগ্রামের নাম সংশোধিত)। সম্ভব হলে generate_pdf.py-এর শেষে এই অংশটি যোগ করো।
+৮) application_roadmap.md-এর শুরুতে "Corrections (2026-12-20)" নোট যোগ করো।
+৯) যাচাই: তিনটি ফাইলই /workspace-এ আছে, খোলা যায়, report.pdf-এ NotoSansBengali ফন্ট এমবেড হয়েছে এবং বাংলা লেখা আছে (বক্স নয়) নিশ্চিত করো। অপ্রয়োজনীয় নতুন স্ক্রিপ্ট (bengali_summary.py ছাড়া) মুছে দাও।
+
+শেষ উত্তরে সংক্ষেপে বলো: কী বদলালো, কী যাচাই হয়েছে, কী [unverified] রইল।

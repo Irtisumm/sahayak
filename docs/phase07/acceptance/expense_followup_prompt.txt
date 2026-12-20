@@ -1,0 +1,10 @@
+/workspace/expense-manager-v2 ফোল্ডারে আগের Expense Management App v2 প্রজেক্টটি সিড করা আছে। এটি নতুন করে বানাও না — একই ফোল্ডারে in-place পরিবর্তন করো:
+
+১) মাসিক সারাংশ (monthly summary) যোগ করো: খরচগুলো মাস অনুযায়ী (YYYY-MM) গ্রুপ করে প্রতি মাসের মোট এবং ক্যাটাগরি অনুযায়ী ভাঙা মোট হিসাব; ব্যাকএন্ডে GET /api/summary/monthly এন্ডপয়েন্ট এবং public/index.html + public/app.js-এ একটি সহজ "Monthly Summary" প্যানেল/সেকশন যোগ করো।
+২) Import/Export: GET /api/export (সব খরচের JSON) এবং POST /api/import (একই JSON গ্রহণ করে যাচাই করে যোগ/প্রতিস্থাপন) যোগ করো; CSV export আগের মতোই কাজ করবে।
+৩) টেস্ট: বিদ্যমান টেস্ট সব পাস রেখে নতুন ফিচারের জন্য টেস্ট যোগ করো (মোট কমপক্ষে ৯টি টেস্ট)।
+৪) যাচাই: `npx tsc` (বা `npx tsc --noEmit`) ত্রুটিমুক্ত হতে হবে; `npm test` চালিয়ে সব টেস্ট পাস করাও; build_output.txt ও test_output.txt হালনাগাদ করো। এরপর সার্ভার চালিয়ে (যেমন ব্যাকগ্রাউন্ডে node dist/server.js) curl দিয়ে নতুন এন্ডপয়েন্টগুলো যাচাই করে ফলাফল server_check.txt-এ রাখো, এবং headless Chromium দিয়ে UI-এর একটি স্ক্রিনশট preview.png বানাও (যেমন: chromium --headless --no-sandbox --disable-gpu --window-size=1280,900 --screenshot=preview.png http://localhost:3000/)।
+৫) /workspace/expense-manager-v2.zip তৈরি করো — হালনাগাদ প্রজেক্টের সোর্স আর্কাইভ (node_modules বাদে)।
+৬) CHANGELOG.md-এ নতুন সংস্করণের সেকশন যোগ করো (কী যোগ/পরিবর্তন হলো) এবং PREVIEW.md হালনাগাদ করো (কীভাবে চালাবে, নতুন এন্ডপয়েন্ট, ফিচার)।
+
+সব ফাইল /workspace/expense-manager-v2-এর ভেতরে (এবং zip + preview.png /workspace-এ) থাকবে। শেষ উত্তরে কী বদলালো ও টেস্ট ফলাফল সংক্ষেপে বলো।
