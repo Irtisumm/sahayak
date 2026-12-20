@@ -79,9 +79,7 @@ INTERNAL_BRIDGE_URL = "http://172.30.0.2:8791/v1"
 INTERNAL_RESEARCH_PROXY = "http://172.30.0.3:3128"
 DEFAULT_MODEL = ""
 DEFAULT_TOKEN_FILE = SCRIPT_DIR.parent / "sprint" / "bridge_token_v7.txt"
-DEFAULT_LEDGER = (
-    PROJECTS_DIR / "sahayak-phase02" / "benchmarks" / "hermes" / "sprint_budget_v8.json"
-)
+DEFAULT_LEDGER = Path("/workspace/ledger.json")
 DEFAULT_RESULTS_ROOT = SCRIPT_DIR / "results"
 
 DEFAULT_TIMEOUT = 420
