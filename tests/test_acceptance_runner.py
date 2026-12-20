@@ -30,7 +30,12 @@ import pytest
 _RUNNER_PATH = Path(
     os.environ.get(
         "ACCEPTANCE_RUNNER_PATH",
-        str(Path(__file__).resolve().parents[1] / "deploy" / "phase05-acceptance" / "run_acceptance.py"),
+        str(
+            Path(__file__).resolve().parents[1]
+            / "deploy"
+            / "phase05-acceptance"
+            / "run_acceptance.py"
+        ),
     )
 )
 if not _RUNNER_PATH.is_file():
@@ -143,7 +148,7 @@ def test_start_container_argv_contract() -> None:
     assert "--init" in argv
     assert "--cap-drop" in argv and argv[argv.index("--cap-drop") + 1] == "ALL"
     assert "no-new-privileges" in joined
-    assert "--pids-limit" in argv and argv[argv.index("--pids-limit") + 1] == "256"
+    assert "--pids-limit" in argv and argv[argv.index("--pids-limit") + 1] == "512"
     assert "--network" in argv and argv[argv.index("--network") + 1] == "bridge"
     assert "--add-host" in argv
     assert argv[argv.index("--add-host") + 1] == "host.docker.internal:host-gateway"
@@ -216,9 +221,7 @@ def test_exec_hermes_argv_contract() -> None:
     assert "-m" in argv and argv[argv.index("-m") + 1] == "sahayak-qwen37-flash"
     assert "-t" in argv and argv[argv.index("-t") + 1] == "file,terminal,skills"
     assert "--format" in argv and argv[argv.index("--format") + 1] == "stream-json"
-    assert "--max-turns" in argv and argv[argv.index("--max-turns") + 1] == str(
-        ra.DEFAULT_MAX_TURNS
-    )
+    assert "--max-turns" in argv and argv[argv.index("--max-turns") + 1] == str(cfg.max_turns)
     assert "--oneshot" in argv
     assert "-Q" in argv
     assert "--safe-mode" not in joined

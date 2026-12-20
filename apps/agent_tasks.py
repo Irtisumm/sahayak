@@ -1399,8 +1399,10 @@ async def _run_subprocess(
     ]
     if config.ledger is not None:
         args.extend(("--ledger", str(config.ledger)))
-    if config.network != "bridge" or config.bridge_url != TASK_DEFAULT_BRIDGE_URL:
-        args.extend(("--network", config.network, "--bridge-url", config.bridge_url))
+    # Always pass the resolved endpoint: the Sandbox runner refuses to invent a
+    # bridge URL, and omitting it when it matches the default made every live
+    # task fail its preflight ("private bridge URL is invalid").
+    args.extend(("--network", config.network, "--bridge-url", config.bridge_url))
     if config.research_proxy:
         args.extend(("--research-proxy", config.research_proxy))
     if config.skills_dir is not None:

@@ -324,6 +324,10 @@ async def test_task_success_enqueues_one_ack_summary_and_documents(
         str(int(agent_tasks.TASK_TIMEOUT_SECONDS)),
         "--ledger",
         str(ledger.resolve()),
+        "--network",
+        "bridge",
+        "--bridge-url",
+        agent_tasks.TASK_DEFAULT_BRIDGE_URL,
     )
     assert calls[0]["kwargs"]["stdin"] is agent_tasks.subprocess.DEVNULL
     assert _TOKEN_CONTENT not in repr(logs)
@@ -500,7 +504,9 @@ async def test_nonzero_with_verified_partial_report_delivers_honest_partial(
     prompt = "১০টি জার্মান বিশ্ববিদ্যালয় নিয়ে গবেষণা রিপোর্ট তৈরি করো"
     slug = agent_tasks._task_slug("12345", prompt)
     report = tmp_path / "partial_research.md"
-    report.write_text("# Verified partial research\n\nSource: https://example.de\n", encoding="utf-8")
+    report.write_text(
+        "# Verified partial research\n\nSource: https://example.de\n", encoding="utf-8"
+    )
     blocked = tmp_path / "blocked.html"
     blocked.write_bytes(b"")
     _write_manifest(
@@ -674,9 +680,7 @@ async def _async_value(value: Any) -> Any:
     return value
 
 
-async def test_research_and_build_commands_schedule_background_work(
-    fake_deps, monkeypatch
-) -> None:
+async def test_research_and_build_commands_schedule_background_work(fake_deps, monkeypatch) -> None:
     research: list[tuple[str, str, list[str]]] = []
     builds: list[tuple[str, str | None, str]] = []
     monkeypatch.setattr(
