@@ -28,27 +28,27 @@ def _load_bridge() -> ModuleType:
 bridge = _load_bridge()
 
 
-def test_bridge_limits_default_approved_trial_ceiling() -> None:
+def test_bridge_limits_default_approved_ceiling() -> None:
     limits = bridge.bridge_limits_from_env({})
-    assert limits.max_requests == 1000
-    assert limits.max_input_tokens == 10_000_000
-    assert limits.max_output_tokens == 500_000
-    assert limits.max_cost_usd == 1.0
+    assert limits.max_requests == 2000
+    assert limits.max_input_tokens == 30_000_000
+    assert limits.max_output_tokens == 1_500_000
+    assert limits.max_cost_usd == 2.0
 
 
-def test_bridge_limits_accept_exact_approved_trial_ceiling() -> None:
+def test_bridge_limits_accept_exact_approved_ceiling() -> None:
     limits = bridge.bridge_limits_from_env(
         {
-            "SAHAYAK_BRIDGE_MAX_REQUESTS": "1000",
-            "SAHAYAK_BRIDGE_MAX_INPUT_TOKENS": "10000000",
-            "SAHAYAK_BRIDGE_MAX_OUTPUT_TOKENS": "500000",
-            "SAHAYAK_BRIDGE_MAX_COST_USD": "1.0",
+            "SAHAYAK_BRIDGE_MAX_REQUESTS": "2000",
+            "SAHAYAK_BRIDGE_MAX_INPUT_TOKENS": "30000000",
+            "SAHAYAK_BRIDGE_MAX_OUTPUT_TOKENS": "1500000",
+            "SAHAYAK_BRIDGE_MAX_COST_USD": "2.0",
         }
     )
-    assert limits.max_requests == 1000
-    assert limits.max_input_tokens == 10_000_000
-    assert limits.max_output_tokens == 500_000
-    assert limits.max_cost_usd == 1.0
+    assert limits.max_requests == 2000
+    assert limits.max_input_tokens == 30_000_000
+    assert limits.max_output_tokens == 1_500_000
+    assert limits.max_cost_usd == 2.0
 
 
 def test_bridge_limits_accept_lower_overrides() -> None:
@@ -69,17 +69,17 @@ def test_bridge_limits_accept_lower_overrides() -> None:
 @pytest.mark.parametrize(
     "env",
     [
-        {"SAHAYAK_BRIDGE_MAX_REQUESTS": "1001"},
+        {"SAHAYAK_BRIDGE_MAX_REQUESTS": "2001"},
         {"SAHAYAK_BRIDGE_MAX_REQUESTS": "0"},
         {"SAHAYAK_BRIDGE_MAX_REQUESTS": "-1"},
         {"SAHAYAK_BRIDGE_MAX_REQUESTS": "four"},
-        {"SAHAYAK_BRIDGE_MAX_INPUT_TOKENS": "10000001"},
+        {"SAHAYAK_BRIDGE_MAX_INPUT_TOKENS": "30000001"},
         {"SAHAYAK_BRIDGE_MAX_INPUT_TOKENS": "0"},
         {"SAHAYAK_BRIDGE_MAX_INPUT_TOKENS": "-1"},
-        {"SAHAYAK_BRIDGE_MAX_OUTPUT_TOKENS": "500001"},
+        {"SAHAYAK_BRIDGE_MAX_OUTPUT_TOKENS": "1500001"},
         {"SAHAYAK_BRIDGE_MAX_OUTPUT_TOKENS": "0"},
         {"SAHAYAK_BRIDGE_MAX_OUTPUT_TOKENS": "-1"},
-        {"SAHAYAK_BRIDGE_MAX_COST_USD": "1.01"},
+        {"SAHAYAK_BRIDGE_MAX_COST_USD": "2.01"},
         {"SAHAYAK_BRIDGE_MAX_COST_USD": "0"},
         {"SAHAYAK_BRIDGE_MAX_COST_USD": "-0.01"},
         {"SAHAYAK_BRIDGE_MAX_COST_USD": "nan"},
