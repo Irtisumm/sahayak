@@ -97,7 +97,7 @@ async def main() -> int:
         if seed_dir.exists():
             shutil.rmtree(seed_dir)
         seed_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(manual_seed, seed_dir / manual_seed.name)
+        shutil.copytree(manual_seed, seed_dir, dirs_exist_ok=True)
         inherited: list[dict[str, object]] = []
         count = sum(1 for path in seed_dir.rglob("*") if path.is_file())
         print(f"SEED(manual) {seed_dir} files={count}", flush=True)
