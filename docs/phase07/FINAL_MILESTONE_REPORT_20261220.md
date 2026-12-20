@@ -145,6 +145,37 @@ active sandbox. That is a deliberate constraint, not a defect; production
 serializes earlier with `task_control` (owner gets a busy reply). The run was
 re-queued after A finished.
 
+Re-run `task-9efc4c36d7df8a63` (deployment d172f2f0, 09:23–09:29 UTC, 315 s,
+32 requests, 556,948 input tokens, hermes exit 0) built and verified
+expense-manager v2 and delivered 4 artifacts to Telegram:
+
+- 7/7 tests pass (`test_output.txt`: add, total, category filter, CSV export,
+  empty list, date-range filter, special-character round-trip).
+- `npx tsc --noEmit` clean (`build_output.txt`), compiled `dist/` present.
+- `PREVIEW.md` run instructions (npm start → http://localhost:3000), Bengali
+  category labels in the UI.
+- Evidence: `docs/phase07/acceptance/evidence/task-9efc4c36d7df8a63/`.
+
+One defect found *because of* this run and fixed: the acceptance validator's
+keyword scan read the runtime-guard boilerplate (which mentions PDF/Excel for
+every task) and demanded a PDF + XLSX from the coding task, marking a genuinely
+successful run `failed`. The scan now reads only the owner's own request
+(deployment 9dec12f8).
+
+## 5a. Deployments today (chronological)
+
+| Deployment | Change |
+|---|---|
+| `94df669c` | Authorized budget ceilings + always-deliver guard |
+| `ea4c3ec9` | `SAHAYAK_TASK_TIMEOUT_SECONDS=3000` |
+| `4ba301f8` | Neutral egress wording + ceiling tests |
+| `3c3fb780` | Always pass `--bridge-url` (restored agent tasks) |
+| `163ac6a2` | 16k per-response output cap + chunked writes |
+| `240c5853` | Context-budget + PDF-font rules |
+| `6739f5f4` | Batch-research guard rule |
+| `d172f2f0` | Concrete wall-clock budget in every task prompt |
+| `9dec12f8` | Validator scans only the owner request |
+
 ## 6. Hosting impact
 
 - One service (`sahaya-prod`) and one volume — unchanged. Sandboxes remain
