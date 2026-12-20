@@ -63,7 +63,11 @@ TASK_RUNTIME_GUARD = (
     "plus a section listing every URL you attempted and the exact error each returned — is a "
     "success. Ending the task without the requested files is a failure. Prepare the PDF/Excel/"
     "report tooling early (python with the preinstalled libraries) and fill it with whatever you "
-    "have verified, rather than abandoning the deliverables when live sources are blocked."
+    "have verified, rather than abandoning the deliverables when live sources are blocked.\n"
+    "Time budget rule: finish collecting data by roughly HALF of your available runtime, then "
+    "stop collecting and write the deliverables with what you have. Do not let fetching consume "
+    "the entire session - a complete deliverable built from partial verified data beats an "
+    "exhausted session with no files."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so
@@ -76,6 +80,8 @@ TASK_DEFAULT_BRIDGE_URL = (
 TASK_INTERNAL_NETWORK = "sahayak-hermes-internal"
 TASK_INTERNAL_BRIDGE_URL = "http://172.30.0.2:8791/v1"
 TASK_INTERNAL_RESEARCH_PROXY = "http://172.30.0.3:3128"
+
+
 def _env_task_timeout_seconds() -> float:
     """Worker wall-clock budget, owner-configurable and bounded.
 
