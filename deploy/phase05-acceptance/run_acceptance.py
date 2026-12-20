@@ -1320,7 +1320,11 @@ def validate_task(
                 f"{len(nonempty)}/{len(files)} non-empty artifact(s)",
             )
         )
-        prompt = task.prompt.casefold()
+        # The runtime guard appended by the agent-task path mentions PDF/Excel
+        # tooling for every task; keyword checks must look only at the owner's
+        # own request, not the boilerplate, or every custom task "requires" a
+        # PDF and XLSX it never asked for.
+        prompt = task.prompt.split("\n\nRuntime rules for this task:", 1)[0].casefold()
         pdfs = [(rel, path) for rel, path in nonempty if path.suffix.lower() == ".pdf"]
         xlsx = [(rel, path) for rel, path in nonempty if path.suffix.lower() == ".xlsx"]
         html = [(rel, path) for rel, path in nonempty if path.suffix.lower() in {".html", ".htm"}]
