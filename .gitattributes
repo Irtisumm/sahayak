@@ -3,4 +3,13 @@
 *.txt text eol=lf
 *.sha256 text eol=lf
 *.yaml text eol=lf
-*.yml text eol=lf*.sh text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+
+# Acceptance evidence and images are binary: never normalize their bytes.
+*.pdf binary
+*.xlsx binary
+*.docx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
