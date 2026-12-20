@@ -17,11 +17,20 @@ RUN apt-get update \
       nodejs \
       npm \
       ca-certificates \
+      fontconfig \
       fonts-liberation \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /etc/hermes \
  && printf '%s\n' /usr/bin/chromium > /etc/hermes/chromium-executable-path \
  && chmod 0644 /etc/hermes/chromium-executable-path
+
+# Bengali-capable font (Noto Sans Bengali, SIL OFL 1.1 — see fonts/OFL.txt).
+# System-installed so Chromium/HTML previews shape Bengali correctly, and
+# discoverable at /usr/local/share/fonts/sahayak-bengali/ for ReportLab
+# TTFont/pdfmetrics embedding in PDF deliverables.
+COPY fonts/ /usr/local/share/fonts/sahayak-bengali/
+RUN chmod 0644 /usr/local/share/fonts/sahayak-bengali/*.ttf \
+ && fc-cache -f
 
 # Hermes's launcher reads the baked marker above; keep the Playwright-style path for
 # any browser harness that expects a browser store under the Hermes tools directory.
@@ -32,6 +41,7 @@ USER 10001:10001
 RUN chromium --version \
  && node --version \
  && npm --version \
+ && fc-list | grep -qi bengali \
  && chromium --headless --no-sandbox --disable-gpu --dump-dom \
       'data:text/html,<html><body><h1>SAHAYAK_BROWSER_OK</h1></body></html>' \
       | grep -q SAHAYAK_BROWSER_OK

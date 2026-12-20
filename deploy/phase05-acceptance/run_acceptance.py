@@ -1301,6 +1301,34 @@ def _xlsx_parts(path: Path) -> tuple[list[str], str]:
     return issues, "\n".join(text_parts)
 
 
+def _ooxml_document_parts(path: Path, *, required: tuple[str, ...], kind: str) -> list[str]:
+    """Minimal structural check for a single-part OOXML document (docx/pptx)."""
+
+    issues: list[str] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                issues.append(f"corrupt member {bad}")
+            names = set(zf.namelist())
+            for part in ("[Content_Types].xml", *required):
+                if part not in names:
+                    issues.append(f"missing {part}")
+            if not any(name.startswith("_rels/") for name in names):
+                issues.append("missing _rels")
+            if kind == "word":
+                document = zf.read("word/document.xml") if "word/document.xml" in names else b""
+                if b"<w:document" not in document[:2048]:
+                    issues.append("word/document.xml is not a Word document")
+            if kind == "presentation":
+                pres = zf.read("ppt/presentation.xml") if "ppt/presentation.xml" in names else b""
+                if b"<p:presentation" not in pres[:2048]:
+                    issues.append("ppt/presentation.xml is not a presentation")
+    except zipfile.BadZipFile as exc:
+        issues.append(f"bad zip: {exc}")
+    return issues
+
+
 def validate_task(
     task: AcceptanceTask,
     task_dir: Path,
@@ -1343,6 +1371,22 @@ def validate_task(
             issues, _text = _xlsx_parts(path)
             checks.append(
                 Check(f"custom:{rel}:xlsx", not issues, "; ".join(issues) or "OOXML parts ok")
+            )
+        docx_files = [(rel, path) for rel, path in nonempty if path.suffix.lower() == ".docx"]
+        for rel, path in docx_files:
+            issues = _ooxml_document_parts(path, required=("word/document.xml",), kind="word")
+            checks.append(
+                Check(f"custom:{rel}:docx", not issues, "; ".join(issues) or "OOXML parts ok")
+            )
+        pptx_files = [(rel, path) for rel, path in nonempty if path.suffix.lower() == ".pptx"]
+        for rel, path in pptx_files:
+            issues = _ooxml_document_parts(
+                path,
+                required=("ppt/presentation.xml", "ppt/slides/slide1.xml"),
+                kind="presentation",
+            )
+            checks.append(
+                Check(f"custom:{rel}:pptx", not issues, "; ".join(issues) or "OOXML parts ok")
             )
         checks.append(Check("validation:all", all(c.ok for c in checks), ""))
         return all(c.ok for c in checks), checks

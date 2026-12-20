@@ -84,11 +84,14 @@ TASK_RUNTIME_GUARD = (
     "pages that genuinely need JavaScript rendering, and even then save the page to a file and "
     "print only the extracted lines. Never let a terminal command dump a whole HTML page - "
     "redirect large output to a file and print just the counts and lines you need.\n"
-    "PDF font rule: the PDF toolchain has no Bengali font. Before writing a PDF, check with "
-    "`fc-list | grep -i -E 'beng|noto'` (or try the font with the PDF library). If no Bengali-"
-    "capable font is installed, write the PDF entirely in English (tables, headers, sources) so "
-    "nothing renders as empty boxes, and put any Bengali summary in the accompanying Markdown "
-    "file instead. Never ship a PDF whose text renders as ■ characters."
+    "PDF font rule: a Bengali-capable font may or may not be installed in this image. Check first: "
+    "`fc-list | grep -i bengali` and look for /usr/local/share/fonts/sahayak-bengali/"
+    "NotoSansBengali-Regular.ttf (plus -Bold.ttf). If present, embed it for Bengali text "
+    "(ReportLab: pdfmetrics.registerFont(TTFont('NotoSansBengali', path)) and use that font for "
+    "Bengali runs; fpdf2: pdf.add_font('NotoSansBengali', '', path) then set_font). If no "
+    "Bengali font is installed, write the PDF entirely in English (tables, headers, sources) "
+    "and put any Bengali summary in the accompanying Markdown file instead. Never ship a PDF "
+    "whose text renders as ■ characters."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so
