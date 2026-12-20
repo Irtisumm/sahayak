@@ -87,12 +87,14 @@ TASK_RUNTIME_GUARD = (
     "redirect large output to a file and print just the counts and lines you need.\n"
     "PDF font rule: a Bengali-capable font may or may not be installed in this image. Check first: "
     "`fc-list | grep -i bengali` and look for /usr/local/share/fonts/sahayak-bengali/"
-    "NotoSansBengali-Regular.ttf (plus -Bold.ttf). If present, embed it for Bengali text "
-    "(ReportLab: pdfmetrics.registerFont(TTFont('NotoSansBengali', path)) and use that font for "
-    "Bengali runs; fpdf2: pdf.add_font('NotoSansBengali', '', path) then set_font). If no "
-    "Bengali font is installed, write the PDF entirely in English (tables, headers, sources) "
-    "and put any Bengali summary in the accompanying Markdown file instead. Never ship a PDF "
-    "whose text renders as ■ characters."
+    "NotoSansBengali-Regular.ttf (plus -Bold.ttf). For Bengali text in a PDF use fpdf2 with "
+    "HarfBuzz shaping (uharfbuzz is installed): pdf.add_font('NotoSansBengali', '', path); "
+    "pdf.set_font('NotoSansBengali', size=...); pdf.set_text_shaping(True) - this shapes matras "
+    "and conjuncts correctly. Do NOT render Bengali with ReportLab's TTFont (no complex-script "
+    "shaping: vowel signs and conjuncts appear in the wrong order); ReportLab is fine for "
+    "English-only PDFs. If no Bengali font is installed, write the PDF entirely in English "
+    "(tables, headers, sources) and put any Bengali summary in the accompanying Markdown file "
+    "instead. Never ship a PDF whose text renders as ■ characters."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so

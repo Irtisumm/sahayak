@@ -42,6 +42,17 @@ RUN /opt/hermes/.venv/bin/python -m pip install --no-cache-dir --disable-pip-ver
       --no-deps browser-harness==0.1.16 \
  && /opt/hermes/.venv/bin/python -c "import importlib.metadata as m; assert m.version('browser-harness') == '0.1.16', m.version('browser-harness')"
 
+# HarfBuzz shaping for Bengali PDF text: fpdf2's set_text_shaping(True) needs
+# uharfbuzz (cp311-abi3 wheel, works on Python 3.14). Installed into both
+# interpreters the worker can call: the Hermes venv and the system python3
+# that carries fpdf2/ReportLab/openpyxl from the acceptance image.
+RUN /opt/hermes/.venv/bin/python -m pip install --no-cache-dir --disable-pip-version-check \
+      uharfbuzz==0.57.0 \
+ && /usr/local/bin/python3 -m pip install --no-cache-dir --disable-pip-version-check \
+      uharfbuzz==0.57.0 \
+ && /opt/hermes/.venv/bin/python -c "import uharfbuzz, fpdf; print('shaping', uharfbuzz.__version__, fpdf.__version__)" \
+ && /usr/local/bin/python3 -c "import uharfbuzz, fpdf; print('shaping', uharfbuzz.__version__, fpdf.__version__)"
+
 # Hermes's launcher reads the baked marker above; keep the Playwright-style path for
 # any browser harness that expects a browser store under the Hermes tools directory.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/tools
