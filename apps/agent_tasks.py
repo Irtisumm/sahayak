@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from apps import skill_capture, task_control, task_records, task_recovery, website_publishing
@@ -52,7 +52,10 @@ TASK_RUNTIME_GUARD = (
     "load in the browser (chrome-error, blank, or timeout), do NOT conclude the site blocks "
     "you. Retry the same URL with a plain Python HTTP fetch (python3 urllib/urllib.request) — "
     "Python's HTTP stack usually succeeds where the browser engine cannot. Parse the fetched "
-    "HTML for the facts you need. Only after BOTH the browser and a python fetch fail may you "
+    "HTML for the facts you need. If python itself fails to resolve the hostname ('Name or "
+    "service not known'), sleep a few seconds and retry once before giving up on that host, and "
+    "look for the same facts on a different official host instead of declaring the topic "
+    "blocked. Only after BOTH the browser and a python fetch fail may you "
     "record a source as inaccessible, and quote the actual HTTP status/error you received. "
     "Never present from-memory knowledge as verified; label every unverified item explicitly "
     "and say which sources could not be fetched.\n"
@@ -98,6 +101,43 @@ TASK_DEFAULT_BRIDGE_URL = (
 TASK_INTERNAL_NETWORK = "sahayak-hermes-internal"
 TASK_INTERNAL_BRIDGE_URL = "http://172.30.0.2:8791/v1"
 TASK_INTERNAL_RESEARCH_PROXY = "http://172.30.0.3:3128"
+
+# Hermes reports these phrases when the worker session hit its context window
+# (accepted run task-47c1dd8ddc8f0d8b: "conversation ... has grown too large",
+# "Session auto-reset"). Used to distinguish an ended-session from a broken one.
+_CONTEXT_EXHAUSTED_MARKERS = (
+    "grown too large",
+    "exceeded the maximum context",
+    "session auto-reset",
+    "couldn't shrink it enough",
+)
+
+
+def _context_exhausted(manifest: RunnerManifest) -> bool:
+    """True when the worker session ended because its context window filled."""
+
+    hermes = getattr(manifest, "hermes", None) or {}
+    final_text = str(hermes.get("final_text") or "")
+    lowered = f"{getattr(manifest, 'error', None) or ''} {final_text}".lower()
+    return any(marker in lowered for marker in _CONTEXT_EXHAUSTED_MARKERS)
+
+
+def _deliverables_validated(manifest: RunnerManifest) -> bool:
+    """True when every recorded validation check except the rollup passed."""
+
+    validation = getattr(manifest, "validation", None) or {}
+    checks = validation.get("checks") or []
+    meaningful = [c for c in checks if c.get("name") != "validation:all"]
+    return bool(meaningful) and all(c.get("ok") is True for c in meaningful)
+
+
+def _autocontinue_enabled() -> bool:
+    return (os.environ.get("SAHAYAK_TASK_AUTOCONTINUE", "1").strip().lower()) not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
 
 
 def _env_task_timeout_seconds() -> float:
@@ -174,6 +214,10 @@ class ManifestArtifact(BaseModel):
 
 class RunnerManifest(BaseModel):
     """The external runner's stable result contract."""
+
+    # Extra keys (hermes frames, validation checks) are runner diagnostics; the
+    # contract stays additive so older manifests keep their existing meaning.
+    model_config = ConfigDict(extra="allow")
 
     ok: bool
     summary: str
@@ -916,6 +960,75 @@ async def _resume_from_checkpoint(
     return ResumeResult("scheduled", new_slug)
 
 
+async def _maybe_autocontinue(
+    deps: Deps,
+    chat_id: str,
+    slug: str,
+    config: AgentTaskConfig,
+    manifest: RunnerManifest,
+) -> None:
+    """Schedule ONE continuation when a context-exhausted session delivered work.
+
+    The worker's context window (not the wall clock, not a crash) is the only
+    trigger, and at most one continuation ever runs per source task: the marker
+    is written durably on the source task record before scheduling.
+    """
+
+    if not _autocontinue_enabled() or not _context_exhausted(manifest):
+        return
+    snapshot = await task_records.snapshot(deps, slug, chat_id)
+    if snapshot is None or snapshot.status != "failed":
+        return
+    if not any(artifact.get("verified") is True for artifact in snapshot.artifacts):
+        return
+    if _RESUME_INFLIGHT.get(slug):
+        return
+    new_slug = _resume_slug(chat_id, slug)
+    seed_dir, inherited, checkpoint_path = await asyncio.to_thread(
+        _stage_resume_seed, config.results_dir, new_slug, snapshot
+    )
+    try:
+        started = await task_records.autocontinue_started(deps, slug, new_slug)
+    except Exception as exc:
+        log.warning("agent_task.autocontinue_mark_failed", task_slug=slug, error=type(exc).__name__)
+        return
+    if started is not True:
+        log.info("agent_task.autocontinue_skipped", task_slug=slug, reason="already_marked")
+        return
+    prompt = task_recovery.build_resume_prompt(
+        snapshot,
+        artifacts=inherited,
+        checkpoint_path=checkpoint_path,
+    )
+    prompt += (
+        "\n\nNote: the previous session ended because its context window filled, "
+        "not because the work was impossible. Continue from the seeded files and "
+        "produce the deliverables that are still missing; verify every file you "
+        "produce before finishing."
+    )
+    background = asyncio.create_task(
+        run_resumed_agent_task(
+            deps,
+            chat_id,
+            snapshot,
+            new_slug=new_slug,
+            seed_dir=seed_dir,
+            prompt=prompt,
+            inherited_artifacts=inherited,
+        ),
+        name=f"sahayak-autocontinue-{new_slug}",
+    )
+    _BACKGROUND_TASKS.add(background)
+    _RESUME_INFLIGHT[slug] = new_slug
+    background.add_done_callback(_task_done)
+
+    def _clear(_task: asyncio.Task[None], source_id: str = slug) -> None:
+        _RESUME_INFLIGHT.pop(source_id, None)
+
+    background.add_done_callback(_clear)
+    log.info("agent_task.autocontinue_scheduled", source=slug, task_slug=new_slug)
+
+
 def _resume_slug(chat_id: str, source_task_id: str) -> str:
     digest = hashlib.sha256(
         f"{chat_id}\0resume\0{source_task_id}\0{time.time_ns()}".encode()
@@ -1129,35 +1242,63 @@ async def _run_agent_task_locked(
             await _enqueue_failure(deps, chat_id, slug, _MANIFEST_REPLY)
             return
         if not manifest.ok:
-            partial_artifacts = _partial_delivery_artifacts(
-                manifest.artifacts,
-                user_text,
-                declared_partial=manifest.partial or manifest.status == "partial",
-            )
-            if partial_artifacts:
-                await task_records.safe(
-                    "partial",
-                    task_records.mark_partial(
-                        deps,
-                        slug,
-                        partial_artifacts,
-                        "Hermes returned a non-complete manifest with verified artifacts",
-                    ),
-                )
-                await _enqueue_partial(deps, chat_id, slug, partial_artifacts)
+            # A session that produced every requested, structurally validated
+            # deliverable and only then hit the worker's context window is a
+            # completed task with an uncomfortable ending, not a failed one.
+            if _deliverables_validated(manifest) and _context_exhausted(manifest):
                 log.info(
-                    "agent_task.partial_delivered",
+                    "agent_task.validated_despite_context_reset",
                     task_slug=slug,
-                    artifacts=len(partial_artifacts),
                 )
+                # Fall through to the normal success path with an explicit
+                # note; the deliverables themselves are validated.
+                note = (
+                    "সেশনের একেবারে শেষে কর্মীর কনটেক্সট সীমা পূর্ণ হয়েছে; "
+                    "চাহিদামতো প্রতিটি ফাইল তৈরি হয়ে যাচাই হয়েছে।"
+                )
+                manifest = manifest.model_copy(
+                    update={
+                        "ok": True,
+                        "summary": f"{manifest.summary.strip()}\n\n({note})".strip(),
+                    }
+                )
+            else:
+                partial_artifacts = _partial_delivery_artifacts(
+                    manifest.artifacts,
+                    user_text,
+                    declared_partial=manifest.partial or manifest.status == "partial",
+                )
+                if partial_artifacts:
+                    await task_records.safe(
+                        "partial",
+                        task_records.mark_partial(
+                            deps,
+                            slug,
+                            partial_artifacts,
+                            "Hermes returned a non-complete manifest with verified artifacts",
+                        ),
+                    )
+                    await _enqueue_partial(deps, chat_id, slug, partial_artifacts)
+                    log.info(
+                        "agent_task.partial_delivered",
+                        task_slug=slug,
+                        artifacts=len(partial_artifacts),
+                    )
+                    await _maybe_autocontinue(
+                        deps,
+                        chat_id,
+                        slug,
+                        config,
+                        manifest,
+                    )
+                    return
+                log.warning("agent_task.manifest_not_ok", task_slug=slug)
+                await task_records.safe(
+                    "failed_manifest",
+                    task_records.mark_failed(deps, slug, "manifest_not_ok"),
+                )
+                await _enqueue_failure(deps, chat_id, slug, _FAILURE_REPLY)
                 return
-            log.warning("agent_task.manifest_not_ok", task_slug=slug)
-            await task_records.safe(
-                "failed_manifest",
-                task_records.mark_failed(deps, slug, "manifest_not_ok"),
-            )
-            await _enqueue_failure(deps, chat_id, slug, _FAILURE_REPLY)
-            return
 
         summary = _safe_delivery_text(
             manifest.summary.strip() or "কাজটি সম্পন্ন হয়েছে।",

@@ -270,6 +270,26 @@ async def mark_failed(deps: Deps, task_id: str, error: str) -> None:
         await session.commit()
 
 
+async def autocontinue_started(deps: Deps, task_id: str, continuation_task_id: str) -> bool:
+    """Record a one-shot auto-continuation link; False when one already exists."""
+
+    async with deps.session_factory() as session:
+        task = await session.get(Task, task_id)
+        if task is None:
+            return False
+        result = _as_dict(task.result)
+        existing = result.get("autocontinue")
+        if isinstance(existing, dict) and existing.get("task_id"):
+            return False
+        result["autocontinue"] = {
+            "task_id": continuation_task_id,
+            "at": _iso(_utcnow()),
+        }
+        task.result = result
+        await session.commit()
+        return True
+
+
 async def mark_cancelled(deps: Deps, task_id: str) -> None:
     async with deps.session_factory() as session:
         task = await session.get(Task, task_id)
@@ -356,9 +376,7 @@ async def seed_resumed_state(
             if text.strip()
         ]
         plan["checkpoint"] = (
-            {"path": str(resolved), "sha256": digest, "at": now}
-            if resolved is not None
-            else None
+            {"path": str(resolved), "sha256": digest, "at": now} if resolved is not None else None
         )
         plan["paused"] = False
         plan["pause_requested"] = False
@@ -405,16 +423,11 @@ async def snapshot(deps: Deps, task_id: str, chat_id: str | None = None) -> Task
             ),
             partial=bool(result.get("partial", False)),
             artifacts=artifacts,
-            error=(
-                str(task.error.get("detail", ""))
-                if isinstance(task.error, dict)
-                else None
-            ),
+            error=(str(task.error.get("detail", "")) if isinstance(task.error, dict) else None),
             cancel_requested=bool(plan.get("cancel_requested", False)),
             checkpoint=(
                 str(plan["checkpoint"].get("path"))
-                if isinstance(plan.get("checkpoint"), dict)
-                and plan["checkpoint"].get("path")
+                if isinstance(plan.get("checkpoint"), dict) and plan["checkpoint"].get("path")
                 else None
             ),
             paused=bool(plan.get("paused", False)),
