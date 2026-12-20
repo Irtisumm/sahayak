@@ -99,6 +99,26 @@ large `write_file` action mid-JSON. Fixes: per-response cap raised to 16,384 in
 the bridge, the Sandbox contract bound and the runner bootstrap; the runtime
 guard now requires large deliverables to be written in several smaller appends.
 
+Run 2 (`task-47c1dd8ddc8f0d8b`, deployment 163ac6a2, 08:05–08:19 UTC) then
+produced and delivered the full package through Telegram (outbox rows
+`partial:artifact:0..2` and the summary are `sent`):
+
+- `report.pdf` 22,595 B — 11 pages, ReportLab, valid header/EOF/page objects;
+  text extracted: universities (TUM/RWTH/Saarland), IELTS thresholds, 39 URLs.
+- `university_comparison.xlsx` 9,591 B — 17 universities, sheets
+  `Universities` + `Summary`, OOXML parts verified.
+- `application_roadmap.md` 14,091 B — timeline, costs, APS/uni-assist steps.
+
+Two quality defects remained, both now fixed by guard rules and verified in a
+following run: Bengali runs in the PDF rendered as boxes (the worker image has
+no Bengali font → the guard now requires an all-English PDF plus the Bengali
+summary in Markdown), and the session still exhausted Hermes's context window
+(1.44M input over 55 requests; per-page fetches filled the conversation → the
+guard now mandates one batch-fetch script that emits a compact JSON and forbids
+dumping whole pages). Run 3 (`task-6e14f6add06c242a`) reproduced the context
+wall (1.36M input, 13 browser_exec calls) and produced no deliverable, which
+motivated the batching rule; run 4 (`task-a9f197bb8c37e434`) executes it.
+
 ### B — coding project continuation
 
 Production task `task-2b28149692365273` (expense-manager v2) was refused with
