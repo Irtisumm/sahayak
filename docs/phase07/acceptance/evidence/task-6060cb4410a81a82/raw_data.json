@@ -1,0 +1,154 @@
+[
+  [
+    "Technische Universität München (TUM)",
+    "https://www.tum.de/en/study/studies/master-programs/cyber-security",
+    "MSc Cybersecurity",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "RWTH Aachen University",
+    "https://www.itasec.rwth-aachen.de/cms~/Itasec/En/~1nwiw/Master/~/?leng=ENW",
+    "MSc IT Security",
+    false,
+    [
+      "<urlopen error [Errno -2] Name or service not known>"
+    ]
+  ],
+  [
+    "Karlsruhe Institute of Technology (KIT)",
+    "https://gsse.cns.kit.edu/teaching_1182.php",
+    "MSc Cybersecurity",
+    false,
+    [
+      "<urlopen error [Errno -2] Name or service not known>"
+    ]
+  ],
+  [
+    "TU Darmstadt",
+    "https://www.informatik.tu-darmstadt.de/study_master/master_programmes/index.en.jsp",
+    "MSc IT Security",
+    false,
+    [
+      "HTTP Error 404: "
+    ]
+  ],
+  [
+    "Saarland University",
+    "https://www.uni-saarland.de/en/study/programmes/international-information-systems.html",
+    "Various info security programs",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "University of Bonn",
+    "https://net.cs.uni-bonn.de/wede/lehrveranstaltungen/master-study-programme/computer-and-communication-security-m-sc",
+    "MSc Computer and Communication Security",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "Bielefeld University",
+    "https://www.uni-bielefeld.de/fakultaeten/wirtschaftswissenschaften/cees/teaching/master/profilrichtungen/it-security.html",
+    "MSc IT Security",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "Technische Universität Berlin",
+    "https://www.eecs.tu-berlin.de/menue/studiengaenge/abschlussprogramm/angebot/modulhandbuecher/it_security/",
+    "MSc IT Security",
+    true,
+    [
+      "<div class=\"header__metaItem signLanguage\">",
+      "<a class=\"header__metaItemLink link--noUnderline js-metaSignLanguageLink\" rel=\"nofollow\" href=\"/footer/barrierefreiheit/gebaerdensprache\"><span class=\"icon--hands-solid\"></span>Geb rdensprache</a>",
+      "<div class=\"header__metaItem easyLanguage\">",
+      "<a class=\"header__metaItemLink link--noUnderline js-metaEasyLanguageLink\" rel=\"nofollow\" href=\"/footer/barrierefreiheit/leichte-sprache\"><span class=\"icon--book-open-reader-solid\"></span>Leichte Sprache</a>",
+      "<div class=\"header__metaItem header__metaItem--last js-metaLanguageSwitch\"><div class=\"languageMenu\"><div class=\"languageMenu__item  languageMenu__item--active\"><a href=\"/eecs\" title=\"Deutsch\" class=\"link link--noUnderline\">DE</a></div><div class=\"languageMenu__item \"><a href=\"/en/eecs\" title=\"English\" class=\"link link--noUnderline\">EN</a></div></div></div>",
+      "<a href=\"/studieren/studienangebot/gesamtes-studienangebot?tx_tubstudypaths_studypathlist%5Bfilter%5D%5B0%5D=degreeType%3AMaster&amp;cHash=c4303a3c4d1183bb24e5a51eef0281d9\"",
+      ">Masterstudieng nge",
+      "<a href=\"/studieren/bewerben-und-einschreiben/bewerbung-einschreibung-master\"",
+      ">Bewerbung &amp; Einschreibung Master",
+      "<a href=\"/eecs/studium-lehre/studienangebot/masterstudiengaenge\"",
+      ">Masterstudieng nge",
+      "data-duration=\"10\"",
+      "FAK IV-Masterstudium? FAQ zu Bewerbung & Zulassung",
+      "</h3><div class=\"teaser__text\"><p>Sie erw gen ein FAK IV-Masterstudium? Dann lesen Sie bitte die von uns umf nglich beantworteten Studieninteressierten-FAQ zu Bewerbung &amp; Zulassung!</p></div><div class=\"teaser__buttonWrapper\"><a href=\"/eecs/studium-lehre/studienangebot/masterstudiengaenge/faq-bewerbung-zulassung-master\" class=\"teaser__link\"><span class=\"button\">zu den FAQ</span></a></div></div></div></div></div><div class=\"swiper-pagination\"><div class=\"swiper-pagination-bullets\"></div><div class=\"swiper-button swiper-button-prev icon icon--angle-left\"></div><div class=\"swiper-button swiper-button-next icon icon--angle-right\"></div></div></div><div class=\"container\"><div class=\"slider slider--nav js-slider-nav slider--count2\"><div class=\"swiper-wrapper\"><div class=\"slider__item swiper-slide\" data-index=\"0\"><div class=\"slider__itemIndexTitle\">",
+      "FAQ: Vor Bewerbung zum FAK IV-Master bitte lesen!",
+      "(max-width: 991px) calc(100vw - 40px)\" alt=\"Studierende der Technischen Universit t Berlin auf dem Campus\" src=\"https://www.static.tu.berlin/fileadmin/www/_processed_/4/e/csm_TUPR20181001_Campusleben_83_e0b20b39b1.jpg\" width=\"960\" height=\"625\" /><small class=\"copyright\"><i>&copy;</i>&nbsp;Felix Noak</small></figure><div class=\"teaser__content\"><h3 class=\"teaser__header\">Studieninteressierte</h3><div class=\"teaser__text\"><p>Sie interessieren sich f r einen unsere Bachelor- oder Masterstudieng nge? Hier finden Sie n here Informationen.</p></div><footer class=\"teaser__buttonWrapper\"><a href=\"/eecs/studium-lehre/studienangebot/studieninteressierte\" class=\"teaser__link\" title=\"Studieninteressierte\"><span class=\"button \">mehr</span></a></footer></div></article></div></div></div><div class=\"grid__column grid__column--xl-3 grid__column--lg-6\"><div id=\"c1745674\" class=\"frame frame--type-teaser\"><div class=\"tx_freeteaser\"><article",
+      "(max-width: 991px) calc(100vw - 40px)\" title=\"190204_Mentoring-Logo_rgb\" src=\"https://www.static.tu.berlin/fileadmin/www/_processed_/0/4/csm_190204_Mentoring-Logo_rgb_07a5af82e6.png\" width=\"960\" height=\"645\" alt=\"\" /></figure><div class=\"teaser__content\"><h3 class=\"teaser__header\">Mentoring FAK IV</h3><div class=\"teaser__text\"><p>Ob frisch immatrikuliert oder h heres Semester: informieren Sie sich  ber unsere vielf ltigen Mentoring-Angebote zur Orientierung im Studium   oder werden Sie selbst Mentor*in!</p></div><footer class=\"teaser__buttonWrapper\"><a href=\"/eecs/mentoring\" class=\"teaser__link\"><span class=\"button \">Webseite</span></a></footer></div></article></div></div></div><div class=\"grid__column grid__column--xl-3 grid__column--lg-6\"><div id=\"c696940\" class=\"frame frame--type-teaser\"><div class=\"tx_freeteaser\"><article",
+      "(max-width: 991px) calc(100vw - 40px)\" title=\"Studierende auf dem Campus der Technischen Universit t Berlin\" alt=\"Studierende auf dem Campus der Technischen Universit t Berlin mit einer Campuskarte in der Hand\" src=\"https://www.static.tu.berlin/fileadmin/www/_processed_/8/e/csm_AllgemeineStudienberatung-PhilippArnoldtPhotography-284_02600ecd5b.jpg\" width=\"960\" height=\"641\" /><small class=\"copyright\"><i>&copy;</i>&nbsp;Philipp Arnoldt</small></figure><div class=\"teaser__content\"><h3 class=\"teaser__header\">Studium &amp; Praktikum im Ausland</h3><div class=\"teaser__text\"><p>Angebote und Anlaufstellen zu einem Austauschsemester an der TU Berlin (Incoming) oder zum Studium oder Praktikum im Ausland (Outgoing)</p></div><footer class=\"teaser__buttonWrapper\"><a href=\"/eecs/studium-lehre/studium-praktikum-im-ausland\" title=\"Studium &amp; Praktikum im Ausland\" class=\"teaser__link\"><span class=\"button \">mehr</span></a></footer></div></article></div></div></div><div class=\"grid__column grid__column--xl-3 grid__column--lg-6\"><div id=\"c706729\" class=\"frame frame--type-teaser\"><div class=\"tx_freeteaser\"><article"
+    ]
+  ],
+  [
+    "University of Hagen (FernUni)",
+    "https://www.inf Fernuni-hagen.de/security-computing/master",
+    "MSc Secure Computing",
+    false,
+    [
+      "URL can't contain control characters. 'www.inf Fernuni-hagen.de' (found at least ' ')"
+    ]
+  ],
+  [
+    "Leibniz University Hannover",
+    "https://www.isc.uni-hannover.de/en/master.html",
+    "MSc IT Security",
+    false,
+    [
+      "<urlopen error [Errno -2] Name or service not known>"
+    ]
+  ],
+  [
+    "University of Bamberg",
+    "https://www.uni-bamberg.de/en/information-security/",
+    "MSc Information Systems Security",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "TU Dresden",
+    "https://tu-dresden.de/ing/informatik/smt/gdi/education/master",
+    "MSc IT Security",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "University of Kassel",
+    "https://www.uni-kassel.de/de/e-governatium/dokumente/Studienangebot-Studiengaenge/Sicherheit-in-der-Datenverarbeitung-SiW.pdf",
+    "MSc IT Security",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "Friedrich-Alexander-Universität Erlangen-Nürnberg",
+    "https://www.cs.fau.de/en/study/master-programmes/",
+    "MSc IT Security",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ],
+  [
+    "University of Münster",
+    "https://www.wi.uni-muenster.de/de/institut/isys/lehre/module/master-it-security",
+    "MSc IT Security",
+    false,
+    [
+      "HTTP Error 404: Not Found"
+    ]
+  ]
+]

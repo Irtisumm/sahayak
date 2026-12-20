@@ -70,7 +70,18 @@ TASK_RUNTIME_GUARD = (
     "Large-write rule: never emit one enormous tool call. Create each deliverable with a short "
     "first write (a header or the generator script), then extend it with follow-up appends of a "
     "few thousand characters each. A single very large write can be cut off mid-action and the "
-    "whole deliverable is lost; several small writes always land."
+    "whole deliverable is lost; several small writes always land.\n"
+    "Context budget rule: the conversation itself has a hard size limit. Never print or read a "
+    "whole fetched HTML page into the conversation — save it to a file and print at most the "
+    "extracted lines you need. Keep tool output short (a few dozen lines), write intermediate "
+    "data to JSON files, and re-read only a small slice of a file instead of the whole file. If "
+    "you are asked to 'summarize' or 'read' a large artifact, process it with a python script "
+    "that prints only the result.\n"
+    "PDF font rule: the PDF toolchain has no Bengali font. Before writing a PDF, check with "
+    "`fc-list | grep -i -E 'beng|noto'` (or try the font with the PDF library). If no Bengali-"
+    "capable font is installed, write the PDF entirely in English (tables, headers, sources) so "
+    "nothing renders as empty boxes, and put any Bengali summary in the accompanying Markdown "
+    "file instead. Never ship a PDF whose text renders as ■ characters."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so

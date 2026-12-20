@@ -79,5 +79,58 @@ awesome-harness-engineering patterns.
 
 ## 5. Acceptance workflows
 
-Fill in from live runs: A (15 German public universities research package),
-B (coding/expense app follow-up), plus previously verified C–J evidence.
+### A — 15 German public universities (research package)
+Run 1 (`task-6060cb4410a81a82`, deployment 3c3fb780, 2026-12-20 07:49–08:02 UTC)
+went through the real production path (Settings → Deps → AgentTaskConfig →
+Railway Sandbox → bridge). Evidence kept in
+`docs/phase07/acceptance/evidence/task-6060cb4410a81a82/`:
+
+- `university_comparison.xlsx` (11,247 B) — valid OOXML, sheets `Universities`
+  (15 universities × 13 columns) and `Summary` (key statistics). First time the
+  Excel deliverable was actually produced by the worker.
+- `raw_data.json` (8,734 B) — 15 universities with source URLs and per-source
+  fetch errors (only 1 of 15 pages fetched cleanly in that run).
+- `create_excel.py`, `manifest.json` (status `failed`, `hermes.exit_code=1`,
+  77 requests, 785 s, `tool_errors=[write_file]`).
+
+Root cause of that failure: `hermes.final_text` = "The model's action arrived
+cut off partway through…", i.e. the 8,192-token per-response cap truncated a
+large `write_file` action mid-JSON. Fixes: per-response cap raised to 16,384 in
+the bridge, the Sandbox contract bound and the runner bootstrap; the runtime
+guard now requires large deliverables to be written in several smaller appends.
+
+### B — coding project continuation
+
+Production task `task-2b28149692365273` (expense-manager v2) was refused with
+`SandboxRunError: sandbox active-state lock timed out`: the Sandbox runner
+serializes create→exec→destroy because the in-image Railway CLI tracks a single
+active sandbox. That is a deliberate constraint, not a defect; production
+serializes earlier with `task_control` (owner gets a busy reply). The run was
+re-queued after A finished.
+
+## 6. Hosting impact
+
+- One service (`sahaya-prod`) and one volume — unchanged. Sandboxes remain
+  ephemeral and are destroyed on every exit path.
+- `sahayak-research-proxy` exists as a separate private-only service from the
+  capability sprint. It is not used by production Sandbox tasks (the bridge
+  worker profile has its own egress); estimate ≈$1–3/month at its current
+  idle footprint. Keep or delete is an owner decision.
+- Per-task wall clock is now 3,000 s instead of 900 s. This changes no Railway
+  plan dimension; it only allows longer Sandbox sessions (billed as before per
+  Sandbox runtime).
+- The budget increase changes provider spend only up to the authorized
+  $2.00/24 h cap.
+
+## 7. Remaining blockers and owner decisions
+
+1. Worker source verification: in run A/1 only 1 of 15 official pages fetched
+   cleanly from the Sandbox (some DNS failures inside the worker). Browser
+   pages load, python fetches are intermittent. Recommended next step: add a
+   DNS-level retry in the egress-fallback protocol, or point worker HTTP(S) at
+   the deployed research-proxy (needs a proxy-aware Sandbox bootstrap).
+2. Concurrency: one Sandbox task at a time by CLI design. Parallel work would
+   need either multiple Task runner slots with explicit owner approval or
+   project-level queuing.
+3. Hermes Mobile/Desktop/Web App integration stays deferred (owner decision).
+

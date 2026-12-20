@@ -19,7 +19,7 @@ from apps.agent_tasks import AgentTaskConfig, run_agent_task  # noqa: E402
 from core.config import Settings  # noqa: E402
 from core.deps import Deps  # noqa: E402
 
-PROMPT_PATH = Path("/tmp/acc_research_prompt.txt")
+PROMPT_PATH = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/acc_research_prompt.txt")
 
 
 async def main() -> int:
