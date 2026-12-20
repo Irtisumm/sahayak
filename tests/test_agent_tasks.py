@@ -321,7 +321,7 @@ async def test_task_success_enqueues_one_ack_summary_and_documents(
         "--model",
         "sahayak-qwen37-flash",
         "--timeout",
-        "900",
+        str(int(agent_tasks.TASK_TIMEOUT_SECONDS)),
         "--ledger",
         str(ledger.resolve()),
     )

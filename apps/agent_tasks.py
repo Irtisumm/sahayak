@@ -69,7 +69,23 @@ TASK_DEFAULT_BRIDGE_URL = (
 TASK_INTERNAL_NETWORK = "sahayak-hermes-internal"
 TASK_INTERNAL_BRIDGE_URL = "http://172.30.0.2:8791/v1"
 TASK_INTERNAL_RESEARCH_PROXY = "http://172.30.0.3:3128"
-TASK_TIMEOUT_SECONDS = 15 * 60.0
+def _env_task_timeout_seconds() -> float:
+    """Worker wall-clock budget, owner-configurable and bounded.
+
+    Live evidence (research run r6): a genuine 15-university research task
+    collected its source data but exceeded the legacy 900 s ceiling while
+    writing deliverables. Research/coding workloads need more headroom; the
+    bound stays explicit (300..3600 s) so a stuck worker cannot run forever.
+    """
+    raw = os.environ.get("SAHAYAK_TASK_TIMEOUT_SECONDS", "1800").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 1800.0
+    return min(max(value, 300.0), 3600.0)
+
+
+TASK_TIMEOUT_SECONDS = _env_task_timeout_seconds()
 _FAILURE_REPLY = "দুঃখিত, কাজটি সম্পন্ন করা যায়নি। পরে আবার চেষ্টা করুন।"
 _TIMEOUT_REPLY = "কাজটি নির্ধারিত সময়ের মধ্যে শেষ হয়নি, তাই থামিয়ে দেওয়া হয়েছে।"
 _MANIFEST_REPLY = "কাজটি শেষ হয়েছে, কিন্তু ফলাফলের ফাইল পাওয়া যায়নি।"
