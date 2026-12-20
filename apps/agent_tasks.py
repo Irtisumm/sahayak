@@ -30,6 +30,7 @@ from apps import skill_capture, task_control, task_records, task_recovery, websi
 from apps.cloud_artifacts import config_from_settings, persist_task_artifacts
 from core.cloud.errors import CloudArtifactError, safe_log_fields
 from core.db.models import Outbox
+from core.hermes_runtime.railway_sandbox import SandboxError, validate_research_proxy_url
 from core.memory.facts import contains_secret
 from core.publishing.beacon import safe_log_fields as beacon_safe_log_fields
 
@@ -474,7 +475,16 @@ def _valid_worker_configuration(
         skills_dir.is_absolute() and skills_dir.is_dir() and not skills_dir.is_symlink()
     )
     if network == "bridge":
-        return bool(bridge_url) and not research_proxy and skills_valid
+        # The Sandbox bridge profile may route public research through the
+        # Railway-private research proxy (validated exact endpoint) or leave
+        # the proxy off; nothing else is accepted.
+        proxy_valid = True
+        if research_proxy:
+            try:
+                validate_research_proxy_url(research_proxy)
+            except SandboxError:
+                proxy_valid = False
+        return bool(bridge_url) and proxy_valid and skills_valid
     return (
         network == TASK_INTERNAL_NETWORK
         and bridge_url == TASK_INTERNAL_BRIDGE_URL

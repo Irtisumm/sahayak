@@ -34,6 +34,7 @@ from core.hermes_runtime.railway_sandbox import (  # noqa: E402
     SandboxError,
     parse_bootstrap_env_file,
     validate_bridge_url,
+    validate_research_proxy_url,
 )
 
 RESULT_MARKER = "SAHAYAK_SANDBOX_RESULT_JSON="
@@ -360,11 +361,16 @@ def main(argv: list[str] | None = None) -> int:
     ):
         print("sahayak-sandbox-task: worker token file unavailable", file=sys.stderr)
         return 2
-    if args.network != "bridge" or args.research_proxy:
-        print(
-            "sahayak-sandbox-task: requires bridge network with no research proxy", file=sys.stderr
-        )
+    if args.network != "bridge":
+        print("sahayak-sandbox-task: requires the bridge worker network", file=sys.stderr)
         return 2
+    research_proxy_url = ""
+    if args.research_proxy.strip():
+        try:
+            research_proxy_url = validate_research_proxy_url(args.research_proxy)
+        except SandboxError:
+            print("sahayak-sandbox-task: research proxy URL is invalid", file=sys.stderr)
+            return 2
     raw_control = os.environ.get("SAHAYAK_TASK_CONTROL_FILE", "").strip()
     control_path = Path(raw_control) if raw_control else None
     if control_path is not None and (
@@ -420,6 +426,10 @@ def main(argv: list[str] | None = None) -> int:
     }
     if seed_encoded:
         bootstrap["SAHAYAK_TASK_SEED_B64"] = seed_encoded
+    if research_proxy_url:
+        # Controlled public-web egress for the worker (python + Chromium);
+        # private bridge traffic stays direct through NO_PROXY.
+        bootstrap["SAHAYAK_RESEARCH_PROXY_URL"] = research_proxy_url
     # NOTE: skills deliberately do NOT travel in the env-file — Railway
     # Sandboxes refuse to start a shell session when the bootstrap env file
     # exceeds a platform size limit (~750-792 KB encoded observed). Skills

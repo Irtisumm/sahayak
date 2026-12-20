@@ -187,6 +187,21 @@ def main() -> int:
         if split.scheme != "http" or not split.hostname:
             raise ValueError("Sandbox bridge URL must be private HTTP /v1")
         target_port = split.port or 80
+        research_proxy = _env("SAHAYAK_RESEARCH_PROXY_URL", required=False)
+        if research_proxy:
+            proxy_split = urlsplit(research_proxy)
+            proxy_host = (proxy_split.hostname or "").lower().rstrip(".")
+            if (
+                proxy_split.scheme != "http"
+                or proxy_split.username
+                or proxy_split.password
+                or proxy_split.query
+                or proxy_split.fragment
+                or proxy_split.path not in ("", "/")
+                or not proxy_host.endswith(".railway.internal")
+                or proxy_split.port != 3128
+            ):
+                raise ValueError("Sandbox research proxy URL must be a private http endpoint")
         prompt = base64.b64decode(prompt_b64, validate=True).decode("utf-8")
         if not prompt.strip() or len(prompt) > 128 * 1024:
             raise ValueError("task prompt is empty or too large")
@@ -247,6 +262,8 @@ def main() -> int:
         ]
         if seed_b64:
             cmd.extend(("--seed-dir", str(SEED_DIR)))
+        if research_proxy:
+            cmd.extend(("--research-proxy", research_proxy))
         if dry_run:
             cmd.append("--dry-run")
         log_path = WORKSPACE / "runner.log"

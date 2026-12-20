@@ -112,6 +112,7 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SAHAYAK_WORKER_PIDS_LIMIT",
         "SAHAYAK_WORKER_UNATTENDED",
         "SAHAYAK_WORKER_MAX_TURNS",
+        "SAHAYAK_RESEARCH_PROXY_URL",
     }
 )
 _REQUIRED_ENV_KEYS = (
@@ -246,6 +247,44 @@ def validate_bridge_url(value: str) -> str:
     return cleaned
 
 
+def validate_research_proxy_url(value: str) -> str:
+    """Require the controlled research proxy on Railway private networking only.
+
+    The worker routes public web traffic (python fetches and, via
+    browser.chromium_args, Chromium) through this one proxy while private
+    traffic (the bridge) stays direct via NO_PROXY. Only an explicit
+    credential-free http://<name>.railway.internal:3128 endpoint is accepted;
+    loopback, host-gateway, arbitrary ports and paths are refused.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise SandboxConfigError("SAHAYAK_RESEARCH_PROXY_URL is required")
+    cleaned = value.strip()
+    try:
+        split = urlsplit(cleaned)
+    except ValueError as exc:
+        raise SandboxConfigError("SAHAYAK_RESEARCH_PROXY_URL is malformed") from exc
+    if split.scheme != "http":
+        raise SandboxConfigError("SAHAYAK_RESEARCH_PROXY_URL must use http")
+    if split.username or split.password:
+        raise SandboxConfigError("SAHAYAK_RESEARCH_PROXY_URL must not contain credentials")
+    if split.query or split.fragment or split.path not in ("", "/"):
+        raise SandboxConfigError(
+            "SAHAYAK_RESEARCH_PROXY_URL must not contain a path/query/fragment"
+        )
+    host = (split.hostname or "").strip().lower().rstrip(".")
+    if not host.endswith(".railway.internal"):
+        raise SandboxConfigError(
+            "SAHAYAK_RESEARCH_PROXY_URL host must be a *.railway.internal private host"
+        )
+    try:
+        port = split.port
+    except ValueError as exc:
+        raise SandboxConfigError("SAHAYAK_RESEARCH_PROXY_URL port is invalid") from exc
+    if port != 3128:
+        raise SandboxConfigError("SAHAYAK_RESEARCH_PROXY_URL must use port 3128")
+    return f"http://{host}:3128"
+
+
 def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
     """Validate the worker Sandbox env-file mapping before it reaches Railway."""
     if not isinstance(env, Mapping):
@@ -362,6 +401,10 @@ def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
     if "SAHAYAK_TASK_DRY_RUN" in cleaned:
         if cleaned["SAHAYAK_TASK_DRY_RUN"].lower() not in {"0", "1", "true", "false"}:
             raise SandboxConfigError("SAHAYAK_TASK_DRY_RUN must be true/false or 0/1")
+    if "SAHAYAK_RESEARCH_PROXY_URL" in cleaned:
+        cleaned["SAHAYAK_RESEARCH_PROXY_URL"] = validate_research_proxy_url(
+            cleaned["SAHAYAK_RESEARCH_PROXY_URL"]
+        )
     return cleaned
 
 

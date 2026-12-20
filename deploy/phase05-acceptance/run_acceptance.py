@@ -593,7 +593,9 @@ def validate_network_config(cfg: Config) -> None:
         if cfg.skills_dir is None:
             raise ValueError("internal workers require a persistent learned-skills directory")
     elif cfg.research_proxy:
-        raise ValueError("the controlled research proxy requires the internal worker network")
+        # Sandbox bridge-profile workers may use the Railway-private controlled
+        # research proxy; any other endpoint is refused.
+        validate_bridge_research_proxy(cfg.research_proxy)
     if cfg.skills_dir is not None:
         skills = cfg.skills_dir.expanduser()
         if not skills.is_absolute() or skills.is_symlink() or not skills.is_dir():
@@ -604,7 +606,50 @@ def validate_network_config(cfg: Config) -> None:
             raise ValueError("persistent skills directory cannot contain a comma")
 
 
+def validate_bridge_research_proxy(url: str) -> str:
+    """Allow only the credential-free private research proxy on the bridge profile."""
+    from urllib.parse import urlsplit
+
+    cleaned = (url or "").strip()
+    try:
+        split = urlsplit(cleaned)
+    except ValueError as exc:
+        raise ValueError("research proxy URL is malformed") from exc
+    if split.scheme != "http" or split.username or split.password:
+        raise ValueError("research proxy must be a credential-free http URL")
+    if split.query or split.fragment or split.path not in ("", "/"):
+        raise ValueError("research proxy must not contain a path, query or fragment")
+    host = (split.hostname or "").strip().lower().rstrip(".")
+    if not host.endswith(".railway.internal"):
+        raise ValueError("bridge research proxy must be a .railway.internal private host")
+    try:
+        port = split.port
+    except ValueError as exc:
+        raise ValueError("research proxy port is invalid") from exc
+    if port != 3128:
+        raise ValueError("bridge research proxy must use port 3128")
+    return f"http://{host}:3128"
+
+
 _UNATTENDED_CONFIG_YAML = "approvals:\n  single_query_mode: approve\n"
+
+
+def _worker_config_yaml(research_proxy: str = "", *, bridge_profile: bool = True) -> str:
+    """Worker config: scoped unattended execution plus the Chromium proxy when set."""
+    text = _UNATTENDED_CONFIG_YAML
+    if research_proxy:
+        proxy = (
+            validate_bridge_research_proxy(research_proxy)
+            if bridge_profile
+            else research_proxy.strip()
+        )
+        text += (
+            "browser:\n"
+            "  chromium_args:\n"
+            f"    - --proxy-server={proxy}\n"
+            "    - --proxy-bypass-list=localhost;127.0.0.1;host.docker.internal;.railway.internal\n"
+        )
+    return text
 
 
 def _unattended_execution_enabled() -> bool:
@@ -624,8 +669,14 @@ def _unattended_execution_enabled() -> bool:
     }
 
 
-def worker_unattended_config_argv(container: str) -> list[str]:
-    """Write the minimal unattended-execution config into the worker home."""
+def worker_unattended_config_argv(
+    container: str, research_proxy: str = "", *, bridge_profile: bool = True
+) -> list[str]:
+    """Write the minimal unattended-execution config into the worker home.
+
+    With a controlled research proxy configured, the same config also points
+    Chromium at it (public web only; loopback/bridge/private hosts bypass).
+    """
     return [
         "docker",
         "exec",
@@ -635,7 +686,7 @@ def worker_unattended_config_argv(container: str) -> list[str]:
         "sh",
         "-c",
         "mkdir -p /opt/data && cat > /opt/data/config.yaml <<'SAHAYAK_EOF'\n"
-        + _UNATTENDED_CONFIG_YAML
+        + _worker_config_yaml(research_proxy, bridge_profile=bridge_profile)
         + "SAHAYAK_EOF\n",
     ]
 
@@ -689,7 +740,7 @@ def research_proxy_flags(cfg: Config) -> list[str]:
     from urllib.parse import urlsplit
 
     bridge_host = (urlsplit(cfg.bridge_url).hostname or "").strip().lower()
-    ordered = ("127.0.0.1", "localhost", "host.docker.internal", bridge_host)
+    ordered = ("127.0.0.1", "localhost", "host.docker.internal", "railway.internal", bridge_host)
     no_proxy_hosts = ",".join(dict.fromkeys(host for host in ordered if host))
     values = {
         "HTTP_PROXY": cfg.research_proxy,
@@ -2197,7 +2248,12 @@ def run_live_task(
             else:
                 if _unattended_execution_enabled():
                     cfg_proc = runner(
-                        worker_unattended_config_argv(container), timeout=DOCKER_CMD_TIMEOUT
+                        worker_unattended_config_argv(
+                            container,
+                            cfg.research_proxy,
+                            bridge_profile=cfg.network == DEFAULT_NETWORK,
+                        ),
+                        timeout=DOCKER_CMD_TIMEOUT,
                     )
                     if cfg_proc.returncode != 0:
                         error = (

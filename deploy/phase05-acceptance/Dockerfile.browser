@@ -32,16 +32,27 @@ COPY fonts/ /usr/local/share/fonts/sahayak-bengali/
 RUN chmod 0644 /usr/local/share/fonts/sahayak-bengali/*.ttf \
  && fc-cache -f
 
+# Compatibility-verified browser-harness upgrade (0.1.13 -> 0.1.16).
+# 0.1.16 requires exactly the dependency set already in this image
+# (cdp-use==1.4.5, fetch-use==0.4.0, pillow==13.0.0, websockets==15.0.1) and
+# resolves 0.1.13's pillow==12.3.0 metadata conflict. --no-deps leaves the rest
+# of Hermes's pinned venv untouched; the version assertion fails the build if
+# the wheel is not the expected release.
+RUN /opt/hermes/.venv/bin/python -m pip install --no-cache-dir --disable-pip-version-check \
+      --no-deps browser-harness==0.1.16 \
+ && /opt/hermes/.venv/bin/python -c "import importlib.metadata as m; assert m.version('browser-harness') == '0.1.16', m.version('browser-harness')"
+
 # Hermes's launcher reads the baked marker above; keep the Playwright-style path for
 # any browser harness that expects a browser store under the Hermes tools directory.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/tools
 
-# Verify Chromium and Node as the runtime user before the image is accepted.
+# Verify Chromium, Node, the Bengali font and browser-harness as the runtime user.
 USER 10001:10001
 RUN chromium --version \
  && node --version \
  && npm --version \
  && fc-list | grep -qi bengali \
+ && /opt/hermes/.venv/bin/python -c "import browser_harness, importlib.metadata as m; assert m.version('browser-harness') == '0.1.16'" \
  && chromium --headless --no-sandbox --disable-gpu --dump-dom \
       'data:text/html,<html><body><h1>SAHAYAK_BROWSER_OK</h1></body></html>' \
       | grep -q SAHAYAK_BROWSER_OK
