@@ -639,7 +639,11 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
                     schedule_agent_task(deps, unified.chat_id, text)
                     return AgentTaskAcknowledgement(TASK_ACK)
                 if route_kind == "reply" and isinstance(hermes_reply, str):
-                    return hermes_reply
+                    from apps import clarifications
+
+                    return await clarifications.maybe_capture(
+                        deps, unified.chat_id, text, hermes_reply
+                    )
                 if route_kind == "tool":
                     # Model selected the lightweight registry path: continue
                     # below to chat_with_tools without another classifier or
@@ -688,7 +692,12 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
     ):
         log.warning("chat.storage_ack_without_commit", event_id=str(inbound.id))
         return _MEMORY_NOT_STORED_NOTICE
-    return reply
+    from apps import clarifications
+
+    # A reply that ends with the [CLARIFY] marker (model asked 3-4 clarifying
+    # questions) becomes durable pending state so the owner's next answer
+    # resumes the task automatically, even across restarts.
+    return await clarifications.maybe_capture(deps, unified.chat_id, text, reply)
 
 
 async def _storage_verified(

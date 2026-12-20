@@ -100,19 +100,14 @@ def _task_line(task: agent_tasks.task_control.TaskControlSnapshot) -> str:
     return f"- {task.slug} — {task.status} — {goal}"
 
 
-async def _resolve_task(
-    deps: Deps, chat_id: str, text: str, action: str
-) -> str | None:
+async def _resolve_task(deps: Deps, chat_id: str, text: str, action: str) -> str | None:
     live = agent_tasks.active_agent_tasks(chat_id)
     if not live:
         return None
     if action == "status":
         if len(live) == 1:
             item = live[0]
-            return (
-                f"কাজ: {item.slug}\nঅবস্থা: {item.status}\n"
-                f"লক্ষ্য: {(item.goal or '')[:200]}"
-            )
+            return f"কাজ: {item.slug}\nঅবস্থা: {item.status}\nলক্ষ্য: {(item.goal or '')[:200]}"
         return "সক্রিয় কাজ:\n" + "\n".join(_task_line(item) for item in live)
     selected = _ordinal(text)
     if len(live) > 1:
@@ -143,11 +138,7 @@ async def _resolve_task(
         return "কাজটি আবার চালু করা যায়নি; সম্ভবত এটি বাতিল হয়েছে।"
     if action == "cancel":
         ok = await agent_tasks.cancel_agent_task(deps, chat_id, task.slug)
-        return (
-            "কাজটি বাতিল করা হয়েছে।"
-            if ok
-            else "কাজটি বাতিল করা যায়নি; সম্ভবত এটি ইতিমধ্যে শেষ হয়েছে।"
-        )
+        return "কাজটি বাতিল করা হয়েছে।" if ok else "কাজটি বাতিল করা যায়নি; সম্ভবত এটি ইতিমধ্যে শেষ হয়েছে।"
     return None
 
 
@@ -160,6 +151,25 @@ async def handle_owner_text(deps: Deps, chat_id: str, text: str) -> str | None:
     if not cleaned:
         return None
     lowered = cleaned.casefold()
+
+    # A pending clarification (the assistant asked 3-4 questions before a big
+    # task) takes precedence: the owner's next message is the answer, and the
+    # original intent resumes automatically.
+    from apps import clarifications
+
+    pending_clarification = await clarifications.load_pending(deps, chat_id)
+    if pending_clarification is not None:
+        if clarifications.is_cancel(lowered):
+            await clarifications.clear_pending(deps, chat_id)
+            return "ঠিক আছে, সেই কাজটি বাতিল করেছি। নতুন কিছু লাগলে বলো।"
+        prompt = clarifications.compose_resumed_prompt(
+            pending_clarification.intent, pending_clarification.questions, cleaned
+        )
+        if agent_tasks.agent_task_enabled(deps):
+            await clarifications.clear_pending(deps, chat_id)
+            agent_tasks.schedule_agent_task(deps, chat_id, prompt)
+            return agent_tasks.TASK_ACK
+        return None
 
     approve = _contains(lowered, _APPROVE)
     reject = _contains(lowered, _REJECT)
@@ -186,17 +196,13 @@ async def handle_owner_text(deps: Deps, chat_id: str, text: str) -> str | None:
             target = pending[selected]
         else:
             target = pending[0]
-        return await approval_workflow.decide_approval(
-            deps, chat_id, target.id, decision
-        )
+        return await approval_workflow.decide_approval(deps, chat_id, target.id, decision)
 
     intent = form_workflow.detect_form_request(cleaned)
     if intent is not None:
         url, hints = intent
         try:
-            return await form_workflow.start_form_preparation(
-                deps, chat_id, url, hints
-            )
+            return await form_workflow.start_form_preparation(deps, chat_id, url, hints)
         except ValueError as exc:
             return f"ফর্মের URL বা তথ্য সঠিক নয়: {exc}"
 
