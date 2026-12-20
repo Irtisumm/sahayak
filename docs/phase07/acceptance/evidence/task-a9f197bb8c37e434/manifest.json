@@ -1,0 +1,261 @@
+{
+  "schema": "sahayak.acceptance.task.v1",
+  "run_id": "20261220-084254-1624",
+  "mode": "live",
+  "status": "failed",
+  "task": {
+    "number": 0,
+    "key": "task-a9f197bb8c37e434",
+    "title": "Custom task: task-a9f197bb8c37e434",
+    "prompt": "জার্মানির পাবলিক বিশ্ববিদ্যালয়গুলোতে Cybersecurity বিষয়ে ইংরেজি ভাষায় Master's প্রোগ্রাম নিয়ে বিস্তারিত গবেষণা করো এবং একটি সম্পূর্ণ রিপোর্ট প্যাকেজ তৈরি করো।\n\nপ্রথমে ইন্টারনেটে অনুসন্ধান করে কমপক্ষে ১৫টি উপযুক্ত জার্মান পাবলিক (রাষ্ট্রীয়) বিশ্ববিদ্যালয় খুঁজে বের করো যেগুলো Cybersecurity / Information Security / IT Security বিষয়ে ইংরেজি ভাষায় Master's ডিগ্রি দেয়। প্রতিটি বিশ্ববিদ্যালয়ের জন্য অফিসিয়াল ওয়েবসাইট (বিশ্ববিদ্যালয়ের ডোমেইন) থেকে যাচাই করা তথ্য সংগ্রহ করো: প্রোগ্রামের নাম, শহর, সময়কাল, ECTS, টিউশন ফি (সেমিস্টার ফি আলাদা করে), ভাষার প্রয়োজনীয়তা (IELTS/TOEFL স্কোর), ভর্তির একাডেমিক শর্ত (কোন ব্যাচেলর ডিগ্রি, ন্যূনতম GPA/গ্রেড), প্রয়োজনীয় ডকুমেন্ট, আবেদনের সময়সীমা এবং ওয়েবসাইটের সরাসরি URL।\n\nঅবশ্যই এই তিনটি ফাইল /workspace-এ সংরক্ষণ করো:\n\n১) /workspace/report.pdf — সম্পূর্ণ রিপোর্ট, যেখানে থাকবে: ভূমিকা, পদ্ধতি (কোন সোর্স কীভাবে যাচাই করা হয়েছে), প্রতিটি বিশ্ববিদ্যালয়ের প্রোফাইল, আবেদনযোগ্যতা (eligibility) বিশ্লেষণ, টিউশন ও আনুমানিক মোট খরচের তুলনা, আবেদনের সময়সীমার সারাংশ, এবং শেষে সোর্সের তালিকা (প্রতিটি URL সহ)। বাংলা ও ইংরেজি মিশিয়ে লেখা যাবে; ফন্ট সমস্যা এড়াতে প্রয়োজনে ইংরেজিতে লিখে বাংলা সারাংশ যোগ করো।\n\n২) /workspace/university_comparison.xlsx — তুলনামূলক Excel ওয়ার্কবুক (openpyxl)। প্রথম শিট \"Universities\" যেখানে প্রতিটি সারিতে একটি বিশ্ববিদ্যালয় এবং কলামগুলো: University, City, Program, Duration, ECTS, Tuition (EUR), Semester Fee, Language Requirement, Academic Requirement, Application Deadline, Official URL। দ্বিতীয় শিট \"Summary\"-তে মোট বিশ্ববিদ্যালয় সংখ্যা ও সাধারণ প্রবণতা। হেডার বোল্ড ও কলাম প্রস্থ ঠিক করো।\n\n৩) /workspace/application_roadmap.md — ধাপে ধাপে আবেদন রোডম্যাপ: প্রস্তুতি (ডকুমেন্ট, APS, ভাষা পরীক্ষা), uni-assist/সরাসরি আবেদন, সময়সূচি, ভিসা ও ব্লকড অ্যাকাউন্ট, এবং প্রতিটি ধাপে আনুমানিক সময়।\n\nনিয়ম: প্রতিটি তথ্যের পাশে সোর্স URL দাও। যে তথ্য অফিসিয়াল সোর্স থেকে যাচাই করা যায়নি, সেটি স্পষ্টভাবে [unverified] লেবেল করো এবং কোন সোর্সে সমস্যা হয়েছিল তা উল্লেখ করো। কাজ শেষ করার আগে যাচাই করো যে তিনটি ফাইলই /workspace-এ আছে এবং খোলা যায়।\n\n\nRuntime rules for this task: work only inside /workspace. Never write to /tmp or any other path outside /workspace. For research, use the available web-search or research tools first; do not substitute ad-hoc scraping for a search tool unless no search tool is available. Never save an empty, blocked, or unrelated page as a source. Write the final report or deliverable under /workspace and include full https:// source URLs for every factual source you rely on.\nEgress fallback protocol (general, applies to every research task): if a page fails to load in the browser (chrome-error, blank, or timeout), do NOT conclude the site blocks you. Retry the same URL with a plain Python HTTP fetch (python3 urllib/urllib.request) — Python's HTTP stack usually succeeds where the browser engine cannot. Parse the fetched HTML for the facts you need. Only after BOTH the browser and a python fetch fail may you record a source as inaccessible, and quote the actual HTTP status/error you received. Never present from-memory knowledge as verified; label every unverified item explicitly and say which sources could not be fetched.\nDeliverable rule (applies even when research is partly blocked): you MUST still write the requested deliverable files under /workspace before finishing. A clearly-labeled partial deliverable — verified rows with sources, unverified rows explicitly marked '[unverified]', plus a section listing every URL you attempted and the exact error each returned — is a success. Ending the task without the requested files is a failure. Prepare the PDF/Excel/report tooling early (python with the preinstalled libraries) and fill it with whatever you have verified, rather than abandoning the deliverables when live sources are blocked.\nTime budget rule: finish collecting data by roughly HALF of your available runtime, then stop collecting and write the deliverables with what you have. Do not let fetching consume the entire session - a complete deliverable built from partial verified data beats an exhausted session with no files.\nLarge-write rule: never emit one enormous tool call. Create each deliverable with a short first write (a header or the generator script), then extend it with follow-up appends of a few thousand characters each. A single very large write can be cut off mid-action and the whole deliverable is lost; several small writes always land.\nContext budget rule: the conversation has a hard size limit, and every tool result counts against it - pages fetched one at a time through browser or shell tools exhaust the session before the deliverables exist. For multi-page research, write ONE python batch script that fetches every candidate URL, strips the HTML down to text, extracts only the fields you need (program, deadlines, tuition, language requirement, ...), and writes a compact JSON file (at most a few hundred characters per source). Run that script once and continue the task from the JSON only. browser_exec is the most context-expensive tool: use it only for pages that genuinely need JavaScript rendering, and even then save the page to a file and print only the extracted lines. Never let a terminal command dump a whole HTML page - redirect large output to a file and print just the counts and lines you need.\nPDF font rule: the PDF toolchain has no Bengali font. Before writing a PDF, check with `fc-list | grep -i -E 'beng|noto'` (or try the font with the PDF library). If no Bengali-capable font is installed, write the PDF entirely in English (tables, headers, sources) so nothing renders as empty boxes, and put any Bengali summary in the accompanying Markdown file instead. Never ship a PDF whose text renders as ■ characters.",
+    "toolsets": "file,terminal,skills,browser"
+  },
+  "image": "hermes-worker:zk4417-browser",
+  "container": "acc-20261220-084254-1624-t0",
+  "model": "sahayak-qwen37-flash",
+  "bridge_url": "http://host.docker.internal:8791/v1",
+  "worker_network": "bridge",
+  "research_proxy": null,
+  "persistent_skills_dir": "/workspace/skills",
+  "started_at": "2026-12-20T08:42:54Z",
+  "finished_at": "2026-12-20T08:59:41Z",
+  "duration_seconds": 1006.911,
+  "error": "hermes exited 1 (result frame 1)",
+  "validation": {
+    "ok": false,
+    "checks": [
+      {
+        "name": "custom:artifacts",
+        "ok": true,
+        "detail": "8/8 non-empty artifact(s)"
+      },
+      {
+        "name": "custom:requested_pdf",
+        "ok": false,
+        "detail": "PDF deliverable required"
+      },
+      {
+        "name": "custom:requested_xlsx",
+        "ok": true,
+        "detail": "XLSX deliverable required"
+      },
+      {
+        "name": "custom:requested_html",
+        "ok": false,
+        "detail": "HTML deliverable required"
+      },
+      {
+        "name": "custom:university_comparison.xlsx:xlsx",
+        "ok": true,
+        "detail": "OOXML parts ok"
+      },
+      {
+        "name": "validation:all",
+        "ok": false,
+        "detail": ""
+      }
+    ]
+  },
+  "hermes": {
+    "exit_code": 1,
+    "requests_upper": 54,
+    "tokens": {
+      "input": 1587852,
+      "output": 52096,
+      "total": 0,
+      "cache_read": 0,
+      "cache_write": 0
+    },
+    "tool_names": [
+      "terminal",
+      "browser_exec",
+      "browser_exec",
+      "browser_exec",
+      "tool_search",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "skill_view",
+      "browser_exec",
+      "browser_exec",
+      "browser_exec",
+      "browser_exec",
+      "terminal",
+      "terminal",
+      "terminal",
+      "browser_exec",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "browser_exec",
+      "browser_exec",
+      "write_file",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "write_file",
+      "patch",
+      "read_file",
+      "patch",
+      "terminal",
+      "patch",
+      "terminal",
+      "terminal",
+      "terminal"
+    ],
+    "tool_errors": [
+      "terminal",
+      "write_file",
+      "terminal",
+      "terminal",
+      "terminal"
+    ],
+    "frames": 108,
+    "final_text": "This conversation (including attachments) has grown too large to send to sahayak-qwen37-flash, and Hermes couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more.\n\n🔄 Session auto-reset — the conversation exceeded the maximum context size and could not be compressed further. Your next message will start a fresh session."
+  },
+  "spend": {
+    "ledger": "/workspace/ledger.json",
+    "before": {
+      "path": "/workspace/ledger.json",
+      "available": false,
+      "used_requests": 0,
+      "used_input": 0,
+      "used_output": 0,
+      "used_cost": 0.0,
+      "exhausted": false,
+      "error": "FileNotFoundError"
+    },
+    "after": {
+      "path": "/workspace/ledger.json",
+      "available": false,
+      "used_requests": 0,
+      "used_input": 0,
+      "used_output": 0,
+      "used_cost": 0.0,
+      "exhausted": false,
+      "error": "FileNotFoundError"
+    },
+    "delta": {
+      "available": false,
+      "delta_requests": null,
+      "delta_input": null,
+      "delta_output": null,
+      "delta_cost": null
+    },
+    "available": false,
+    "delta_requests": null,
+    "delta_input": null,
+    "delta_output": null,
+    "delta_cost": null
+  },
+  "files": [
+    {
+      "path": "application_roadmap.md",
+      "size": 9786,
+      "sha256": "5452cfe7bda45e470a278bfa952fbe982509dd806200c275cb2f9589f37de660"
+    },
+    {
+      "path": "fetched_sources.json",
+      "size": 943,
+      "sha256": "a71fd9fdac650910ecf10befd6a298c7803769d032ab66b8c08d96885ff839fe"
+    },
+    {
+      "path": "generate_deliverables.py",
+      "size": 34580,
+      "sha256": "9234db8f16743f4d6d9ad42d4f45d22c252a6e01829a00ed8e8df50c3dfc89cc"
+    },
+    {
+      "path": "raw_FAU.txt",
+      "size": 8525,
+      "sha256": "9e6361ab15cb8aaa156866348371179790b4ac9a705b0543866be848d42d15ae"
+    },
+    {
+      "path": "raw_Saarland.txt",
+      "size": 20185,
+      "sha256": "54684b649ed276a57e7550f3d99f9924a02a613ad623491c5f0851d9c7fb7f4b"
+    },
+    {
+      "path": "research_raw.json",
+      "size": 21134,
+      "sha256": "08cc6611a72a2eb936d87d29d5ddefa2fe0a8260daa00a166d1c53f946a657e9"
+    },
+    {
+      "path": "universities_data.json",
+      "size": 10440,
+      "sha256": "46d13689947ed8e09154e226133c10bb5cca327b111b3da92734855a64601703"
+    },
+    {
+      "path": "university_comparison.xlsx",
+      "size": 9270,
+      "sha256": "257ad5737cb7e607a410f47c30366a695a347ea8ee2d13705d363d6c0dd1cd9d"
+    }
+  ],
+  "files_count": 8,
+  "files_bytes": 114863,
+  "evidence_notes": [],
+  "session": {
+    "dir": "_sessions/task-a9f197bb8c37e434"
+  },
+  "ok": false,
+  "summary": "This conversation (including attachments) has grown too large to send to sahayak-qwen37-flash, and Hermes couldn't shrink it enough automatically. Start a new session with /new (your history is kept), or try /compress once more.\n\n🔄 Session auto-reset — the conversation exceeded the maximum context size and could not be compressed further. Your next message will start a fresh session.",
+  "artifacts": [
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/application_roadmap.md",
+      "size": 9786,
+      "sha256": "5452cfe7bda45e470a278bfa952fbe982509dd806200c275cb2f9589f37de660"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/fetched_sources.json",
+      "size": 943,
+      "sha256": "a71fd9fdac650910ecf10befd6a298c7803769d032ab66b8c08d96885ff839fe"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/generate_deliverables.py",
+      "size": 34580,
+      "sha256": "9234db8f16743f4d6d9ad42d4f45d22c252a6e01829a00ed8e8df50c3dfc89cc"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/raw_FAU.txt",
+      "size": 8525,
+      "sha256": "9e6361ab15cb8aaa156866348371179790b4ac9a705b0543866be848d42d15ae"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/raw_Saarland.txt",
+      "size": 20185,
+      "sha256": "54684b649ed276a57e7550f3d99f9924a02a613ad623491c5f0851d9c7fb7f4b"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/research_raw.json",
+      "size": 21134,
+      "sha256": "08cc6611a72a2eb936d87d29d5ddefa2fe0a8260daa00a166d1c53f946a657e9"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/universities_data.json",
+      "size": 10440,
+      "sha256": "46d13689947ed8e09154e226133c10bb5cca327b111b3da92734855a64601703"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-a9f197bb8c37e434/university_comparison.xlsx",
+      "size": 9270,
+      "sha256": "257ad5737cb7e607a410f47c30366a695a347ea8ee2d13705d363d6c0dd1cd9d"
+    }
+  ]
+}
