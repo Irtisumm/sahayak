@@ -58,7 +58,7 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -87,7 +87,23 @@ DEFAULT_TIMEOUT = 420
 # verification. At 12 turns Hermes' extra summary call is forced to exit 1 even
 # when the artifact validates; 20 keeps complex document work bounded while
 # leaving headroom for one summary after generation and verification.
-DEFAULT_MAX_TURNS = 20
+# Research workloads (browse N sources, extract, cross-check, then write
+# deliverables) legitimately need dozens of tool calls: the limit is now
+# owner-configurable via SAHAYAK_WORKER_MAX_TURNS (bounded 16..240) with a
+# research-capable default.
+DEFAULT_MAX_TURNS = 20  # kept for callers constructing Config() directly
+
+
+def worker_max_turns() -> int:
+    """Tool-call budget for one worker session (env-configurable, bounded)."""
+    raw = os.environ.get("SAHAYAK_WORKER_MAX_TURNS", "80").strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"SAHAYAK_WORKER_MAX_TURNS must be an integer: {raw!r}") from exc
+    if not 16 <= value <= 240:
+        raise ValueError("SAHAYAK_WORKER_MAX_TURNS must be 16..240")
+    return value
 DEFAULT_REASONING = "none"
 DEFAULT_TOOLSETS = "file,terminal,skills"
 BROWSER_TOOLSETS = "file,terminal,skills,browser"
@@ -406,7 +422,7 @@ class Config:
     results_dir: Path | None = None
     context_dir: Path = DEFAULT_CONTEXT_DIR
     timeout: int = DEFAULT_TIMEOUT
-    max_turns: int = DEFAULT_MAX_TURNS
+    max_turns: int = field(default_factory=worker_max_turns)
     reasoning: str = DEFAULT_REASONING
     tasks: tuple[int, ...] = ()
     custom_prompt: str | None = None
@@ -2399,7 +2415,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--timeout", type=int, default=DEFAULT_TIMEOUT, help="per-task hermes timeout (s)"
     )
     p.add_argument(
-        "--max-turns", type=int, default=DEFAULT_MAX_TURNS, help="hermes tool-round ceiling"
+        "--max-turns",
+        type=int,
+        default=worker_max_turns(),
+        help="hermes tool-round ceiling (env SAHAYAK_WORKER_MAX_TURNS, 16..240)",
     )
     p.add_argument("--reasoning", default=DEFAULT_REASONING)
     p.add_argument(

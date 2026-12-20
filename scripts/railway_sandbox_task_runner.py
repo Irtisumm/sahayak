@@ -433,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
         bootstrap["SAHAYAK_WORKER_PIDS_LIMIT"] = os.environ["SAHAYAK_WORKER_PIDS_LIMIT"].strip()
     if os.environ.get("SAHAYAK_WORKER_UNATTENDED", "").strip():
         bootstrap["SAHAYAK_WORKER_UNATTENDED"] = os.environ["SAHAYAK_WORKER_UNATTENDED"].strip()
+    if os.environ.get("SAHAYAK_WORKER_MAX_TURNS", "").strip():
+        bootstrap["SAHAYAK_WORKER_MAX_TURNS"] = os.environ["SAHAYAK_WORKER_MAX_TURNS"].strip()
     args.results_dir.mkdir(parents=True, exist_ok=True)
     ephemeral_dir = Path("/run/sahayak")
     env_parent = (

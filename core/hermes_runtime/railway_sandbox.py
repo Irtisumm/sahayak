@@ -110,6 +110,7 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SAHAYAK_TASK_DRY_RUN",
         "SAHAYAK_WORKER_PIDS_LIMIT",
         "SAHAYAK_WORKER_UNATTENDED",
+        "SAHAYAK_WORKER_MAX_TURNS",
     }
 )
 _REQUIRED_ENV_KEYS = (
@@ -285,6 +286,13 @@ def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
         "SAHAYAK_WORKER_UNATTENDED"
     ].lower() not in {"1", "true", "yes", "on"}:
         raise SandboxConfigError("SAHAYAK_WORKER_UNATTENDED must be a truthy flag")
+    if "SAHAYAK_WORKER_MAX_TURNS" in cleaned:
+        try:
+            turns_value = int(cleaned["SAHAYAK_WORKER_MAX_TURNS"])
+        except ValueError as exc:
+            raise SandboxConfigError("SAHAYAK_WORKER_MAX_TURNS must be an integer") from exc
+        if not 16 <= turns_value <= 240:
+            raise SandboxConfigError("SAHAYAK_WORKER_MAX_TURNS must be 16..240")
 
     cleaned["SAHAYAK_BRIDGE_URL"] = validate_bridge_url(cleaned["SAHAYAK_BRIDGE_URL"])
     model = cleaned["SAHAYAK_BRIDGE_MODEL"]
