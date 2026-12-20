@@ -352,8 +352,8 @@ def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
             task_timeout = int(cleaned["SAHAYAK_TASK_TIMEOUT"])
         except ValueError as exc:
             raise SandboxConfigError("SAHAYAK_TASK_TIMEOUT must be an integer") from exc
-        if not 1 <= task_timeout <= 900:
-            raise SandboxConfigError("SAHAYAK_TASK_TIMEOUT must be 1..900")
+        if not 1 <= task_timeout <= 3600:
+            raise SandboxConfigError("SAHAYAK_TASK_TIMEOUT must be 1..3600")
     if "SAHAYAK_TASK_DRY_RUN" in cleaned:
         if cleaned["SAHAYAK_TASK_DRY_RUN"].lower() not in {"0", "1", "true", "false"}:
             raise SandboxConfigError("SAHAYAK_TASK_DRY_RUN must be true/false or 0/1")
