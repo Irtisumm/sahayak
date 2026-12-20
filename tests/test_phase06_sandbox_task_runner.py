@@ -221,3 +221,44 @@ def test_bootstrap_env_accepts_bounded_prompt_and_rejects_bad_base64() -> None:
         validate_bootstrap_env(
             {**base, "SAHAYAK_TASK_PROMPT_B64": "!!!", "TOKEN_HARBOR_API_KEY": "x"}
         )
+
+
+class _RecordingSandbox:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def exec(self, argv: list[str], **_kwargs: object) -> str:
+        self.calls.append(list(argv))
+        return ""
+
+
+def test_ship_file_to_sandbox_chunks_base64_and_reassembles(tmp_path: Path) -> None:
+    payload = bytes(range(256)) * 400  # 102,400 bytes → ~136 KB base64 → 5 chunks
+    source = tmp_path / "run_acceptance.py"
+    source.write_bytes(payload)
+    sandbox = _RecordingSandbox()
+    runner._ship_file_to_sandbox(sandbox, source, "/opt/sahayak/run_acceptance.py")
+    assert len(sandbox.calls) == 1 + 5 + 1
+    import re as _re
+
+    parts = [
+        match.group(1)
+        for call in sandbox.calls
+        if (match := _re.match(r"printf '%s' '([^']*)' >>", call[-1]))
+    ]
+    joined = "".join(parts)
+    assert base64.b64decode(joined) == payload
+    final = sandbox.calls[-1][-1]
+    assert "base64 -d /tmp/.run_acceptance.py.b64 > /opt/sahayak/run_acceptance.py.tmp" in final
+    assert "mv /opt/sahayak/run_acceptance.py.tmp /opt/sahayak/run_acceptance.py" in final
+
+
+def test_sandbox_script_sources_point_at_deployed_scripts() -> None:
+    sources = runner._sandbox_script_sources()
+    targets = {target for _source, target in sources}
+    assert targets == {
+        "/opt/sahayak/sandbox_checkpoint_task.py",
+        "/opt/sahayak/run_acceptance.py",
+    }
+    for source, _target in sources:
+        assert source.name in {"sandbox_checkpoint_task.py", "run_acceptance.py"}

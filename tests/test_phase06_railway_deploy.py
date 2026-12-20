@@ -93,7 +93,13 @@ def test_dockerfile_excludes_secrets_and_non_runtime_paths() -> None:
         assert not re.search(r"\bCOPY\s+\.\s+\.", line), f"broad COPY: {line}"
         assert "benchmarks/cloud" not in line, f"bench/secrets copied: {line}"
         assert "daily_budget" not in line, f"ledger copied: {line}"
-        assert "deploy/phase05-acceptance" not in line, f"acceptance copied: {line}"
+        if "deploy/phase05-acceptance" in line:
+            # The Sandbox task runner ships this one validator script into the
+            # ephemeral Sandbox so checkpoint copies never go stale; nothing
+            # else from the acceptance directory may enter the runtime image.
+            assert line.endswith("deploy/phase05-acceptance/run_acceptance.py"), (
+                f"unexpected acceptance file copied: {line}"
+            )
         assert "tests/" not in line and "docs/" not in line, f"dev docs/tests copied: {line}"
         assert "var/" not in line, f"var copied: {line}"
         assert ".env" not in line, f"env file copied: {line}"
@@ -234,9 +240,7 @@ def test_env_template_is_placeholder_only_and_volume_consistent() -> None:
         "/data/sahayak/state/authorization/rolling_authorization_20261218.json"
     )
     assert values["SAHAYAK_TASK_LEDGER"] == values["SAHAYAK_BRIDGE_LEDGER"]
-    assert values["LLM_BUDGET_STATE_PATH"] == (
-        "/data/sahayak/state/llm_budget_state_20261218.json"
-    )
+    assert values["LLM_BUDGET_STATE_PATH"] == ("/data/sahayak/state/llm_budget_state_20261218.json")
     text = _text(ENV_TEMPLATE)
     for pattern in SECRET_PATTERNS:
         assert not pattern.search(text), f"credential-like value in env template: {pattern.pattern}"

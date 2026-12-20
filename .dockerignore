@@ -24,5 +24,6 @@ benchmarks/cloud/
 benchmarks/hermes/*budget*.json
 benchmarks/hermes/*budget*.lock
 benchmarks/hermes/*auth*.json
-deploy/phase05-acceptance/
+deploy/phase05-acceptance/*
+!deploy/phase05-acceptance/run_acceptance.py
 deploy/hermes-phase05/

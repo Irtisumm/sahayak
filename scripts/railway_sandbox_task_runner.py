@@ -181,6 +181,65 @@ def _ship_skills_to_sandbox(sandbox: Any, encoded: str) -> None:
     )
 
 
+def _ship_file_to_sandbox(
+    sandbox: Any, source: Path, target: str, *, chunk_size: int = 30_000
+) -> None:
+    """Ship one host file into the Sandbox through chunked base64 exec appends.
+
+    Same constraints as the skills shipping: the Sandbox exec argv cap is
+    ~32 KB, so base64 payloads travel in <=30,000-character chunks.
+    """
+
+    encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+    temp = f"/tmp/.{Path(target).name}.b64"
+    sandbox.exec(["sh", "-c", f"rm -f {temp}"], timeout_seconds=30, allow_nonzero=True)
+    for start in range(0, len(encoded), chunk_size):
+        part = encoded[start : start + chunk_size]
+        sandbox.exec(
+            ["sh", "-c", f"printf '%s' '{part}' >> {temp}"],
+            timeout_seconds=60,
+            allow_nonzero=False,
+        )
+    parent = str(Path(target).parent)
+    sandbox.exec(
+        [
+            "sh",
+            "-c",
+            f"mkdir -p '{parent}' && base64 -d {temp} > {target}.tmp"
+            f" && mv {target}.tmp {target} && rm -f {temp}",
+        ],
+        timeout_seconds=120,
+        allow_nonzero=False,
+    )
+
+
+def _sandbox_script_sources() -> tuple[tuple[Path, str], ...]:
+    return (
+        (
+            ROOT / "deploy" / "railway" / "sandbox_checkpoint_task.py",
+            "/opt/sahayak/sandbox_checkpoint_task.py",
+        ),
+        (
+            ROOT / "deploy" / "phase05-acceptance" / "run_acceptance.py",
+            "/opt/sahayak/run_acceptance.py",
+        ),
+    )
+
+
+def _ship_sandbox_scripts(sandbox: Any) -> None:
+    """Refresh /opt/sahayak scripts from the deployed app so checkpoints never go stale.
+
+    Older checkpoints baked these files at creation time; shipping the current
+    versions on every run keeps the validator/proxy contract in lock-step with
+    the app without requiring a checkpoint rebuild for script-only changes.
+    Files absent from the image are skipped (checkpoint copies still apply).
+    """
+
+    for source, target in _sandbox_script_sources():
+        if source.is_file():
+            _ship_file_to_sandbox(sandbox, source, target)
+
+
 def _encode_seed_dir(seed_dir: Path | None) -> str:
     """Encode verified checkpoint files for the ephemeral Sandbox bootstrap."""
     if seed_dir is None:
@@ -475,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
             # Skills travel over exec (chunked), never in the env-file: the
             # Sandbox cannot start a shell session with a large bootstrap env.
             _ship_skills_to_sandbox(sandbox, skills_encoded)
+            _ship_sandbox_scripts(sandbox)
             _write_control(control_path, sandbox.sandbox_id)
             stdout = sandbox.exec(
                 ["python3", "/opt/sahayak/sandbox_checkpoint_task.py"],

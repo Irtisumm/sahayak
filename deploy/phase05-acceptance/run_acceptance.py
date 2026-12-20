@@ -1384,6 +1384,7 @@ def validate_task(
     task: AcceptanceTask,
     task_dir: Path,
     parsed: dict[str, Any] | None,
+    seed_dir: Path | None = None,
 ) -> tuple[bool, list[Check]]:
     """Check the required artifacts for one task. `parsed=None` skips session-only checks."""
     index = _index_files(task_dir)
@@ -1433,6 +1434,38 @@ def validate_task(
         )
         if website_requested:
             checks.append(Check("custom:requested_html", bool(html), "HTML deliverable required"))
+        # Seeded follow-up tasks: a requested deliverable that is byte-identical
+        # to its seed is an untouched old file, not completed work.
+        if seed_dir is not None and seed_dir.is_dir():
+            requested_suffixes: set[str] = set()
+            if "pdf" in prompt or "পিডিএফ" in prompt:
+                requested_suffixes.add(".pdf")
+            if any(
+                word in prompt for word in ("excel", "xlsx", "spreadsheet", "এক্সেল", "স্প্রেডশিট")
+            ):
+                requested_suffixes.add(".xlsx")
+            if website_requested:
+                requested_suffixes.add(".html")
+            if requested_suffixes:
+                outputs = {rel: path for rel, path in files}
+                for seed_file in sorted(seed_dir.rglob("*")):
+                    if (
+                        not seed_file.is_file()
+                        or seed_file.suffix.lower() not in requested_suffixes
+                    ):
+                        continue
+                    rel = seed_file.relative_to(seed_dir).as_posix()
+                    output = outputs.get(rel)
+                    if output is None:
+                        continue
+                    if sha256_file(output) == sha256_file(seed_file):
+                        checks.append(
+                            Check(
+                                f"custom:seed_updated:{rel}",
+                                False,
+                                "deliverable is unchanged from the seed",
+                            )
+                        )
         for rel, path in pdfs:
             checks.extend(
                 Check(f"custom:{rel}:{check.name}", check.ok, check.detail)
@@ -2314,7 +2347,7 @@ def run_live_task(
         _, evidence_notes = collect_container_evidence(container, task, task_dir, runner=runner)
         files = scan_collected_files(task_dir)
         files.sort(key=lambda e: e["path"])
-        ok, checks = validate_task(task, task_dir, parsed=parsed)
+        ok, checks = validate_task(task, task_dir, parsed=parsed, seed_dir=cfg.seed_dir)
         session_ok = (
             not timed_out and not error and exit_code == 0 and parsed.get("exit_code") in (0, None)
         )
