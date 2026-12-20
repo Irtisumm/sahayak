@@ -1387,6 +1387,17 @@ async def _communicate_with_pause(
                 await communicate
 
 
+def time_budget_note(timeout_seconds: float) -> str:
+    """The concrete wall-clock line appended to every task prompt."""
+
+    return (
+        f"\nConcrete time budget for THIS session: about {int(timeout_seconds)} seconds "
+        "of wall-clock in total. Plan backwards from it: finish data collection by roughly 40% "
+        "of that time, and reserve the remaining 60% for writing, running and verifying the "
+        "deliverable files. When in doubt, stop researching and start writing."
+    )
+
+
 async def _run_subprocess(
     config: AgentTaskConfig,
     slug: str,
@@ -1401,6 +1412,9 @@ async def _run_subprocess(
         raise AgentTaskError("agent task configuration is unavailable")
     assert config.runner is not None  # narrowed by config.enabled
     task_prompt = user_text if TASK_RUNTIME_GUARD in user_text else user_text + TASK_RUNTIME_GUARD
+    # Workers cannot know their own wall-clock; give them the concrete number so
+    # "stop collecting at half of your runtime" is actionable instead of vague.
+    task_prompt += time_budget_note(config.timeout_seconds)
     args = [
         str(config.runner),
         "--custom-prompt",

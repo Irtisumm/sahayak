@@ -311,7 +311,9 @@ async def test_task_success_enqueues_one_ack_summary_and_documents(
         expected_launcher,
         str(runner.resolve()),
         "--custom-prompt",
-        _TASK_PROMPT + agent_tasks.TASK_RUNTIME_GUARD,
+        _TASK_PROMPT
+        + agent_tasks.TASK_RUNTIME_GUARD
+        + agent_tasks.time_budget_note(agent_tasks.TASK_TIMEOUT_SECONDS),
         "--task-slug",
         slug,
         "--results-dir",
