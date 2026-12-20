@@ -425,6 +425,14 @@ def main(argv: list[str] | None = None) -> int:
     # ship via chunked exec inside the session (_ship_skills_to_sandbox).
     if _is_true(os.environ.get("SAHAYAK_SANDBOX_DRY_RUN")):
         bootstrap["SAHAYAK_TASK_DRY_RUN"] = "1"
+    # Owner-approved worker runtime knobs (2026-12-20): the process limit is
+    # raised to the minimum reliable level for research-grade Chromium use and
+    # the worker may run reviewed tools unattended inside its isolated
+    # container. Both are validated again by the bootstrap contract.
+    if os.environ.get("SAHAYAK_WORKER_PIDS_LIMIT", "").strip():
+        bootstrap["SAHAYAK_WORKER_PIDS_LIMIT"] = os.environ["SAHAYAK_WORKER_PIDS_LIMIT"].strip()
+    if os.environ.get("SAHAYAK_WORKER_UNATTENDED", "").strip():
+        bootstrap["SAHAYAK_WORKER_UNATTENDED"] = os.environ["SAHAYAK_WORKER_UNATTENDED"].strip()
     args.results_dir.mkdir(parents=True, exist_ok=True)
     ephemeral_dir = Path("/run/sahayak")
     env_parent = (

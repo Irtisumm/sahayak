@@ -108,6 +108,8 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SAHAYAK_TASK_SEED_B64",
         "SAHAYAK_TASK_TIMEOUT",
         "SAHAYAK_TASK_DRY_RUN",
+        "SAHAYAK_WORKER_PIDS_LIMIT",
+        "SAHAYAK_WORKER_UNATTENDED",
     }
 )
 _REQUIRED_ENV_KEYS = (
@@ -271,6 +273,19 @@ def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
         if required not in cleaned:
             raise SandboxConfigError(f"bootstrap env is missing required key {required}")
 
+    if "SAHAYAK_WORKER_PIDS_LIMIT" in cleaned:
+        raw_limit = cleaned["SAHAYAK_WORKER_PIDS_LIMIT"]
+        try:
+            limit_value = int(raw_limit)
+        except ValueError as exc:
+            raise SandboxConfigError("SAHAYAK_WORKER_PIDS_LIMIT must be an integer") from exc
+        if not 128 <= limit_value <= 1024:
+            raise SandboxConfigError("SAHAYAK_WORKER_PIDS_LIMIT must be 128..1024")
+    if "SAHAYAK_WORKER_UNATTENDED" in cleaned and cleaned[
+        "SAHAYAK_WORKER_UNATTENDED"
+    ].lower() not in {"1", "true", "yes", "on"}:
+        raise SandboxConfigError("SAHAYAK_WORKER_UNATTENDED must be a truthy flag")
+
     cleaned["SAHAYAK_BRIDGE_URL"] = validate_bridge_url(cleaned["SAHAYAK_BRIDGE_URL"])
     model = cleaned["SAHAYAK_BRIDGE_MODEL"]
     if model != SANDBOX_MODEL:
@@ -323,9 +338,7 @@ def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
         try:
             base64.b64decode(encoded_seed, validate=True)
         except (ValueError, TypeError) as exc:
-            raise SandboxConfigError(
-                "Sandbox checkpoint seed archive is invalid base64"
-            ) from exc
+            raise SandboxConfigError("Sandbox checkpoint seed archive is invalid base64") from exc
     if "SAHAYAK_TASK_TIMEOUT" in cleaned:
         try:
             task_timeout = int(cleaned["SAHAYAK_TASK_TIMEOUT"])

@@ -20,7 +20,26 @@ from http.client import HTTPConnection, HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
-LISTEN_HOST = os.environ.get("PROXY_LISTEN_HOST", "").strip()
+
+def _detect_private_listen_host() -> str:
+    """Resolve this container's Railway private-network IP for binding.
+
+    The proxy must bind ONE explicit private interface (never 0.0.0.0), but
+    on Railway the private IP is dynamic. The service's own private DNS name
+    (RAILWAY_PRIVATE_DOMAIN, injected with private networking) resolves to it.
+    """
+    domain = os.environ.get("RAILWAY_PRIVATE_DOMAIN", "").strip()
+    if not domain:
+        return ""
+    try:
+        import socket
+
+        return socket.gethostbyname(domain)
+    except OSError:
+        return ""
+
+
+LISTEN_HOST = os.environ.get("PROXY_LISTEN_HOST", "").strip() or _detect_private_listen_host()
 LISTEN_PORT = int(os.environ.get("PROXY_LISTEN_PORT", "3128"))
 MAX_BODY = int(os.environ.get("MAX_BODY", str(2 * 1024 * 1024)))
 MAX_RESPONSE = int(os.environ.get("MAX_RESPONSE", str(16 * 1024 * 1024)))

@@ -581,9 +581,66 @@ def validate_network_config(cfg: Config) -> None:
     if cfg.skills_dir is not None:
         skills = cfg.skills_dir.expanduser()
         if not skills.is_absolute() or skills.is_symlink() or not skills.is_dir():
-            raise ValueError("persistent skills directory must be an existing absolute real directory")
+            raise ValueError(
+                "persistent skills directory must be an existing absolute real directory"
+            )
         if "," in str(skills):
             raise ValueError("persistent skills directory cannot contain a comma")
+
+
+_UNATTENDED_CONFIG_YAML = "approvals:\n  single_query_mode: approve\n"
+
+
+def _unattended_execution_enabled() -> bool:
+    """Owner-approved scoped unattended execution inside the isolated worker.
+
+    The worker container is already isolated (cap-drop ALL, no-new-privileges,
+    bounded pids, no direct egress). This single Hermes key lets reviewed
+    research/coding/file/verification tools run without a human prompt in
+    single-query mode; every other approval behavior stays at its default and
+    the host-side approval gate is untouched.
+    """
+    return os.environ.get("SAHAYAK_WORKER_UNATTENDED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def worker_unattended_config_argv(container: str) -> list[str]:
+    """Write the minimal unattended-execution config into the worker home."""
+    return [
+        "docker",
+        "exec",
+        "--user",
+        "10001:10001",
+        container,
+        "sh",
+        "-c",
+        "mkdir -p /opt/data && cat > /opt/data/config.yaml <<'SAHAYAK_EOF'\n"
+        + _UNATTENDED_CONFIG_YAML
+        + "SAHAYAK_EOF\n",
+    ]
+
+
+def worker_pids_limit() -> str:
+    """Worker process limit, owner-raised for research-grade Chromium use.
+
+    256 exhausted the table during multi-session browser research (Chromium,
+    its helper processes and the shell stack) and killed the browser mid-task.
+    The default is now 512 — the measured-class minimum for reliable
+    research execution — hard-clamped to 128..1024 so isolation stays
+    bounded. CPU and memory limits are unchanged.
+    """
+    raw = os.environ.get("SAHAYAK_WORKER_PIDS_LIMIT", "512").strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"SAHAYAK_WORKER_PIDS_LIMIT must be an integer: {raw!r}") from exc
+    if not 128 <= value <= 1024:
+        raise ValueError("SAHAYAK_WORKER_PIDS_LIMIT must be 128..1024")
+    return str(value)
 
 
 def hardening_flags(cfg: Config | None = None) -> list[str]:
@@ -597,7 +654,7 @@ def hardening_flags(cfg: Config | None = None) -> list[str]:
         "--security-opt",
         "no-new-privileges",
         "--pids-limit",
-        "256",
+        worker_pids_limit(),
         "--network",
         selected.network,
     ]
@@ -610,13 +667,24 @@ def research_proxy_flags(cfg: Config) -> list[str]:
     """Route public research through the proxy but never private model traffic."""
     if not cfg.research_proxy:
         return []
+    # NO_PROXY must cover every host the worker must reach WITHOUT the public
+    # proxy: loopback and the bridge endpoint (model traffic), on both the
+    # legacy docker-compose topology and the Railway private-network one.
+    from urllib.parse import urlsplit
+
+    bridge_host = (urlsplit(cfg.bridge_url).hostname or "").strip().lower()
+    no_proxy_hosts = ",".join(
+        host
+        for host in ("127.0.0.1", "localhost", "host.docker.internal", bridge_host)
+        if host
+    )
     values = {
         "HTTP_PROXY": cfg.research_proxy,
         "HTTPS_PROXY": cfg.research_proxy,
         "http_proxy": cfg.research_proxy,
         "https_proxy": cfg.research_proxy,
-        "NO_PROXY": "127.0.0.1,localhost,172.30.0.2",
-        "no_proxy": "127.0.0.1,localhost,172.30.0.2",
+        "NO_PROXY": no_proxy_hosts,
+        "no_proxy": no_proxy_hosts,
     }
     return [item for key, value in values.items() for item in ("-e", f"{key}={value}")]
 
@@ -983,9 +1051,7 @@ def _turn_limit_deliverable_recovery(
 
 def _deliverable_summary(task: AcceptanceTask, files: list[dict[str, Any]]) -> str:
     """Deterministic summary used when the model hit its turn limit before a final reply."""
-    names = ", ".join(
-        Path(str(entry.get("path", ""))).name for entry in files if entry.get("path")
-    )
+    names = ", ".join(Path(str(entry.get("path", ""))).name for entry in files if entry.get("path"))
     if any("\u0980" <= ch <= "\u09ff" for ch in task.prompt):
         return f"অনুরোধ করা ফাইল তৈরি ও যাচাই করা হয়েছে: {names}।"
     return f"Created and validated the requested file(s): {names}."
@@ -2048,9 +2114,13 @@ def run_live_task(
             error = "container did not become ready (seed/marker timeout)"
         elif cfg.skills_dir is not None and not persistent_skills_ready(container, runner=runner):
             error = "persistent skills mount is not writable by container uid 10001"
-        elif cfg.seed_dir is not None and (
-            seed_proc := runner(copy_seed_argv(container, cfg.seed_dir), timeout=COPY_TIMEOUT)
-        ).returncode != 0:
+        elif (
+            cfg.seed_dir is not None
+            and (
+                seed_proc := runner(copy_seed_argv(container, cfg.seed_dir), timeout=COPY_TIMEOUT)
+            ).returncode
+            != 0
+        ):
             error = (
                 f"checkpoint seed copy failed ({seed_proc.returncode}): "
                 f"{_as_text(seed_proc.stderr).strip()[-300:]}"
@@ -2064,7 +2134,17 @@ def run_live_task(
                     f"{_as_text(auth_proc.stderr).strip()[-500:]}"
                 )
             else:
-                exec_argv = exec_hermes_argv(cfg, container, task)
+                if _unattended_execution_enabled():
+                    cfg_proc = runner(
+                        worker_unattended_config_argv(container), timeout=DOCKER_CMD_TIMEOUT
+                    )
+                    if cfg_proc.returncode != 0:
+                        error = (
+                            f"worker unattended config failed ({cfg_proc.returncode}): "
+                            f"{_as_text(cfg_proc.stderr).strip()[-500:]}"
+                        )
+                if not error:
+                    exec_argv = exec_hermes_argv(cfg, container, task)
                 if cfg.verbose:
                     print(f"  [task {task.number}] running hermes chat (timeout {cfg.timeout}s)")
                 try:

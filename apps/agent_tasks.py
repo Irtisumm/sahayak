@@ -466,7 +466,26 @@ async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
                 log.info("agent_task.duplicate_ignored", task_slug=slug)
                 final_status = "completed"
                 return
-            await _run_agent_task_locked(deps, chat_id, user_text, config, slug)
+            # Bounded autonomous recovery (Master Plan B.5/7C behavior): one
+            # automatic retry when the first attempt fails with a transient
+            # execution error. Timeouts and configuration problems are never
+            # retried; the owner-facing failure reply stays honest either way.
+            for attempt in (1, 2):
+                try:
+                    await _run_agent_task_locked(deps, chat_id, user_text, config, slug)
+                    break
+                except AgentTaskTimeout:
+                    raise
+                except AgentTaskError as exc:
+                    if attempt == 2 or "configuration is unavailable" in str(exc):
+                        raise
+                    log.warning(
+                        "agent_task.auto_retry",
+                        task_slug=slug,
+                        attempt=attempt,
+                        error=type(exc).__name__,
+                    )
+                    await asyncio.sleep(5)
         snapshot = await task_records.snapshot(deps, slug, chat_id)
         if snapshot is not None and snapshot.status == "succeeded":
             final_status = "completed"
