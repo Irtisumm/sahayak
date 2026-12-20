@@ -26,6 +26,7 @@ from typing import Protocol
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.memory.bm25 import Bm25Index
 from core.memory.embeddings import EmbeddingProvider, build_default_embedding_provider
 from core.memory.facts import canonical_key, concept_tokens, key_matches_query, tokens
 from core.memory.store import EpisodeRow, FactRow, MemoryStore, build_default_store
@@ -299,12 +300,23 @@ class HybridMemoryRetriever:
                 degraded_reason = overrun
                 q_vec, fact_vecs, episode_vecs = None, {}, {}
 
+        # BM25-lite (AgentMemory technique): rare query terms weigh more and
+        # long documents are normalised. Built over the rows already loaded —
+        # no extra query, no service, no duplicate store.
+        fact_texts = [f"{fact.key} {fact.value}" for fact in facts]
+        episode_texts = [f"{episode.keywords or ''} {episode.summary}" for episode in episodes]
+        fact_bm25 = Bm25Index(fact_texts)
+        episode_bm25 = Bm25Index(episode_texts)
+
         scored: list[RetrievalItem] = []
-        for fact in facts:
+        for fact_index, fact in enumerate(facts):
             if fact.confidence < self.min_confidence:
                 continue
             exact = 1.0 if (canon_query and fact.key == canon_query) else 0.0
-            kw = _overlap(query_tokens, f"{fact.key} {fact.value}")
+            kw = max(
+                _overlap(query_tokens, f"{fact.key} {fact.value}"),
+                fact_bm25.normalised(query, fact_index),
+            )
             sem = 0.0
             if semantic_available and q_vec is not None:
                 stored = fact_vecs.get(int(fact.id))
@@ -341,8 +353,11 @@ class HybridMemoryRetriever:
                 )
             )
 
-        for episode in episodes:
-            kw = _overlap(query_tokens, f"{episode.keywords or ''} {episode.summary}")
+        for episode_index, episode in enumerate(episodes):
+            kw = max(
+                _overlap(query_tokens, f"{episode.keywords or ''} {episode.summary}"),
+                episode_bm25.normalised(query, episode_index),
+            )
             sem = 0.0
             if semantic_available and q_vec is not None:
                 stored = episode_vecs.get(int(episode.id))
