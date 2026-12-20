@@ -56,7 +56,14 @@ TASK_RUNTIME_GUARD = (
     "HTML for the facts you need. Only after BOTH the browser and a python fetch fail may you "
     "record a source as inaccessible, and quote the actual HTTP status/error you received. "
     "Never present from-memory knowledge as verified; label every unverified item explicitly "
-    "and say which sources could not be fetched."
+    "and say which sources could not be fetched.\n"
+    "Deliverable rule (applies even when research is partly blocked): you MUST still write the "
+    "requested deliverable files under /workspace before finishing. A clearly-labeled partial "
+    "deliverable — verified rows with sources, unverified rows explicitly marked '[unverified]', "
+    "plus a section listing every URL you attempted and the exact error each returned — is a "
+    "success. Ending the task without the requested files is a failure. Prepare the PDF/Excel/"
+    "report tooling early (python with the preinstalled libraries) and fill it with whatever you "
+    "have verified, rather than abandoning the deliverables when live sources are blocked."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so
