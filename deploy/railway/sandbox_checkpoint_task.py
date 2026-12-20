@@ -192,7 +192,7 @@ def main() -> int:
             raise ValueError("task prompt is empty or too large")
         if not run_id or "/" in run_id or "\\" in run_id or run_id in {".", ".."}:
             raise ValueError("invalid Sandbox task run id")
-        if not 1 <= timeout_seconds <= 900:
+        if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid Sandbox task timeout")
         skills_b64 = _env("SAHAYAK_TASK_SKILLS_B64", required=False)
         if skills_b64:
