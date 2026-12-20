@@ -47,7 +47,16 @@ TASK_RUNTIME_GUARD = (
     "research tools first; do not substitute ad-hoc scraping for a search tool unless no "
     "search tool is available. Never save an empty, blocked, or unrelated page as a source. "
     "Write the final report or deliverable under /workspace and include full https:// source "
-    "URLs for every factual source you rely on."
+    "URLs for every factual source you rely on.\n"
+    "Egress fallback protocol (general, applies to every research task): if a page fails to "
+    "load in the browser (chrome-error, blank, or timeout), do NOT conclude the site blocks "
+    "you. Retry the same URL with a plain Python HTTP fetch (python3 urllib/urllib.request) — "
+    "the environment is preconfigured with a working outbound HTTP(S) proxy for Python "
+    "processes, so python fetches usually succeed where the browser cannot. Parse the fetched "
+    "HTML for the facts you need. Only after BOTH the browser and a python fetch fail may you "
+    "record a source as inaccessible, and quote the actual HTTP status/error you received. "
+    "Never present from-memory knowledge as verified; label every unverified item explicitly "
+    "and say which sources could not be fetched."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so
