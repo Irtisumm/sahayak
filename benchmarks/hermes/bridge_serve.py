@@ -43,10 +43,12 @@ from core.model_bridge import (  # noqa: E402
 # or renews it and the activation marker binds every cap below. These are the
 # owner-approved ceilings; env overrides may only lower them.
 DAILY_WINDOW_SECONDS = 86_400.0
-DAILY_MAX_REQUESTS = 1000
-DAILY_MAX_INPUT = 10_000_000
-DAILY_MAX_OUTPUT = 500_000
-DAILY_MAX_COST = 1.0
+# Owner-authorized rolling ceilings (2026-12-20). Environment values may only
+# LOWER these; raising them again requires explicit owner approval.
+DAILY_MAX_REQUESTS = 2000
+DAILY_MAX_INPUT = 30_000_000
+DAILY_MAX_OUTPUT = 1_500_000
+DAILY_MAX_COST = 2.0
 LEDGER = WT / "benchmarks" / "hermes" / "daily_budget.json"
 
 
