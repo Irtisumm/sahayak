@@ -293,3 +293,105 @@ daily use.
 
 **Deployment**: `9c2aed11` (fixes) — worker checkpoint v12 and all authorized
 limits unchanged; no new infrastructure.
+
+## 8 · Incident fix: pre-launch clarification + awaiting-input tasks (deployment `1100ae04`)
+
+**Incident**: 2026-12-22, 03:23:18–03:26:32 UTC, owner chat `6765338727`,
+Telegram message `802` / event `8121ad740ddc4d488159cdb9f638e2cc`, task
+`task-a3fd7b5158a900bd`. The owner explicitly asked to be questioned first
+("প্রথমে আমার কাছ থেকে প্রয়োজনীয় তথ্যগুলো প্রশ্ন করে জেনে নাও") and asked for a
+Business Roadmap, Product Research Strategy, Supplier Sourcing Plan and an
+Estimated Expense Spreadsheet.
+
+### Evidence (production DB, manifest, worker session, outbox)
+
+- The message matched the keyword task-intent regex (`_task_intent`: "তৈরি
+  কর" + "spreadsheet"), so `handlers._chat_reply` launched `schedule_agent_task`
+  **0.5 s after receipt** — before the Hermes classifier or any clarification
+  evaluation ran.
+- The v12 worker did honour the instruction: `hermes.exit_code = 0`, no error,
+  2 requests, 19,028 in / 1,048 out tokens, 163 s, zero artifacts, and its
+  `final_text` was four Bengali clarifying questions (groups: partners,
+  investment, sales channel) — nothing else.
+- The task validator's artifact checks (`custom:artifacts` 0/0,
+  `custom:requested_xlsx` "XLSX deliverable required") marked the manifest
+  `ok=false`; `agent_tasks` then recorded `failed` / `manifest_not_ok` and
+  delivered the generic "দুঃখিত, কাজটি সম্পন্ন করা যায়নি। পরে আবার চেষ্টা করুন।"
+- Outbox evidence: `:ack` ("কাজটি শুরু করেছি…"), `:progress:1` (60 s),
+  `:progress:2` (180 s), `:failure` (generic). The questions were never sent.
+
+**Two separate defects**: (1) clarification was never evaluated before task
+launch on any of the three launch paths; (2) the app's artifact-validation
+contract forces a clean question-only worker run into the `failed` bucket and
+discards the questions.
+
+### Why earlier clarification tests passed while production failed
+
+The durable clarification machinery (`apps/clarifications`, `[CLARIFY]` marker,
+`natural_language` pending branch) was only ever reached from the **chat reply
+path** — `handlers._chat_reply` line ~644 calls `maybe_capture` only when the
+Hermes reply is a `str`. Every task-launch path (`_task_intent` regex,
+Hermes `route_hermes_task`, `/task` command) returns before that code. The
+seeded-task campaigns verified clarification on tasks whose prompts were
+already complete or which took the chat path; the intersection "task-classified
+request + explicit ask-first instruction + worker asks questions" was never
+exercised — and that is exactly what production hit.
+
+### Generic corrections implemented
+
+1. **`apps/task_clarify.py`** (new, pure, offline-testable): one required-choice
+   clarification decision (`ask`, 3–4 `questions`, `reason`), prompt covering
+   explicit ask-first instructions in any wording/language and genuinely missing
+   essential parameters, with the owner's memory/conversation context attached
+   so nothing already known is asked. No subject-specific logic.
+2. **`HermesIntegration.clarify_questions`**: one bounded bridge call
+   (`tool_choice: required`, `max_tokens` 900), fail-open on any error.
+3. **`agent_tasks.maybe_clarify_before_launch`**: the gate called at all three
+   launch sites (`_task_intent`, Hermes `task` route, `/task` command). When
+   questions are needed: durable `save_pending` state + numbered Bengali
+   questions delivered, **no task/sandbox launch**. Skips resumed prompts
+   (`Owner's answers:`) and never stacks a second interview. Fail-open when the
+   bridge is unavailable.
+4. **Awaiting-input net**: a worker run with `exit_code == 0`, no error, no
+   partial flag, zero artifacts and a question-dominant summary is recorded as
+   `tasks.status = 'awaiting_input'` (`task_records.mark_awaiting_input`), the
+   questions are delivered and saved as pending clarification; the owner's next
+   natural answer resumes with `compose_resumed_prompt` → `schedule_agent_task`.
+   Genuine failures (nonzero exit, errors, partial, artifacts present) stay
+   failures. Schema: `ck_tasks_status` widened in `core/db/models.py`, in-place
+   idempotent SQLite rebuild in `apps/run_lite.py` (preserves all rows/DDL),
+   alembic `0010` for the Postgres chain.
+5. **Honest Bengali failure replies**: reason + "কোনো ফাইল তৈরি হয়নি" + resume
+   path instead of the bare "try again later".
+6. **`/taskstatus`** renders `awaiting_input` as "উত্তরের অপেক্ষায়".
+
+### Verification
+
+- Tests: new `tests/test_task_clarify.py` (19 tests: parser, prompt, bridge
+  call, gate, fail-open, pending persistence, full-pipeline incident replay,
+  answer-resume, awaiting-input net, genuine-failure preservation, SQLite
+  rebuild). Full suite: **1827 passed, 6 skipped, 0 failed**; ruff + mypy clean.
+- Deployed `1100ae04` (SUCCESS). Boot log: `lite.schema_migrate
+  table=tasks column=status:awaiting_input` once; 49 task rows preserved;
+  poller/dispatcher/scheduler running; tasks enabled; research proxy wired.
+- **Isolated incident replay on production** (synthetic chat id, no Telegram
+  sends): `_task_intent` selects the gated path; the live bridge returns
+  `ask=True, questions=4` (budget, US state, reseller certificate, product
+  category — in Bengali); reply delivered; pending state saved (intent +
+  4 questions); tasks count, outbox count and `agent-tasks` dirs unchanged →
+  **zero premature sandbox launches, no research before answers**; the real
+  incident manifest now classifies as awaiting-input (5 question groups).
+- **Cross-domain QA (live bridge)**: ask-first honoured in English university
+  research (ASK 4), Banglish portfolio website (ASK 4), Bengali weekly-routine
+  planning (ASK 4); self-contained prime-list PDF, owner-delegated café CLI and
+  a generic invoice template correctly proceeded without questions; ordinary
+  chat routed to `chat` with a direct reply. No active sandboxes.
+
+**Remaining limitations**: the awaiting-input net was verified by unit tests
+and by dry-running the real incident manifest, not by a new sandbox run (would
+be an unnecessary research spend); a question-only worker run now becomes
+`awaiting_input` but the pre-launch gate means the sandbox normally never
+starts for these requests; `compose_resumed_prompt` caps merged answers at 2000
+chars; the task-intent regex remains a fast path ahead of the classifier (now
+gated). Budget: only the bounded QA calls above were added; all four API limits
+unchanged.
