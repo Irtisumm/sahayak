@@ -259,6 +259,11 @@ def test_sandbox_script_sources_point_at_deployed_scripts() -> None:
     assert targets == {
         "/opt/sahayak/sandbox_checkpoint_task.py",
         "/opt/sahayak/run_acceptance.py",
+        "/opt/sahayak/sahayak_workbook.py",
     }
     for source, _target in sources:
-        assert source.name in {"sandbox_checkpoint_task.py", "run_acceptance.py"}
+        assert source.name in {
+            "sandbox_checkpoint_task.py",
+            "run_acceptance.py",
+            "sahayak_workbook.py",
+        }

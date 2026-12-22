@@ -186,14 +186,14 @@ def _extract_worker_questions(text: str) -> tuple[str, ...]:
     if current:
         segments.append(" ".join(current))
     questions = tuple(
-        segment.strip()[:400]
+        segment.strip()[:900]
         for segment in segments
         if ("?" in segment or "？" in segment or "নাকি" in segment)
     )
     if questions:
         return questions[:_AWAITING_INPUT_MAX_QUESTIONS]
     if text.count("?") + text.count("？") >= _AWAITING_INPUT_MIN_QUESTION_MARKS:
-        return (" ".join(text.split())[:400],)
+        return (" ".join(text.split())[:900],)
     return ()
 
 
@@ -403,6 +403,88 @@ def _prompt_requests_code(prompt: str) -> bool:
     return any(marker in folded for marker in _CODE_REQUEST_MARKERS)
 
 
+TASK_STATE_DIRNAME = "state"
+_STATE_REQUIREMENTS_NAME = "requirements.json"
+_STATE_CARRY_FILES = (
+    "requirements.json",
+    "progress.json",
+    "sources.jsonl",
+    "workbook_spec.json",
+    "workbook_result.json",
+)
+_INTERNAL_STATE_BASENAMES = frozenset(_STATE_CARRY_FILES) | {"progress.json"}
+_MAX_STATE_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _is_internal_state_path(path: Path) -> bool:
+    """True for Sahayak internal working-memory files (never delivered)."""
+
+    parts = tuple(part.casefold() for part in path.parts)
+    if TASK_STATE_DIRNAME in parts:
+        return True
+    return path.name.casefold() in _INTERNAL_STATE_BASENAMES
+
+
+def _write_state_requirements(seed_dir: Path, goal: str) -> None:
+    """Seed the verbatim owner request so the worker never works from a summary."""
+
+    state_dir = seed_dir / TASK_STATE_DIRNAME
+    state_dir.mkdir(parents=True, exist_ok=True)
+    target = state_dir / _STATE_REQUIREMENTS_NAME
+    if target.is_file():
+        return
+    payload = {
+        "schema": "sahayak.task.requirements.v1",
+        "original_request": goal,
+    }
+    target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _carry_state_files(results_dir: Path, source_task_id: str, seed: Path) -> None:
+    """Copy the parent attempt's internal state/ working memory into the seed."""
+
+    source_state = results_dir / source_task_id / TASK_STATE_DIRNAME
+    target_state = seed / TASK_STATE_DIRNAME
+    target_state.mkdir(parents=True, exist_ok=True)
+    if not source_state.is_dir():
+        return
+    for name in _STATE_CARRY_FILES:
+        source = source_state / name
+        if not source.is_file() or source.is_symlink():
+            continue
+        try:
+            if source.stat().st_size > _MAX_STATE_FILE_BYTES:
+                continue
+            shutil.copy2(source, target_state / name)
+        except OSError:
+            continue
+
+
+def _manifest_state_summary(manifest: RunnerManifest) -> dict[str, Any] | None:
+    raw = getattr(manifest, "state", None)
+    if not isinstance(raw, dict):
+        extra = getattr(manifest, "model_extra", None) or {}
+        raw = extra.get("state") if isinstance(extra, dict) else None
+    return raw if isinstance(raw, dict) and raw else None
+
+
+def _resume_ack_text(snapshot: task_records.TaskSnapshot | None) -> str:
+    """Resume acknowledgement that names completed and pending stages."""
+
+    if snapshot is None:
+        return RESUME_ACK
+    done = [str(item) for item in snapshot.stages_done if str(item).strip()]
+    pending = [str(item) for item in snapshot.stages_pending if str(item).strip()]
+    if not done and not pending:
+        return RESUME_ACK
+    lines = [RESUME_ACK]
+    if done:
+        lines.append("সম্পন্ন ধাপ: " + ", ".join(done[:6]))
+    if pending:
+        lines.append("বাকি ধাপ: " + ", ".join(pending[:6]))
+    return chr(10).join(lines)
+
+
 def _telegram_delivery_artifacts(
     artifacts: list[ManifestArtifact], prompt: str
 ) -> list[ManifestArtifact]:
@@ -423,6 +505,11 @@ def _telegram_delivery_artifacts(
         # token (e.g. a temp directory named after an API key). Never send
         # such a path to Telegram, even when the owner named the file.
         if contains_secret(str(artifact.path)) or contains_secret(name):
+            continue
+        # Internal working memory (state/progress, requirements, workbook
+        # spec/result JSON) is never a deliverable, even if the owner text
+        # happens to mention its name.
+        if _is_internal_state_path(artifact.path):
             continue
         explicit = lowered in prompt_folded or artifact.path.as_posix().casefold() in prompt_folded
         if explicit:
@@ -1203,9 +1290,8 @@ async def _maybe_autocontinue(
     if _RESUME_INFLIGHT.get(slug):
         return
     new_slug = _resume_slug(chat_id, slug)
-    seed_dir, inherited, checkpoint_path = await asyncio.to_thread(
-        _stage_resume_seed, config.results_dir, new_slug, snapshot
-    )
+    # Atomic durable claim BEFORE any staging work: two concurrent workers (or
+    # a restart racing the first claim) can never schedule two continuations.
     try:
         started = await task_records.autocontinue_started(deps, slug, new_slug)
     except Exception as exc:
@@ -1213,6 +1299,19 @@ async def _maybe_autocontinue(
         return
     if started is not True:
         log.info("agent_task.autocontinue_skipped", task_slug=slug, reason="already_marked")
+        return
+    try:
+        seed_dir, inherited, checkpoint_path = await asyncio.to_thread(
+            _stage_resume_seed, config.results_dir, new_slug, snapshot
+        )
+    except Exception as exc:
+        log.warning(
+            "agent_task.autocontinue_stage_failed", task_slug=slug, error=type(exc).__name__
+        )
+        await task_records.safe(
+            "autocontinue_release",
+            task_records.release_autocontinue(deps, slug),
+        )
         return
     prompt = task_recovery.build_resume_prompt(
         snapshot,
@@ -1261,8 +1360,10 @@ def _continuation_skip_reason(
     """Why a context-exhausted attempt must not auto-continue (None = allowed).
 
     General recovery bounds from the 2026-12-22 acceptance contract:
-    a continuation needs durable strict progress (a verified artifact the
-    parent did not already produce) and must stay inside the chain budget.
+    a continuation needs durable strict progress — a verified artifact the
+    parent did not already produce, OR a genuinely advanced checkpoint (the
+    worker's saved stage progress moved past what the parent already had) —
+    and must stay inside the chain budget.
     """
 
     if not _context_exhausted(manifest):
@@ -1277,9 +1378,16 @@ def _continuation_skip_reason(
         for artifact in snapshot.artifacts
         if artifact.get("verified") is True and str(artifact.get("sha256") or "") not in inherited
     ]
-    if not fresh:
-        return "no_verified_new_progress"
-    return None
+    if fresh:
+        return None
+    checkpoint_advanced = (
+        bool(snapshot.stage_signature)
+        and snapshot.stage_signature != snapshot.inherited_stage_signature
+        and bool(set(snapshot.stages_done) - set(snapshot.inherited_stages_done))
+    )
+    if checkpoint_advanced:
+        return None
+    return "no_verified_new_progress"
 
 
 def _new_artifacts_only(
@@ -1376,6 +1484,12 @@ def _stage_resume_seed(
             target = seed / "checkpoint"
             shutil.copytree(source, target, dirs_exist_ok=True)
             checkpoint_path = "/workspace/checkpoint"
+    # Carry the worker's internal working memory (requirements, progress
+    # checkpoint, source summaries, workbook spec) into the fresh workspace so
+    # the continuation resumes at the first unfinished stage and can render a
+    # missing workbook deterministically without repeating research.
+    _carry_state_files(results_dir, snapshot.task_id, seed)
+    _write_state_requirements(seed, snapshot.goal)
     return seed, inherited, checkpoint_path
 
 
@@ -1449,7 +1563,7 @@ async def _run_agent_task_locked(
     inherited_artifacts: list[dict[str, Any]] | None = None,
 ) -> None:
     goal = resume_from.goal if resume_from is not None else user_text
-    ack = RESUME_ACK if resume_from is not None else TASK_ACK
+    ack = TASK_ACK if resume_from is None else _resume_ack_text(resume_from)
     try:
         # This is deliberately the first durable action. The handler returns the
         # same text synchronously but skips its own outbox insertion for this type.
@@ -1473,6 +1587,17 @@ async def _run_agent_task_locked(
                     checkpoint=(Path(resume_from.checkpoint) if resume_from.checkpoint else None),
                 ),
             )
+        effective_seed = seed_dir
+        if effective_seed is None:
+            # Seed the verbatim original requirements into state/ so the worker
+            # can always re-read the complete owner request (2026-12-22).
+            prepared = config.results_dir / slug / "seed"
+            try:
+                await asyncio.to_thread(_write_state_requirements, prepared, goal)
+            except OSError:
+                log.warning("agent_task.state_seed_failed", task_slug=slug)
+            else:
+                effective_seed = prepared
         progress_task = asyncio.create_task(
             _send_progress_updates(deps, chat_id, slug, config.timeout_seconds)
         )
@@ -1482,7 +1607,7 @@ async def _run_agent_task_locked(
                 slug,
                 prompt or user_text,
                 chat_id=chat_id,
-                seed_dir=seed_dir,
+                seed_dir=effective_seed,
             )
         finally:
             progress_task.cancel()
@@ -1510,6 +1635,12 @@ async def _run_agent_task_locked(
             )
             await _enqueue_failure(deps, chat_id, slug, _MANIFEST_REPLY)
             return
+        manifest_state = _manifest_state_summary(manifest)
+        if manifest_state is not None:
+            await task_records.safe(
+                "state",
+                task_records.record_task_state(deps, slug, manifest_state),
+            )
         if not manifest.ok:
             # A session that produced every requested, structurally validated
             # deliverable and only then hit the worker's context window is a
@@ -1712,30 +1843,48 @@ async def _run_agent_task_locked(
 async def _send_progress_updates(
     deps: Deps, chat_id: str, slug: str, timeout_seconds: float
 ) -> None:
-    """Durable bounded progress notices while a long Hermes task is running."""
+    """One bounded 'still running' notice per attempt — no timer spam.
+
+    Incident 2026-12-22: the old timer sent a message every 60 s (8-11
+    messages per task) that reported only elapsed seconds. Notifications are
+    now stage-based: the launcher announces completed/remaining stages when a
+    continuation starts, and while a single attempt runs the owner receives at
+    most ONE informative notice after
+    ``SAHAYAK_TASK_LONG_RUNNING_NOTICE_SECONDS`` (default 900 s; 0 disables).
+    Durable task-status tracking (/taskstatus, progress entries) is unchanged.
+    """
+
+    raw = os.environ.get("SAHAYAK_TASK_LONG_RUNNING_NOTICE_SECONDS", "900").strip()
+    try:
+        notice_after = float(raw)
+    except ValueError:
+        notice_after = 900.0
     timeout = max(0.0, float(timeout_seconds or 0.0))
-    interval = 60.0 if timeout >= 180 else max(5.0, timeout / 3)
+    if notice_after <= 0 or timeout <= notice_after:
+        return
     elapsed = 0.0
-    sequence = 0
-    while True:
-        await asyncio.sleep(interval)
-        elapsed += interval
-        sequence += 1
-        if slug in _PAUSED_TASKS:
-            # A suspended runner is not making progress; do not send a false tick.
-            continue
-        text = f"কাজটি এখনো চলছে… {elapsed:.0f} সেকেন্ড অতিবাহিত। শেষ হলে ফলাফল বা ফাইল পাঠাব।"
-        await _enqueue_payloads(
-            deps,
-            chat_id,
-            [({"text": text}, f"agent-task:{slug}:progress:{sequence}")],
-        )
-        await task_records.safe(
-            "progress",
-            task_records.append_progress(deps, slug, text),
-        )
-        if timeout >= 240:
-            interval = max(interval, 120.0)
+    step = 30.0
+    while elapsed < notice_after:
+        chunk = min(step, notice_after - elapsed)
+        await asyncio.sleep(chunk)
+        elapsed += chunk
+    if slug in _PAUSED_TASKS:
+        # A suspended runner is not making progress; no notice, no spam.
+        return
+    minutes = max(1, round(notice_after / 60.0))
+    text = (
+        f"কাজটি এখনো চলছে ({minutes} মিনিট)। মাঝপথের অগ্রগতি সংরক্ষিত হচ্ছে; "
+        "পরের ধাপে পৌঁছালে বা কাজ শেষ হলে জানাব।"
+    )
+    await _enqueue_payloads(
+        deps,
+        chat_id,
+        [({"text": text}, f"agent-task:{slug}:progress:long")],
+    )
+    await task_records.safe(
+        "progress",
+        task_records.append_progress(deps, slug, text),
+    )
 
 
 _RUNNER_ENV_EXACT_BLOCKLIST = frozenset(

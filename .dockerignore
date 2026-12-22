@@ -26,4 +26,5 @@ benchmarks/hermes/*budget*.lock
 benchmarks/hermes/*auth*.json
 deploy/phase05-acceptance/*
 !deploy/phase05-acceptance/run_acceptance.py
+!deploy/phase05-acceptance/sahayak_workbook.py
 deploy/hermes-phase05/

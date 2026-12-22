@@ -330,7 +330,15 @@ async def test_task_success_enqueues_one_ack_summary_and_documents(
         "bridge",
         "--bridge-url",
         agent_tasks.TASK_DEFAULT_BRIDGE_URL,
+        # 2026-12-22: every run is seeded with state/requirements.json (the
+        # owner's verbatim request) so the worker never works from a summary.
+        "--seed-dir",
+        str((results_dir / slug / "seed").resolve()),
     )
+    seed_requirements = results_dir / slug / "seed" / "state" / "requirements.json"
+    assert seed_requirements.is_file()
+    sealed = json.loads(seed_requirements.read_text(encoding="utf-8"))
+    assert sealed["original_request"] == _TASK_PROMPT
     assert calls[0]["kwargs"]["stdin"] is agent_tasks.subprocess.DEVNULL
     assert _TOKEN_CONTENT not in repr(logs)
 
@@ -816,8 +824,10 @@ async def test_telegram_delivery_keeps_website_assets_and_filters_helper(
     ]
 
 
-async def test_long_task_sends_durable_progress_notices(fake_deps, monkeypatch) -> None:
-    """Progress notices are durable, honest, and bounded by elapsed runtime."""
+async def test_long_task_sends_one_informative_notice_not_timer_spam(
+    fake_deps, monkeypatch
+) -> None:
+    """Stage-based notifications (2026-12-22): one bounded notice, no 60s spam."""
     sent: list[tuple[str, str]] = []
 
     async def fake_enqueue(_deps, _chat_id, entries):
@@ -829,25 +839,35 @@ async def test_long_task_sends_durable_progress_notices(fake_deps, monkeypatch) 
 
     async def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
-        if len(sleeps) >= 3:
-            raise asyncio.CancelledError
+        assert len(sleeps) <= 31, "notice timer must stop after one interval"
         await real_sleep(0)
 
+    monkeypatch.delenv("SAHAYAK_TASK_LONG_RUNNING_NOTICE_SECONDS", raising=False)
     monkeypatch.setattr(agent_tasks, "_enqueue_payloads", fake_enqueue)
     monkeypatch.setattr(agent_tasks.asyncio, "sleep", fake_sleep)
 
-    with pytest.raises(asyncio.CancelledError):
-        await agent_tasks._send_progress_updates(
-            fake_deps, "12345", "task-progress", timeout_seconds=900
-        )
+    await agent_tasks._send_progress_updates(
+        fake_deps, "12345", "task-progress", timeout_seconds=3000
+    )
 
-    assert sleeps == [60.0, 120.0, 120.0]
-    assert len(sent) == 2
-    assert all("কাজটি এখনো চলছে" in text for text, _ in sent)
-    assert [key for _, key in sent] == [
-        "agent-task:task-progress:progress:1",
-        "agent-task:task-progress:progress:2",
-    ]
+    assert sum(sleeps) == 900.0
+    assert len(sent) == 1
+    text, key = sent[0]
+    assert "কাজটি এখনো চলছে" in text and "15 মিনিট" in text
+    assert key == "agent-task:task-progress:progress:long"
+
+
+async def test_short_task_sends_no_timer_notices(fake_deps, monkeypatch) -> None:
+    sent: list[tuple[str, str]] = []
+
+    async def fake_enqueue(_deps, _chat_id, entries):
+        for payload, key in entries:
+            sent.append((payload["text"], key))
+
+    monkeypatch.setattr(agent_tasks, "_enqueue_payloads", fake_enqueue)
+    monkeypatch.delenv("SAHAYAK_TASK_LONG_RUNNING_NOTICE_SECONDS", raising=False)
+    await agent_tasks._send_progress_updates(fake_deps, "12345", "task-short", timeout_seconds=600)
+    assert sent == []
 
 
 def test_sandbox_control_file_is_owner_scoped_and_validated(tmp_path: Path) -> None:

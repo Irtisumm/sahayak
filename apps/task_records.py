@@ -22,8 +22,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 import structlog
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 
-from core.db.models import Task
+from core.db.models import Setting, Task
 
 if TYPE_CHECKING:
     from core.deps import Deps
@@ -60,6 +62,14 @@ class TaskSnapshot:
     # were inherited from the parent attempt (already delivered once).
     continuation_depth: int = 0
     inherited_hashes: frozenset[str] = frozenset()
+    # Stage/checkpoint progress (2026-12-22 context architecture): the
+    # worker's own state/progress.json summary stored on the task record.
+    stage_signature: str = ""
+    stages_done: tuple[str, ...] = ()
+    stages_pending: tuple[str, ...] = ()
+    sources_count: int = 0
+    inherited_stage_signature: str = ""
+    inherited_stages_done: tuple[str, ...] = ()
 
 
 def _utcnow() -> datetime:
@@ -301,24 +311,110 @@ async def mark_failed(deps: Deps, task_id: str, error: str) -> None:
         await session.commit()
 
 
-async def autocontinue_started(deps: Deps, task_id: str, continuation_task_id: str) -> bool:
-    """Record a one-shot auto-continuation link; False when one already exists."""
+async def record_task_state(deps: Deps, task_id: str, state: dict[str, Any]) -> None:
+    """Store a bounded snapshot of the worker's stage/checkpoint progress."""
 
+    compact = {
+        "stages": [
+            {
+                "id": str(item.get("id") or "")[:60],
+                "status": str(item.get("status") or "")[:20],
+                "summary": str(item.get("summary") or "")[:240],
+            }
+            for item in (state.get("stages") or [])[:20]
+            if isinstance(item, dict)
+        ],
+        "stages_done": [str(item)[:60] for item in (state.get("stages_done") or [])[:20]],
+        "stages_pending": [str(item)[:60] for item in (state.get("stages_pending") or [])[:20]],
+        "remaining": [str(item)[:240] for item in (state.get("remaining") or [])[:20]],
+        "completed_outputs": [
+            str(item)[:240] for item in (state.get("completed_outputs") or [])[:20]
+        ],
+        "sources_count": max(0, int(state.get("sources_count") or 0)),
+        "stage_signature": str(state.get("stage_signature") or "")[:32],
+        "workbook_result": state.get("workbook_result")
+        if isinstance(state.get("workbook_result"), dict)
+        else None,
+    }
     async with deps.session_factory() as session:
         task = await session.get(Task, task_id)
         if task is None:
-            return False
+            return
         result = _as_dict(task.result)
-        existing = result.get("autocontinue")
-        if isinstance(existing, dict) and existing.get("task_id"):
-            return False
-        result["autocontinue"] = {
-            "task_id": continuation_task_id,
-            "at": _iso(_utcnow()),
-        }
+        result["task_state"] = compact
         task.result = result
         await session.commit()
-        return True
+
+
+async def autocontinue_started(deps: Deps, task_id: str, continuation_task_id: str) -> bool:
+    """Atomically claim the single auto-continuation slot for a source task.
+
+    The claim is a durable ``settings`` row inserted with ON CONFLICT DO
+    NOTHING, so two concurrent workers (or a restart racing the first claim)
+    can never both win — exactly one returns True. The caller still writes
+    the human-readable ``result.autocontinue`` marker through this function
+    for status/history; the claim row is the authoritative lock.
+    """
+
+    claim_key = f"autocontinue:{task_id}"
+    payload = {"task_id": continuation_task_id, "at": _iso(_utcnow())}
+    async with deps.session_factory() as session:
+        bind = session.get_bind()
+        dialect = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect == "sqlite":
+            statement = (
+                sqlite_insert(Setting)
+                .values(key=claim_key, value=payload)
+                .on_conflict_do_nothing(index_elements=["key"])
+            )
+            outcome = await session.execute(statement)
+            claimed = getattr(outcome, "rowcount", 0) == 1
+        else:
+            existing = await session.get(Setting, claim_key)
+            if existing is not None:
+                claimed = False
+            else:
+                try:
+                    session.add(Setting(key=claim_key, value=payload))
+                    await session.commit()
+                    claimed = True
+                except IntegrityError:
+                    await session.rollback()
+                    claimed = False
+        if not claimed:
+            await session.rollback()
+            return False
+        await session.commit()
+    # Record the marker on the task row for history/status readers.
+    async with deps.session_factory() as session:
+        task = await session.get(Task, task_id)
+        if task is not None:
+            result = _as_dict(task.result)
+            if not (
+                isinstance(result.get("autocontinue"), dict)
+                and result["autocontinue"].get("task_id")
+            ):
+                result["autocontinue"] = payload
+                task.result = result
+                await session.commit()
+    log.info("agent_task.autocontinue_claimed", source_task=task_id, task_slug=continuation_task_id)
+    return True
+
+
+async def release_autocontinue(deps: Deps, task_id: str) -> None:
+    """Release an auto-continuation claim when scheduling failed after the claim."""
+
+    async with deps.session_factory() as session:
+        row = await session.get(Setting, f"autocontinue:{task_id}")
+        if row is not None:
+            await session.delete(row)
+        task = await session.get(Task, task_id)
+        if task is not None:
+            result = _as_dict(task.result)
+            if isinstance(result.get("autocontinue"), dict):
+                result.pop("autocontinue", None)
+                task.result = result
+        await session.commit()
 
 
 async def mark_cancelled(deps: Deps, task_id: str) -> None:
@@ -424,6 +520,8 @@ async def seed_resumed_state(
         plan["paused"] = False
         plan["pause_requested"] = False
         plan["cancel_requested"] = False
+        plan["inherited_stage_signature"] = source.stage_signature
+        plan["inherited_stages_done"] = list(source.stages_done)
         task.plan = plan
         result = _as_dict(task.result)
         result.update(
@@ -432,6 +530,7 @@ async def seed_resumed_state(
                 "partial": False,
                 "resumed_from": source.task_id,
                 "artifacts": [_artifact_dict(item) for item in artifacts],
+                "task_state": None,
             }
         )
         task.result = result
@@ -478,6 +577,18 @@ async def snapshot(deps: Deps, task_id: str, chat_id: str | None = None) -> Task
             inherited_hashes=frozenset(
                 str(item) for item in (plan.get("inherited_hashes") or []) if item
             ),
+            stage_signature=str((result.get("task_state") or {}).get("stage_signature") or ""),
+            stages_done=tuple(
+                str(item) for item in ((result.get("task_state") or {}).get("stages_done") or [])
+            ),
+            stages_pending=tuple(
+                str(item) for item in ((result.get("task_state") or {}).get("stages_pending") or [])
+            ),
+            sources_count=int((result.get("task_state") or {}).get("sources_count") or 0),
+            inherited_stage_signature=str(plan.get("inherited_stage_signature") or ""),
+            inherited_stages_done=tuple(
+                str(item) for item in (plan.get("inherited_stages_done") or [])
+            ),
         )
 
 
@@ -504,6 +615,8 @@ __all__ = [
     "mark_failed",
     "mark_partial",
     "mark_succeeded",
+    "record_task_state",
+    "release_autocontinue",
     "request_cancel",
     "safe",
     "seed_resumed_state",

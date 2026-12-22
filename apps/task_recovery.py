@@ -55,12 +55,16 @@ def _as_dict(value: Any) -> dict[str, Any]:
 def _to_snapshot(task: Task) -> TaskSnapshot:
     plan, result = _as_dict(task.plan), _as_dict(task.result)
     raw_artifacts, raw_progress = result.get("artifacts"), plan.get("progress")
-    artifacts = tuple(
-        dict(item) for item in raw_artifacts if isinstance(item, dict)
-    ) if isinstance(raw_artifacts, list) else ()
-    progress = tuple(
-        str(item.get("text", "")) for item in raw_progress if isinstance(item, dict)
-    ) if isinstance(raw_progress, list) else ()
+    artifacts = (
+        tuple(dict(item) for item in raw_artifacts if isinstance(item, dict))
+        if isinstance(raw_artifacts, list)
+        else ()
+    )
+    progress = (
+        tuple(str(item.get("text", "")) for item in raw_progress if isinstance(item, dict))
+        if isinstance(raw_progress, list)
+        else ()
+    )
     error = task.error
     return TaskSnapshot(
         task_id=task.id,
@@ -74,11 +78,26 @@ def _to_snapshot(task: Task) -> TaskSnapshot:
         cancel_requested=bool(plan.get("cancel_requested", False)),
         checkpoint=(
             str(plan["checkpoint"].get("path"))
-            if isinstance(plan.get("checkpoint"), dict)
-            and plan["checkpoint"].get("path")
+            if isinstance(plan.get("checkpoint"), dict) and plan["checkpoint"].get("path")
             else None
         ),
         paused=bool(plan.get("paused", False)),
+        continuation_depth=int(plan.get("continuation_depth", 0) or 0),
+        inherited_hashes=frozenset(
+            str(item) for item in (plan.get("inherited_hashes") or []) if item
+        ),
+        stage_signature=str((result.get("task_state") or {}).get("stage_signature") or ""),
+        stages_done=tuple(
+            str(item) for item in ((result.get("task_state") or {}).get("stages_done") or [])
+        ),
+        stages_pending=tuple(
+            str(item) for item in ((result.get("task_state") or {}).get("stages_pending") or [])
+        ),
+        sources_count=int((result.get("task_state") or {}).get("sources_count") or 0),
+        inherited_stage_signature=str(plan.get("inherited_stage_signature") or ""),
+        inherited_stages_done=tuple(
+            str(item) for item in (plan.get("inherited_stages_done") or [])
+        ),
     )
 
 
@@ -184,6 +203,20 @@ def build_resume_prompt(
     lines.extend(
         [
             "",
+            "",
+            "Saved working memory in the workspace (internal; never sent to the owner):",
+            "- /workspace/state/requirements.json — the owner's complete, unchanged request",
+            "- /workspace/state/progress.json — completed and pending stages",
+            "- /workspace/state/sources.jsonl — sources already collected (do not re-fetch)",
+            "- /workspace/state/workbook_spec.json — structured spreadsheet data, if present",
+            "",
+            "Read those state files first, continue only from the first unfinished stage, "
+            "and do not repeat completed research or re-read whole reports and pages. "
+            "Append any new findings to the same state files and update progress.json as "
+            "each stage completes. For a missing spreadsheet deliverable, fill "
+            "state/workbook_spec.json from the saved data and render it with "
+            "python3 /workspace/state/sahayak_workbook.py /workspace/state/workbook_spec.json .",
+            "",
             "Continue from the last completed step, finish only the remaining work, and "
             "verify the result. Report honestly if any part still cannot be completed.",
         ]
@@ -219,6 +252,10 @@ async def mark_interrupted(deps: Deps, task_id: str) -> bool:
 
 
 __all__ = [
-    "INTERRUPTED_REASON", "RecoveryDecision", "build_resume_prompt",
-    "decide_recovery", "find_interrupted", "mark_interrupted",
+    "INTERRUPTED_REASON",
+    "RecoveryDecision",
+    "build_resume_prompt",
+    "decide_recovery",
+    "find_interrupted",
+    "mark_interrupted",
 ]

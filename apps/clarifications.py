@@ -29,6 +29,12 @@ log = structlog.get_logger("apps.clarifications")
 
 CLARIFICATION_TTL_SECONDS = 48 * 3600
 MAX_QUESTIONS = 4
+# Owner requirements and answers are preserved verbatim (2026-12-22): the
+# earlier 500-char intent / 2000-char answer slicing silently dropped the
+# deliverables section of a long request after clarification.
+MAX_INTENT_CHARS = 8000
+MAX_QUESTION_CHARS = 900
+MAX_ANSWERS_CHARS = 8000
 _MARKER = re.compile(r"\[CLARIFY\]\s*(.+)$", re.MULTILINE)
 _NUMBERED = re.compile(r"(?:^|\n)\s*(?:[১-৯1-9][\.\)\:]|[(\s]*[১-৯1-9][)\.])\s*", re.MULTILINE)
 # Unicode-aware word characters: Latin, digits, underscore and the Bengali
@@ -141,7 +147,7 @@ def extract_marker(reply: str) -> tuple[str, str | None]:
     match = _MARKER.search(reply)
     if match is None:
         return reply, None
-    intent = match.group(1).strip()[:500]
+    intent = match.group(1).strip()[:MAX_INTENT_CHARS]
     without = (reply[: match.start()]).rstrip()
     if not intent:
         return without, None
@@ -153,7 +159,7 @@ def extract_questions(reply: str) -> tuple[str, ...]:
 
     parts = [part.strip() for part in _NUMBERED.split(reply) if part and part.strip()]
     questions = tuple(
-        " ".join(part.split())[:400]
+        " ".join(part.split())[:MAX_QUESTION_CHARS]
         for part in parts
         if ("?" in part or "？" in part or "নাকি" in part or "লিখুন" in part)
     )
@@ -165,12 +171,12 @@ def compose_resumed_prompt(
 ) -> str:
     """Build the task prompt that resumes the original request with answers."""
 
-    lines = [intent.strip() or "(অস্পষ্ট কাজ)"]
+    lines = [(intent.strip() or "(অস্পষ্ট কাজ)")[:MAX_INTENT_CHARS]]
     if questions:
         lines.append("")
         lines.append("The owner answered the clarifying questions:")
         lines.append(f"Questions: {' | '.join(questions)}")
-    lines.append(f"Owner's answers: {answers_text.strip()[:2000]}")
+    lines.append(f"Owner's answers: {answers_text.strip()[:MAX_ANSWERS_CHARS]}")
     if correction:
         lines.append(
             "Note: the owner's reply is a correction/clarification of an earlier answer; "
@@ -185,8 +191,8 @@ async def save_pending(
 ) -> PendingClarification:
     now = time.time()
     record = PendingClarification(
-        intent=intent.strip()[:500],
-        questions=tuple(question[:400] for question in questions[:MAX_QUESTIONS]),
+        intent=intent.strip()[:MAX_INTENT_CHARS],
+        questions=tuple(question[:MAX_QUESTION_CHARS] for question in questions[:MAX_QUESTIONS]),
         created_at=now,
         expires_at=now + CLARIFICATION_TTL_SECONDS,
     )

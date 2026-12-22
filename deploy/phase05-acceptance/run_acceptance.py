@@ -132,6 +132,53 @@ EVIDENCE_DIR_NAME = "evidence"
 MANIFEST_NAME = "manifest.json"
 SUMMARY_NAME = "summary.json"
 
+# Internal worker working-memory directory (2026-12-22 context architecture):
+# `/workspace/state/` holds requirements, progress checkpoints, source
+# summaries and the deterministic workbook spec. It is preserved across
+# attempts via the seed dir and NEVER listed as an artifact or delivered.
+STATE_DIR_NAME = "state"
+STATE_PROGRESS_NAME = "progress.json"
+STATE_SOURCES_NAME = "sources.jsonl"
+STATE_REQUIREMENTS_NAME = "requirements.json"
+STATE_WORKBOOK_SPEC_NAME = "workbook_spec.json"
+STATE_WORKBOOK_RESULT_NAME = "workbook_result.json"
+WORKBOOK_GENERATOR = "/opt/sahayak/sahayak_workbook.py"
+WORKER_WORKBOOK_GENERATOR = "/workspace/state/sahayak_workbook.py"
+WORKER_WORKBOOK_GENERATOR_DIR = "/workspace/state"
+WORKBOOK_RENDER_TIMEOUT = 120
+
+STAGE_STATE_PROTOCOL = (
+    "STAGE AND CONTEXT PROTOCOL (mandatory for multi-step work):\n"
+    "- /workspace/state/ is Sahayak's internal working memory; it is preserved between "
+    "attempts and NEVER sent to the owner.\n"
+    "- If /workspace/state/requirements.json exists, read it first: it is the owner's "
+    "complete, unchanged request (with any clarification answers). Never shorten or drop "
+    "those requirements.\n"
+    "- Work in bounded stages and keep /workspace/state/progress.json current. Schema: "
+    '{"stages": [{"id": "research", "status": "done|in_progress|pending", '
+    '"summary": "short description"}], "remaining": ["next concrete step"], '
+    '"completed_outputs": ["filename"], "updated_at": "ISO-8601 time"}. Use stages '
+    "requirements -> research -> synthesis -> artifacts, skipping stages the request "
+    "does not need.\n"
+    "- Checkpoint proactively, not at the end: after every batch of at most 3-4 sources "
+    "(or about every 10 tool calls) append one compact JSON line per source to "
+    '/workspace/state/sources.jsonl ({"url", "title", "summary"} with summary <= 600 '
+    'chars, plus "facts" when useful) and rewrite progress.json. If your context is '
+    "getting long, checkpoint immediately before continuing.\n"
+    "- Keep context small: never paste, cat or re-read whole web pages, full reports or "
+    "long tool outputs; read only the specific lines you need and rely on the state "
+    "files for what you already found.\n"
+    "- If a new attempt starts from saved /workspace/state files, continue from the "
+    "first unfinished stage; do NOT repeat completed research or re-fetch URLs already "
+    "listed in sources.jsonl.\n"
+    "- Spreadsheet deliverables: record the collected data, formulas, sources and "
+    "assumptions in /workspace/state/workbook_spec.json (schema documented at the top of "
+    "/workspace/state/sahayak_workbook.py) and render it deterministically with: "
+    "python3 /workspace/state/sahayak_workbook.py /workspace/state/workbook_spec.json . "
+    "Use direct openpyxl code only when the request needs features the generator "
+    "cannot express.\n"
+)
+
 BRIDGE_TOKEN_ENV = "SAHAYAK_BRIDGE_TOKEN"
 AUTH_TOKEN_ENV = "X_SCOPED_TOKEN"
 AUTH_LABEL = "sahayak-bridge-scoped"
@@ -842,8 +889,9 @@ def execution_prompt(task: AcceptanceTask) -> str:
         "then verify the final files exist and are non-empty before finishing. Work "
         "efficiently: use one focused generation pass and one concise verification pass, "
         "avoid repeated rewrites or unnecessary tool calls, and before finishing delete any "
-        "temporary generator/verification/spec scripts unless the request asked for them "
-        "(Sahayak sends every remaining file to the owner). For spreadsheets, use live "
+        "temporary generator/verification scripts unless the request asked for them "
+        "(Sahayak sends every remaining file in /workspace to the owner; /workspace/state/ "
+        "is internal and never sent). For spreadsheets, use live "
         "Excel formulas for requested calculations (no hard-coded calculated results and "
         "no cells/ranges that include the formula's own cell), and reopen the saved .xlsx "
         "to verify its sheets, formulas, and data. Do not install system packages; "
@@ -855,7 +903,8 @@ def execution_prompt(task: AcceptanceTask) -> str:
         "the deliverables are verified. Sahayak automatically sends the finished files to "
         "the owner in the originating chat. Do not claim that you cannot send them, offer "
         "to email them, or tell the owner to retrieve /workspace manually.\n\n"
-        f"OWNER REQUEST:\n{task.prompt.strip()}"
+        + STAGE_STATE_PROTOCOL
+        + f"\n\nOWNER REQUEST:\n{task.prompt.strip()}"
     )
 
 
@@ -900,6 +949,22 @@ def copy_workspace_argv(name: str, dest: Path) -> list[str]:
 def copy_seed_argv(name: str, seed_dir: Path) -> list[str]:
     """Copy a verified checkpoint seed into the fresh /workspace before the run."""
     return ["docker", "cp", f"{_host_path(seed_dir)}/.", f"{name}:{ARTIFACT_ROOT}"]
+
+
+def ensure_generator_dir_argv(name: str) -> list[str]:
+    return [
+        "docker",
+        "exec",
+        name,
+        "mkdir",
+        "-p",
+        WORKER_WORKBOOK_GENERATOR_DIR,
+    ]
+
+
+def copy_generator_argv(name: str) -> list[str]:
+    """Ship the deterministic workbook generator into the worker container."""
+    return ["docker", "cp", WORKBOOK_GENERATOR, f"{name}:{WORKER_WORKBOOK_GENERATOR}"]
 
 
 def exec_tar_argv(name: str, rel_path: str) -> list[str]:
@@ -1202,8 +1267,92 @@ def scan_collected_files(task_dir: Path) -> list[dict[str, Any]]:
         rel = path.relative_to(task_dir)
         if rel.as_posix() == MANIFEST_NAME or _is_heavy_cache(rel):
             continue
+        # Internal working memory (requirements/progress/checkpoints/workbook
+        # spec) is retained on disk for recovery but is never an artifact and
+        # never delivered to the owner.
+        if rel.parts and rel.parts[0] in {STATE_DIR_NAME, "seed"}:
+            continue
         entries.append(file_entry(path, task_dir, rel.as_posix()))
     return entries
+
+
+def snap_state(task_dir: Path) -> dict[str, Any]:
+    """Summarize the internal /workspace/state working memory (bounded, safe)."""
+
+    state_dir = task_dir / STATE_DIR_NAME
+    summary: dict[str, Any] = {
+        "present": state_dir.is_dir(),
+        "stages": [],
+        "stages_done": [],
+        "stages_pending": [],
+        "remaining": [],
+        "completed_outputs": [],
+        "sources_count": 0,
+        "has_requirements": False,
+        "has_workbook_spec": False,
+        "workbook_result": None,
+        "stage_signature": "",
+    }
+    if not state_dir.is_dir():
+        return summary
+    summary["has_requirements"] = (state_dir / STATE_REQUIREMENTS_NAME).is_file()
+    summary["has_workbook_spec"] = (state_dir / STATE_WORKBOOK_SPEC_NAME).is_file()
+    sources_path = state_dir / STATE_SOURCES_NAME
+    if sources_path.is_file():
+        try:
+            summary["sources_count"] = sum(
+                1
+                for line in sources_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if line.strip()
+            )
+        except OSError:
+            summary["sources_count"] = 0
+    progress_path = state_dir / STATE_PROGRESS_NAME
+    if progress_path.is_file():
+        try:
+            raw = json.loads(progress_path.read_text(encoding="utf-8")[:200_000])
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            stages: list[dict[str, str]] = []
+            for item in raw.get("stages") or []:
+                if not isinstance(item, dict):
+                    continue
+                stages.append(
+                    {
+                        "id": str(item.get("id") or "")[:60],
+                        "status": str(item.get("status") or "")[:20].lower(),
+                        "summary": str(item.get("summary") or "")[:240],
+                    }
+                )
+                if len(stages) >= 20:
+                    break
+            summary["stages"] = stages
+            summary["stages_done"] = [stage["id"] for stage in stages if stage["status"] == "done"]
+            summary["stages_pending"] = [
+                stage["id"] for stage in stages if stage["status"] != "done"
+            ]
+            summary["remaining"] = [str(item)[:240] for item in (raw.get("remaining") or [])[:20]]
+            summary["completed_outputs"] = [
+                str(item)[:240] for item in (raw.get("completed_outputs") or [])[:20]
+            ]
+            signature_source = "|".join(f"{s['id']}:{s['status']}" for s in stages)
+            summary["stage_signature"] = hashlib.sha256(
+                signature_source.encode("utf-8")
+            ).hexdigest()[:16]
+    result_path = state_dir / STATE_WORKBOOK_RESULT_NAME
+    if result_path.is_file():
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8")[:20_000])
+            if isinstance(result, dict):
+                summary["workbook_result"] = {
+                    "status": str(result.get("status") or "")[:40],
+                    "output": str(result.get("output") or "")[:120],
+                    "formulas": _safe_int(result.get("formulas")),
+                }
+        except (OSError, ValueError):
+            summary["workbook_result"] = None
+    return summary
 
 
 def extract_tar_bytes(data: bytes, dest_dir: Path) -> list[Path]:
@@ -2150,6 +2299,7 @@ def build_manifest(
         "files_bytes": total_bytes,
         "evidence_notes": evidence_notes,
         "session": {"dir": session_rel},
+        "state": snap_state(task_dir),
     }
     if task.is_custom:
         # Contract for the Telegram runtime single-task mode: top-level ok/summary/
@@ -2350,6 +2500,59 @@ def _live_task_manifest_and_summary(
     }
 
 
+def try_deterministic_workbook(container: str, *, runner: ProcessRunner = run_process) -> str:
+    """Render ``state/workbook_spec.json`` inside the container without an LLM call.
+
+    Runs after the worker session ends — including when the session died on
+    its context window after writing the spec. The generator keeps an existing
+    valid workbook and refuses invalid/unsafe specs. Returns an evidence note,
+    or an empty string when nothing was attempted.
+    """
+
+    argv = [
+        "docker",
+        "exec",
+        "-w",
+        ARTIFACT_ROOT,
+        container,
+        "python3",
+        WORKER_WORKBOOK_GENERATOR,
+        f"/workspace/{STATE_DIR_NAME}/{STATE_WORKBOOK_SPEC_NAME}",
+        "--if-missing",
+    ]
+    try:
+        proc = runner(argv, timeout=WORKBOOK_RENDER_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return "workbook_generator_unavailable"
+    stdout = _as_text(proc.stdout).strip()
+    stderr_text = _as_text(proc.stderr).strip()
+    if proc.returncode != 0 and not stdout:
+        lowered = (stdout + " " + stderr_text).casefold()
+        if "no such file" in lowered or "can't open file" in lowered:
+            return "workbook_generator_unavailable"
+        return "workbook_generator_failed"
+    payload: Any = None
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        break
+    if not isinstance(payload, dict):
+        return "workbook_generator_no_result"
+    status = str(payload.get("status") or "")
+    if payload.get("ok") is True and status == "generated":
+        return "deterministic_workbook_generated"
+    if payload.get("ok") is True and status == "skipped":
+        return "deterministic_workbook_skipped_existing_valid"
+    if status == "invalid_spec":
+        return "deterministic_workbook_invalid_spec"
+    return f"workbook_generator_status_{status or 'unknown'}"
+
+
 def run_live_task(
     cfg: Config,
     task: AcceptanceTask,
@@ -2380,6 +2583,8 @@ def run_live_task(
     checks: list[Check] = []
 
     auth_rc: int | None = None
+    session_attempted = False
+    generator_ready = False
     # The container starts WITHOUT any token env. After start + readiness, the
     # proven credential step adds one manual api_key row to $HERMES_HOME/auth.json.
     # X_SCOPED_TOKEN is supplied through the docker CLI subprocess environment only
@@ -2410,6 +2615,17 @@ def run_live_task(
                 f"{_as_text(seed_proc.stderr).strip()[-300:]}"
             )
         else:
+            if Path(WORKBOOK_GENERATOR).is_file():
+                # The checkpoint worker image predates the deterministic
+                # generator; copy the shipped script in so both the worker and
+                # the post-session hook can use it without an image rebuild.
+                gen_dir = runner(ensure_generator_dir_argv(container), timeout=DOCKER_CMD_TIMEOUT)
+                gen_cp = runner(copy_generator_argv(container), timeout=COPY_TIMEOUT)
+                generator_ready = gen_dir.returncode == 0 and gen_cp.returncode == 0
+                if not generator_ready:
+                    evidence_notes.append("workbook_generator_copy_failed")
+            else:
+                evidence_notes.append("workbook_generator_missing_in_sandbox")
             auth_proc = runner(auth_add_argv(container), timeout=DOCKER_CMD_TIMEOUT, env=auth_env)
             auth_rc = auth_proc.returncode
             if auth_rc != 0:
@@ -2437,6 +2653,7 @@ def run_live_task(
                 if cfg.verbose:
                     print(f"  [task {task.number}] running hermes chat (timeout {cfg.timeout}s)")
                 try:
+                    session_attempted = True
                     proc = runner(exec_argv, timeout=cfg.timeout)
                     stdout = _as_text(proc.stdout)
                     stderr = _as_text(proc.stderr)
@@ -2451,6 +2668,17 @@ def run_live_task(
                 except (OSError, subprocess.SubprocessError) as exc:
                     error = f"hermes exec failed: {type(exc).__name__}: {exc}"
 
+        # Deterministic, zero-LLM-call workbook rendering from the saved
+        # state/workbook_spec.json (2026-12-22): runs after the worker session
+        # ends — including after context exhaustion mid-artifact-generation.
+        if session_attempted and generator_ready:
+            try:
+                book_note = try_deterministic_workbook(container, runner=runner)
+                if book_note and book_note != "workbook_generator_unavailable":
+                    evidence_notes.append(book_note)
+            except Exception:  # non-gating post-processing
+                evidence_notes.append("workbook_generator_error")
+
         # Always try to collect whatever is in the sandbox (even after timeout/partial run).
         try:
             cp_proc = runner(copy_workspace_argv(container, task_dir), timeout=COPY_TIMEOUT)
@@ -2463,7 +2691,9 @@ def run_live_task(
             error = (error + "; " if error else "") + f"docker cp failed: {type(exc).__name__}"
 
         prune_workspace_caches(task_dir)
-        _, evidence_notes = collect_container_evidence(container, task, task_dir, runner=runner)
+        _, collected_notes = collect_container_evidence(container, task, task_dir, runner=runner)
+        if collected_notes:
+            evidence_notes.extend(collected_notes)
         files = scan_collected_files(task_dir)
         files.sort(key=lambda e: e["path"])
         ok, checks = validate_task(task, task_dir, parsed=parsed, seed_dir=cfg.seed_dir)

@@ -830,6 +830,18 @@ async def _handle_command(
         checkpoint = getattr(snapshot, "checkpoint", None)
         if checkpoint:
             lines.append("চেকপয়েন্ট: সংরক্ষিত")
+        stages_done = tuple(getattr(snapshot, "stages_done", ()) or ())
+        stages_pending = tuple(getattr(snapshot, "stages_pending", ()) or ())
+        if stages_done or stages_pending:
+            stage_parts: list[str] = []
+            if stages_done:
+                stage_parts.append("সম্পন্ন: " + ", ".join(stages_done[:8]))
+            if stages_pending:
+                stage_parts.append("বাকি: " + ", ".join(stages_pending[:8]))
+            lines.append("ধাপসমূহ: " + " | ".join(stage_parts))
+        sources_count = int(getattr(snapshot, "sources_count", 0) or 0)
+        if sources_count:
+            lines.append(f"সংগৃহীত সূত্র: {sources_count}")
         return "\n".join(lines)
     if command == "taskpause":
         if not args:
