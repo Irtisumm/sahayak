@@ -1,0 +1,10 @@
+TypeScript compilation completed successfully
+total 40
+drwxr-xr-x 2 hermes hermes 4096 Dec 22 01:30 .
+drwxr-xr-x 8 hermes hermes 4096 Dec 22 01:35 ..
+-rw-r--r-- 1 hermes hermes   11 Dec 22 01:36 server.d.ts
+-rw-r--r-- 1 hermes hermes 4338 Dec 22 01:36 server.js
+-rw-r--r-- 1 hermes hermes 1655 Dec 22 01:36 service.d.ts
+-rw-r--r-- 1 hermes hermes 5272 Dec 22 01:36 service.js
+-rw-r--r-- 1 hermes hermes  410 Dec 22 01:36 storage.d.ts
+-rw-r--r-- 1 hermes hermes 1125 Dec 22 01:36 storage.js

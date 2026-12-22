@@ -1,0 +1,281 @@
+{
+  "schema": "sahayak.acceptance.task.v1",
+  "run_id": "20261222-013927-0794",
+  "mode": "live",
+  "status": "completed",
+  "task": {
+    "number": 0,
+    "key": "task-marginfix-7dc360c95fe3",
+    "title": "Custom task: task-marginfix-7dc360c95fe3",
+    "prompt": "আগের রিপোর্ট কাজটি প্রায় শেষ — শুধু একটি ছোট সংশোধন দরকার।\n\n/workspace-এ সিড করা আছে: bengali_summary.py (fpdf2 স্ক্রিপ্ট), generate_pdf.py, university_data.json, report.pdf (সর্বশেষ সংশোধিত), bengali_summary.pdf, corrections.pdf এবং অন্য ফাইলগুলো।\n\nসমস্যা: report.pdf-এর প্রথম পাতার বাংলা সারসংক্ষেপের কয়েকটি লাইন ডান মার্জিন ছাড়িয়ে কেটে গেছে, কারণ স্ক্রিপ্টে `pdf.cell(...)` ব্যবহার করা হয়েছে (cell কখনো wrap করে না)।\n\nপ্রথমে /opt/data/skills/bengali-pdf-report/SKILL.md (প্রচারিত skill) পড়ে নাও এবং তার নির্দেশনা অনুযায়ী কাজ করো।\nতারপর সংক্ষেপে (~৮-১০টি টুল কলে):\n১) bengali_summary.py ঠিক করো যেন প্রতিটি অনুচ্ছেদ `pdf.multi_cell(0, 8, text=...)` দিয়ে লেখা হয় (NotoSansBengali ফন্ট ও set_text_shaping(True) আগের মতোই থাকবে) — সব লাইন মার্জিনের ভেতরে থাকবে, কিছুই কাটা পড়বে না।\n২) `python3 bengali_summary.py` চালিয়ে bengali_summary.pdf নতুন করে বানাও।\n৩) `python3 generate_pdf.py` চালিয়ে ইংরেজি report.pdf নতুন করে বানাও।\n৪) pypdf দিয়ে report.pdf পুনর্গঠন করো: প্রথমে নতুন bengali_summary.pdf-এর পাতা, তারপর ইংরেজি রিপোর্টের সব পাতা, শেষে corrections.pdf-এর পাতা (PdfWriter; শেষে টেম্প ফাইল বদলে report.pdf করো)।\n৫) যাচাই করো: report.pdf খোলে, পাতার সংখ্যা ১৬ বা তার বেশি, প্রথম পাতার লেখা মার্জিনের ভেতরে (ডান দিকে কাটা নেই), PDF-এ NotoSansBengali এমবেড আছে। বড় আউটপুট ছাপিও না।\n\nশেষ উত্তরে সংক্ষেপে বলো কী ঠিক করলে ও যাচাই ফলাফল।\n\n\nRuntime rules for this task: work only inside /workspace. Never write to /tmp or any other path outside /workspace. For research, use the available web-search or research tools first; do not substitute ad-hoc scraping for a search tool unless no search tool is available. Never save an empty, blocked, or unrelated page as a source. Write the final report or deliverable under /workspace and include full https:// source URLs for every factual source you rely on.\nEgress fallback protocol (general, applies to every research task): if a page fails to load in the browser (chrome-error, blank, or timeout), do NOT conclude the site blocks you. Retry the same URL with a plain Python HTTP fetch (python3 urllib/urllib.request) — Python's HTTP stack usually succeeds where the browser engine cannot. Parse the fetched HTML for the facts you need. If python itself fails to resolve the hostname ('Name or service not known'), sleep a few seconds and retry once before giving up on that host, and look for the same facts on a different official host instead of declaring the topic blocked. Only after BOTH the browser and a python fetch fail may you record a source as inaccessible, and quote the actual HTTP status/error you received. Never present from-memory knowledge as verified; label every unverified item explicitly and say which sources could not be fetched.\nDeliverable rule (applies even when research is partly blocked): you MUST still write the requested deliverable files under /workspace before finishing. A clearly-labeled partial deliverable — verified rows with sources, unverified rows explicitly marked '[unverified]', plus a section listing every URL you attempted and the exact error each returned — is a success. Ending the task without the requested files is a failure. Prepare the PDF/Excel/report tooling early (python with the preinstalled libraries) and fill it with whatever you have verified, rather than abandoning the deliverables when live sources are blocked.\nTime budget rule: finish collecting data by roughly HALF of your available runtime, then stop collecting and write the deliverables with what you have. Do not let fetching consume the entire session - a complete deliverable built from partial verified data beats an exhausted session with no files.\nLarge-write rule: never emit one enormous tool call. Create each deliverable with a short first write (a header or the generator script), then extend it with follow-up appends of a few thousand characters each. A single very large write can be cut off mid-action and the whole deliverable is lost; several small writes always land.\nContext budget rule: the conversation has a hard size limit, and every tool result counts against it - pages fetched one at a time through browser or shell tools exhaust the session before the deliverables exist. For multi-page research, write ONE python batch script that fetches every candidate URL, strips the HTML down to text, extracts only the fields you need (program, deadlines, tuition, language requirement, ...), and writes a compact JSON file (at most a few hundred characters per source). Run that script once and continue the task from the JSON only. browser_exec is the most context-expensive tool: use it only for pages that genuinely need JavaScript rendering, and even then save the page to a file and print only the extracted lines. Never let a terminal command dump a whole HTML page - redirect large output to a file and print just the counts and lines you need.\nPDF font rule: a Bengali-capable font may or may not be installed in this image. Check first: `fc-list | grep -i bengali` and look for /usr/local/share/fonts/sahayak-bengali/NotoSansBengali-Regular.ttf (plus -Bold.ttf). For Bengali text in a PDF use fpdf2 with HarfBuzz shaping (uharfbuzz is installed): pdf.add_font('NotoSansBengali', '', path); pdf.set_font('NotoSansBengali', size=...); pdf.set_text_shaping(True) - this shapes matras and conjuncts correctly. Do NOT render Bengali with ReportLab's TTFont (no complex-script shaping: vowel signs and conjuncts appear in the wrong order); ReportLab is fine for English-only PDFs. If no Bengali font is installed, write the PDF entirely in English (tables, headers, sources) and put any Bengali summary in the accompanying Markdown file instead. Never ship a PDF whose text renders as ■ characters.\nConcrete time budget for THIS session: about 3000 seconds of wall-clock in total. Plan backwards from it: finish data collection by roughly 40% of that time, and reserve the remaining 60% for writing, running and verifying the deliverable files. When in doubt, stop researching and start writing.",
+    "toolsets": "file,terminal,skills,browser"
+  },
+  "image": "hermes-worker:zk4417-browser",
+  "container": "acc-20261222-013927-0794-t0",
+  "model": "sahayak-qwen37-flash",
+  "bridge_url": "http://host.docker.internal:8791/v1",
+  "worker_network": "bridge",
+  "research_proxy": "http://sahayak-research-proxy.railway.internal:3128",
+  "persistent_skills_dir": "/workspace/skills",
+  "started_at": "2026-12-22T01:39:27Z",
+  "finished_at": "2026-12-22T01:43:56Z",
+  "duration_seconds": 269.272,
+  "error": null,
+  "validation": {
+    "ok": true,
+    "checks": [
+      {
+        "name": "custom:artifacts",
+        "ok": true,
+        "detail": "9/9 non-empty artifact(s)"
+      },
+      {
+        "name": "custom:requested_pdf",
+        "ok": true,
+        "detail": "PDF deliverable required"
+      },
+      {
+        "name": "custom:bengali_summary.pdf:pdf:header",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "custom:bengali_summary.pdf:pdf:eof",
+        "ok": true,
+        "detail": "trailer present"
+      },
+      {
+        "name": "custom:bengali_summary.pdf:pdf:page",
+        "ok": true,
+        "detail": "page object"
+      },
+      {
+        "name": "custom:corrections.pdf:pdf:header",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "custom:corrections.pdf:pdf:eof",
+        "ok": true,
+        "detail": "trailer present"
+      },
+      {
+        "name": "custom:corrections.pdf:pdf:page",
+        "ok": true,
+        "detail": "page object"
+      },
+      {
+        "name": "custom:report.pdf:pdf:header",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "custom:report.pdf:pdf:eof",
+        "ok": true,
+        "detail": "trailer present"
+      },
+      {
+        "name": "custom:report.pdf:pdf:page",
+        "ok": true,
+        "detail": "page object"
+      },
+      {
+        "name": "custom:university_comparison.xlsx:xlsx",
+        "ok": true,
+        "detail": "OOXML parts ok"
+      },
+      {
+        "name": "validation:all",
+        "ok": true,
+        "detail": ""
+      }
+    ]
+  },
+  "hermes": {
+    "exit_code": 0,
+    "requests_upper": 28,
+    "tokens": {
+      "input": 585497,
+      "output": 9917,
+      "total": 595414,
+      "cache_read": 0,
+      "cache_write": 0
+    },
+    "tool_names": [
+      "skill_view",
+      "read_file",
+      "read_file",
+      "patch",
+      "terminal",
+      "patch",
+      "patch",
+      "patch",
+      "read_file",
+      "patch",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "write_file",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal"
+    ],
+    "tool_errors": [
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal"
+    ],
+    "frames": 56,
+    "final_text": "**যা ঠিক করলাম:**\n\n1. `bengali_summary.py`-এ `pdf.cell(0, 8, ...)` → `pdf.multi_cell(w=0, h=8, text=...)` পরিবর্তন করা হয়েছে। অতিরিকক মান্যুয়াল y-ট্র্যাকিং সরািয়ে দিয়েছি — fpdf2-এর `multi_cell` স্বয়ংক্রিয়ভাবে পৃষ্ঠা ভাঙে ও লাইন ওভারফ্লো করে না। মার্জিন left/right ২০mm বাড়ানো হয়েছে যাতে আরও কম্প্যাক্ট টেক্সটও ফিট করে।\n\n2. `python3 bengali_summary.py` চালিয়ে নতুন `bengali_summary.pdf` তৈরি (১ পাতা)।\n\n3. `python3 generate_pdf.py` চালিয়ে ইংরেজি `report.pdf` পুনর্নির্মাণ (১৪ পাতা)।\n\n4. pypdf দিয়ে তিনটি PDF merge: bengali_summary (পৃঃ ১) + report (পৃঃ ২–১৫) + corrections (পৃঃ ১৬) → নতুন `report.pdf`। টেম্প ফাইল মুছে ফেলা হয়েছে।\n\n**যাচাই ফলাফল:**\n\n| চেক | ফলাফল |\n|-----|--------|\n| পাতার সংখ্যা | **১৬** (≥ ১৬ ✓) |\n| NotoSansBengali এমবেড | **অন্তর্ভুক্ত আছে** ✓ |\n| ■ বক্স গ্লিফ | **০টি** (কেটে যাওয়া নেই) ✓ |\n| Bengali text present | প্রথম পাতায় সম্পূর্ণ বাংলা সারসংক্ষেপ দেখা যায় ✓ |"
+  },
+  "spend": {
+    "ledger": "/workspace/ledger.json",
+    "before": {
+      "path": "/workspace/ledger.json",
+      "available": false,
+      "used_requests": 0,
+      "used_input": 0,
+      "used_output": 0,
+      "used_cost": 0.0,
+      "exhausted": false,
+      "error": "FileNotFoundError"
+    },
+    "after": {
+      "path": "/workspace/ledger.json",
+      "available": false,
+      "used_requests": 0,
+      "used_input": 0,
+      "used_output": 0,
+      "used_cost": 0.0,
+      "exhausted": false,
+      "error": "FileNotFoundError"
+    },
+    "delta": {
+      "available": false,
+      "delta_requests": null,
+      "delta_input": null,
+      "delta_output": null,
+      "delta_cost": null
+    },
+    "available": false,
+    "delta_requests": null,
+    "delta_input": null,
+    "delta_output": null,
+    "delta_cost": null
+  },
+  "files": [
+    {
+      "path": "application_roadmap.md",
+      "size": 20866,
+      "sha256": "2fdd2ea3bbd6dee8cb6573b65858a277fdcb4ab21bdff965884c2e5d91e6c1f3"
+    },
+    {
+      "path": "bengali_summary.pdf",
+      "size": 19366,
+      "sha256": "b4b7f32e8b8c32fad5eca9439715f71c7c67985d95731db3be951dd7477bd4c3"
+    },
+    {
+      "path": "bengali_summary.py",
+      "size": 4113,
+      "sha256": "4b4953d7b1ec1f3c65553f1f04bd006f884bbb22b04eaecdd56da3e88cda957b"
+    },
+    {
+      "path": "corrections.pdf",
+      "size": 1555,
+      "sha256": "5c337b59c7b3618e7c53386921078188f88ef725005387585b97cb53ceded067"
+    },
+    {
+      "path": "generate_excel.py",
+      "size": 5198,
+      "sha256": "488141b23f848744307393f235d22062706add4a219ad3dd172d74b725dff6d7"
+    },
+    {
+      "path": "generate_pdf.py",
+      "size": 16933,
+      "sha256": "4712c12a90d7e41e53476786e5d98f9033e7c80f975f64ae47010a81f3b0255d"
+    },
+    {
+      "path": "report.pdf",
+      "size": 39803,
+      "sha256": "794916243af630a9a80b0a5ac87636baaef3086e8ad5b29b5037924a4a6d9f13"
+    },
+    {
+      "path": "university_comparison.xlsx",
+      "size": 10032,
+      "sha256": "be79aedb5007eeca28bda09e853a647badb75001817ee2fe1f60cb7e15f5051e"
+    },
+    {
+      "path": "university_data.json",
+      "size": 10015,
+      "sha256": "20db9195367f91c17f80bc82cb79e531aca920695f6d317dd58d4593ed9676e1"
+    }
+  ],
+  "files_count": 9,
+  "files_bytes": 127881,
+  "evidence_notes": [],
+  "session": {
+    "dir": "_sessions/task-marginfix-7dc360c95fe3"
+  },
+  "ok": true,
+  "summary": "**যা ঠিক করলাম:**\n\n1. `bengali_summary.py`-এ `pdf.cell(0, 8, ...)` → `pdf.multi_cell(w=0, h=8, text=...)` পরিবর্তন করা হয়েছে। অতিরিকক মান্যুয়াল y-ট্র্যাকিং সরািয়ে দিয়েছি — fpdf2-এর `multi_cell` স্বয়ংক্রিয়ভাবে পৃষ্ঠা ভাঙে ও লাইন ওভারফ্লো করে না। মার্জিন left/right ২০mm বাড়ানো হয়েছে যাতে আরও কম্প্যাক্ট টেক্সটও ফিট করে।\n\n2. `python3 bengali_summary.py` চালিয়ে নতুন `bengali_summary.pdf` তৈরি (১ পাতা)।\n\n3. `python3 generate_pdf.py` চালিয়ে ইংরেজি `report.pdf` পুনর্নির্মাণ (১৪ পাতা)।\n\n4. pypdf দিয়ে তিনটি PDF merge: bengali_summary (পৃঃ ১) + report (পৃঃ ২–১৫) + corrections (পৃঃ ১৬) → নতুন `report.pdf`। টেম্প ফাইল মুছে ফেলা হয়েছে।\n\n**যাচাই ফলাফল:**\n\n| চেক | ফলাফল |\n|-----|--------|\n| পাতার সংখ্যা | **১৬** (≥ ১৬ ✓) |\n| NotoSansBengali এমবেড | **অন্তর্ভুক্ত আছে** ✓ |\n| ■ বক্স গ্লিফ | **০টি** (কেটে যাওয়া নেই) ✓ |\n| Bengali text present | প্রথম পাতায় সম্পূর্ণ বাংলা সারসংক্ষেপ দেখা যায় ✓ |",
+  "artifacts": [
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/application_roadmap.md",
+      "size": 20866,
+      "sha256": "2fdd2ea3bbd6dee8cb6573b65858a277fdcb4ab21bdff965884c2e5d91e6c1f3"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/bengali_summary.pdf",
+      "size": 19366,
+      "sha256": "b4b7f32e8b8c32fad5eca9439715f71c7c67985d95731db3be951dd7477bd4c3"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/bengali_summary.py",
+      "size": 4113,
+      "sha256": "4b4953d7b1ec1f3c65553f1f04bd006f884bbb22b04eaecdd56da3e88cda957b"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/corrections.pdf",
+      "size": 1555,
+      "sha256": "5c337b59c7b3618e7c53386921078188f88ef725005387585b97cb53ceded067"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/generate_excel.py",
+      "size": 5198,
+      "sha256": "488141b23f848744307393f235d22062706add4a219ad3dd172d74b725dff6d7"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/generate_pdf.py",
+      "size": 16933,
+      "sha256": "4712c12a90d7e41e53476786e5d98f9033e7c80f975f64ae47010a81f3b0255d"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/report.pdf",
+      "size": 39803,
+      "sha256": "794916243af630a9a80b0a5ac87636baaef3086e8ad5b29b5037924a4a6d9f13"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/university_comparison.xlsx",
+      "size": 10032,
+      "sha256": "be79aedb5007eeca28bda09e853a647badb75001817ee2fe1f60cb7e15f5051e"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-marginfix-7dc360c95fe3/university_data.json",
+      "size": 10015,
+      "sha256": "20db9195367f91c17f80bc82cb79e531aca920695f6d317dd58d4593ed9676e1"
+    }
+  ]
+}

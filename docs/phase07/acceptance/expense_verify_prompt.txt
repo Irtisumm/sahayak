@@ -1,0 +1,12 @@
+/workspace-এ Expense Management App v2-এর চূড়ান্ত ফাইলগুলো সিড করা আছে। কিছু পরিবর্তন করার বা নতুন কিছু চালানোর দরকার নেই — শুধু যাচাই করে প্রতিবেদন দাও।
+
+নিচের ফাইলগুলো /workspace/expense-manager-v2/ ও /workspace-এ আছে কি না এবং খালি নয় কি না পরীক্ষা করো (ছোট কমান্ডে, ~৪-৬টি টুল কলে; বড় ফাইল print করো না):
+- expense-manager-v2/build_output.txt
+- expense-manager-v2/test_output.txt
+- expense-manager-v2/server_check.txt
+- expense-manager-v2/preview.png
+- expense-manager-v2/CHANGELOG.md (নতুন সংস্করণের সেকশন আছে কি?)
+- expense-manager-v2/PREVIEW.md (নতুন এন্ডপয়েন্ট ও চালানোর নিয়ম আছে কি?)
+- expense-manager-v2.zip (zip খোলে কি, ভেতরে src/ ও public/ আছে কি?)
+
+তারপর শেষ উত্তরে সংক্ষেপে বলো: কোন কোন ফাইল যাচাই হয়েছে, টেস্টের ফলাফল (test_output থেকে), এবং সব ঠিক আছে কি না। কোনো ফাইল মুছবে না বা বদলাবে না।

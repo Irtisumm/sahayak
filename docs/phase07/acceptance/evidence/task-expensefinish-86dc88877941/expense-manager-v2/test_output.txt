@@ -1,0 +1,92 @@
+
+> expense-manager-v2@2.0.0 test
+> npx tsx --test test/*.test.ts
+
+TAP version 13
+# Subtest: Expense Manager v2 — Service Tests
+    # Subtest: Add expense — returns correct fields
+    ok 1 - Add expense — returns correct fields
+      ---
+      duration_ms: 5.470414
+      ...
+    # Subtest: Total calculation — sums all amounts correctly
+    ok 2 - Total calculation — sums all amounts correctly
+      ---
+      duration_ms: 2.395151
+      ...
+    # Subtest: Filter by category — returns only matching items
+    ok 3 - Filter by category — returns only matching items
+      ---
+      duration_ms: 2.446592
+      ...
+    # Subtest: Delete expense by ID — returns true when found
+    ok 4 - Delete expense by ID — returns true when found
+      ---
+      duration_ms: 3.535213
+      ...
+    # Subtest: List with date range filter
+    ok 5 - List with date range filter
+      ---
+      duration_ms: 8.084546
+      ...
+    # Subtest: Note with special characters survives round-trip
+    ok 6 - Note with special characters survives round-trip
+      ---
+      duration_ms: 2.731492
+      ...
+    # Subtest: CSV export — correct format with header and rows
+    ok 7 - CSV export — correct format with header and rows
+      ---
+      duration_ms: 2.725342
+      ...
+    # Subtest: Validate import — rejects non-array input
+    ok 8 - Validate import — rejects non-array input
+      ---
+      duration_ms: 0.53271
+      ...
+    # Subtest: Validate import — rejects array with bad amount
+    ok 9 - Validate import — rejects array with bad amount
+      ---
+      duration_ms: 0.29643
+      ...
+    # Subtest: Validate import — accepts valid expense data
+    ok 10 - Validate import — accepts valid expense data
+      ---
+      duration_ms: 0.30216
+      ...
+    # Subtest: Import expenses — replaces existing data with validation
+    ok 11 - Import expenses — replaces existing data with validation
+      ---
+      duration_ms: 1.379921
+      ...
+    # Subtest: Monthly summary — groups by YYYY-MM
+    ok 12 - Monthly summary — groups by YYYY-MM
+      ---
+      duration_ms: 14.414682
+      ...
+    # Subtest: Monthly summary — sorted descending
+    ok 13 - Monthly summary — sorted descending
+      ---
+      duration_ms: 9.685107
+      ...
+    # Subtest: Category breakdown — correct totals
+    ok 14 - Category breakdown — correct totals
+      ---
+      duration_ms: 4.467903
+      ...
+    1..14
+ok 1 - Expense Manager v2 — Service Tests
+  ---
+  duration_ms: 61.935568
+  type: 'suite'
+  ...
+1..1
+# tests 14
+# suites 1
+# pass 14
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 767.93535
+EXIT: 0

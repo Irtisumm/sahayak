@@ -1,0 +1,38 @@
+# Expense Manager v2 — Server Check Results
+
+## ১) POST /api/expenses
+স্ট্যাটাস: 201 | রেসপন্স: {"id":"1797904140792-t5dm2rxbt","category":"Food","amount":120,"date":"2026-12-22","note":"test","createdAt":"2026-12-22T01:49:00.792Z"}
+
+## ২) GET /api/expenses
+স্ট্যাটাস: 200 | এন্ট্রি সংখ্যা: 4
+ডেটা: [{"id":"1797904097435-ltqldvi1x","category":"Food","amount":120,"date":"2026-12-22","note":"test","createdAt":"2026-12-22T01:48:17.435Z"},{"id":"1797904108309-76trdtko8","category":"Food","amount":120,"date":"2026-12-22","note":"test","createdAt":"2026-12-22T01:48:28.309Z"},{"id":"1797904117416-5j1n28zpa","category":"Food","amount":120,"date":"2026-12-22","note":"test","createdAt":"2026-12-22T01:48:37.416Z"},{"id":"1797904140792-t5dm2rxbt","category":"Food","amount":120,"date":"2026-12-22","note
+
+## ৩) GET /api/summary/monthly
+স্ট্যাটাস: 200 | [{"month":"2026-12","total":480,"byCategory":{"Food":480}}]
+
+## ৪) GET /api/export
+স্ট্যাটাস: 200 | আকার: 718 chars
+প্রিভিউ: [
+  {
+    "id": "1797904097435-ltqldvi1x",
+    "category": "Food",
+    "amount": 120,
+    "date": "2026-12-22",
+    "note": "test",
+    "createdAt": "2026-12-22T01:48:17.435Z"
+  },
+  {
+    "id": "1797904108309-76trdtko8",
+    "category": "Food",
+    "amount": 120,
+    "date": "2026-12-22",
+    "note": "test",
+    "createdAt": "2026-12-22T01:48:28.309Z"
+  },
+  {
+    "id": "1797904117416-5j1n28zpa",
+
+## ৫) POST /api/import (export JSON দিয়ে)
+স্ট্যাটাস: 200 | রেসপন্স: {"message":"4 এন্ট্রি ইম্পোর্ট করা হয়েছে","count":4}
+
+✅ সকল এন্ডপয়েন্ট কাজ করছে।

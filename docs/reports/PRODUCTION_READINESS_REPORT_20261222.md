@@ -85,9 +85,13 @@ Main Agent.
     repo 2,077,494 B < 2,097,152 B sync bound);
   - candidate capture ran automatically on completed tasks (four candidates
     listed).
-  - reuse: the Bengali-margin follow-up task instructs the worker to read
-    `/opt/data/skills/bengali-pdf-report/SKILL.md` and fix the clipped page
-    accordingly.
+  - reuse (verified): `task-marginfix-7dc360c95fe3` started with `skill_view`,
+    read `bengali-pdf-report`, replaced `cell()` with `multi_cell(0, 8, ...)`,
+    rebuilt `bengali_summary.pdf`, regenerated the report and re-merged with
+    pypdf. Result: exit 0, 269 s, 28 requests, all validation checks True,
+    `report.pdf` 39,803 B / 16 pages, NotoSansBengali embedded, page 1 rendered
+    via pypdfium2 shows all lines inside the margins (evidence:
+    `docs/phase07/acceptance/evidence/task-marginfix-7dc360c95fe3/`).
 - **Automatic continuation + context recovery**: during the corrected-report
   work, `task-fixreport-53d8a6e5ca2c` (context-exhausted partial) scheduled
   `task-ec487ee0886e34aa` automatically; the continuation ran in the same
@@ -118,15 +122,33 @@ Main Agent.
     were clipped at the right margin; fixed by a follow-up task using the
     promoted skill.
   - evidence: `docs/phase07/acceptance/evidence/task-finalize-c5e1c55ecae4/`.
-- **Expense Management App in-place follow-up**:
-  - run 1 (`task-expense-87d7a2b83f89`, 827 s) updated
+- **Expense Management App in-place follow-up (delivered, evidence committed)**:
+  - run 1 (`task-expense-87d7a2b83f89`, 827 s, exit 143) changed
     `src/service.ts`, `src/server.ts`, `public/index.html`, `public/app.js`,
     `test/expenses.test.ts` (monthly summary, export/import API, UI panel,
-    tests) but could not finish build/test/preview because npm failed through
-    the research proxy (see §1); the process was terminated (exit 143) before
-    the shared outputs (CHANGELOG, PREVIEW, zip, preview.png) were updated.
-  - fix deployed (`NO_PROXY` registries) and a finalize run seeded from those
-    sources executed (result recorded in the final report).
+    tests) but could not finish because Debian npm failed through the research
+    proxy (`Invalid response body … aborted`);
+  - fix: `registry.npmjs.org` / `registry.npmmirror.com` in `NO_PROXY`
+    (verified `npm install` works with the registry bypassing the proxy);
+  - run 2 (`task-expensefin-bdacc03750aa`, 326 s, exit 143 at the end):
+    `npx tsc --noEmit` clean (`build_output.txt`), **14/14 tests pass**
+    (`test_output.txt`), `dist/` rebuilt;
+  - run 3 (`task-expensefinish-86dc88877941`, 203 s, exit 143 after the last
+    command): `server_check.txt` (POST /api/expenses, GET /api/expenses,
+    /api/summary/monthly, /api/export, POST /api/import → 200 / "সকল এন্ডপয়েন্ট
+    কাজ করছে"), `preview.png` (70,217 B, headless Chromium screenshot shows
+    the Bengali UI with monthly summary panel), `expense-manager-v2.zip`
+    (99,424 B, 25 files, no node_modules), CHANGELOG.md and PREVIEW.md updated;
+  - evidence: `docs/phase07/acceptance/evidence/task-expensefinish-86dc88877941/`
+    (incl. `preview.png`) and `task-finalize-c5e1c55ecae4/`.
+  - caveat: all three runs ended with Hermes exit 143 (SIGTERM) during
+    terminal-heavy steps; deliverables landed each time, but the task records
+    close as failed/partial. A verify-only rerun failed preflight
+    (`AgentTaskError` ~9 s, sandbox created then destroyed; seed archive env
+    size suspected). Root cause of the 143 exits is not yet proven: the
+    strongest lead is a terminal tool command killing its own process group
+    (e.g. `pkill -f` matching the `sh -c` parent, or a command timeout
+    `killpg` reaching Hermes).
 - **Evidence and prompts** committed under `docs/phase07/acceptance/`.
 
 ## 4. Independent QA and final integration
@@ -153,10 +175,10 @@ Main Agent.
   /start) were answered normally. This misroute/worker-failure is recorded as an
   open limitation for daily usage.
 - **Budget**: untouched — 2,000 / 30,000,000 / 1,500,000 / USD 2.00 per
-  86,400 s. Live ledgers (2026-12-22 01:17 UTC, after the 24-hour rolling window
-  aged out older usage; `auth_id`s 2855c470 / 070f6918 unchanged):
-  bridge 79 requests, 2,800,293 input, 42,524 output, $0.0895; app 2 requests,
-  4,969 input, 1,199 output, $0.0003.
+  86,400 s. Live ledgers (2026-12-22 01:55 UTC; the 86,400 s rolling window
+  aged out the Dec 20 usage; `auth_id`s 2855c470 / 070f6918 unchanged, no
+  reset): bridge 149 requests, 4,479,886 input, 71,683 output, $0.1437; app
+  2 requests, 4,969 input, 1,199 output, $0.0003.
 - **Persistence/memory/learning/approvals/recovery**: unchanged from the
   2026-12-20 verification (persistence audit ok, startup_safe, FK 0); targeted
   regression: 291 passed across budget, agent-tasks, acceptance, continuation,
@@ -181,5 +203,21 @@ Main Agent.
    verified; Hermes does not enforce the pin at runtime).
 5. One Sandbox task at a time (CLI single-active-sandbox lock); the research
    proxy stays deployed and is now wired for bridge-profile workers.
-6. Expense app preview/zip verification depends on the finalize run outcome
-   recorded in the handover message.
+6. Hermes exit 143 (SIGTERM) on terminal-heavy coding tasks (three expense
+   runs) closes tasks as failed/partial even when every deliverable landed;
+   suspected self-kill via terminal command process groups (`pkill -f` /
+   timeout `killpg`); monitor in daily use, avoid `pkill -f` in task prompts.
+7. Deployed changes: `5bb3e853` (v12 + proxy layer code), `9f964a8e` (shaping
+   guard), `a4175c1f` (per-run Sandbox script shipping + seed-unchanged
+   check), `15b5d260` (npm NO_PROXY fix). Rollback: set
+   `SAHAYAK_SANDBOX_CHECKPOINT=sahaya-hermes-worker-v11` (and unset the proxy
+   var if needed); checkpoint v11 and image tag
+   `hermes-worker:zk4417-browser-v11-prev` are preserved.
+
+## 6. Daily-usage transition
+
+The development sprint closes here. Sahayak is live on `sahaya-prod` with
+checkpoint v12, the research proxy wired, the promoted `bengali-pdf-report`
+skill on the volume, and the corrected university report + updated Expense
+Manager v2 delivered. Further changes should be driven by real problems seen in
+daily use.
