@@ -94,12 +94,15 @@ def test_dockerfile_excludes_secrets_and_non_runtime_paths() -> None:
         assert "benchmarks/cloud" not in line, f"bench/secrets copied: {line}"
         assert "daily_budget" not in line, f"ledger copied: {line}"
         if "deploy/phase05-acceptance" in line:
-            # The Sandbox task runner ships this one validator script into the
+            # The Sandbox task runner ships these runtime scripts into the
             # ephemeral Sandbox so checkpoint copies never go stale; nothing
             # else from the acceptance directory may enter the runtime image.
-            assert line.endswith("deploy/phase05-acceptance/run_acceptance.py"), (
-                f"unexpected acceptance file copied: {line}"
-            )
+            assert line.split()[-1].endswith(
+                (
+                    "deploy/phase05-acceptance/run_acceptance.py",
+                    "deploy/phase05-acceptance/sahayak_workbook.py",
+                )
+            ), f"unexpected acceptance file copied: {line}"
         assert "tests/" not in line and "docs/" not in line, f"dev docs/tests copied: {line}"
         assert "var/" not in line, f"var copied: {line}"
         assert ".env" not in line, f"env file copied: {line}"

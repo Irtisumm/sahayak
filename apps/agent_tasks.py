@@ -143,13 +143,80 @@ def _context_exhausted(manifest: RunnerManifest) -> bool:
     return any(marker in lowered for marker in _CONTEXT_EXHAUSTED_MARKERS)
 
 
-def _deliverables_validated(manifest: RunnerManifest) -> bool:
-    """True when every recorded validation check except the rollup passed."""
+def _deliverables_validated(
+    manifest: RunnerManifest, *, ignore: frozenset[str] = frozenset()
+) -> bool:
+    """True when every recorded validation check except the rollup passed.
+
+    ``ignore`` lists check names that are expected to fail for this attempt
+    (an inherited, already-delivered deliverable on a resumed task — see
+    ``_inherited_seed_exemptions``).
+    """
 
     validation = getattr(manifest, "validation", None) or {}
     checks = validation.get("checks") or []
-    meaningful = [c for c in checks if c.get("name") != "validation:all"]
+    meaningful = [
+        c for c in checks if c.get("name") != "validation:all" and c.get("name") not in ignore
+    ]
     return bool(meaningful) and all(c.get("ok") is True for c in meaningful)
+
+
+_SEED_UPDATED_PREFIX = "custom:seed_updated:"
+
+
+def _inherited_seed_exemptions(
+    manifest: RunnerManifest,
+    inherited_artifacts: list[dict[str, Any]] | None,
+) -> frozenset[str]:
+    """``seed_updated`` failures caused only by reusing already-delivered files.
+
+    Incident 2026-12-22 (task-5fb700cedfd4dbd4): the automatic continuation
+    reused the parent attempt's verified workbook unchanged — exactly what the
+    resume contract asks — and the runner's ``custom:seed_updated:<file>``
+    check then marked the whole continuation failed even though every other
+    check (all requested deliverables, formats and formulas) passed. A failing
+    check is exempted only when the unchanged file is in this attempt's
+    inherited inventory (same name, size and sha256); a seeded deliverable
+    that was not inherited keeps failing.
+    """
+
+    if not inherited_artifacts:
+        return frozenset()
+    inherited: dict[str, set[tuple[str, int]]] = {}
+    for item in inherited_artifacts:
+        if not isinstance(item, dict):
+            continue
+        digest = str(item.get("sha256") or "")
+        name = Path(str(item.get("path") or "")).name
+        if not digest or not name:
+            continue
+        inherited.setdefault(name, set()).add((digest, int(item.get("size") or 0)))
+    produced: dict[str, set[tuple[str, int]]] = {}
+    for artifact in manifest.artifacts:
+        produced.setdefault(artifact.path.name, set()).add((artifact.sha256, artifact.size))
+    validation = getattr(manifest, "validation", None) or {}
+    exempted: set[str] = set()
+    for check in validation.get("checks") or []:
+        name = str(check.get("name") or "")
+        if check.get("ok") is True or not name.startswith(_SEED_UPDATED_PREFIX):
+            continue
+        basename = Path(name[len(_SEED_UPDATED_PREFIX) :]).name
+        expected = inherited.get(basename)
+        actual = produced.get(basename)
+        if expected and actual and (expected & actual):
+            exempted.add(name)
+    return frozenset(exempted)
+
+
+def _session_clean(manifest: RunnerManifest) -> bool:
+    """True when the worker session itself ended normally (exit 0, no error)."""
+
+    hermes = getattr(manifest, "hermes", None) or {}
+    return (
+        hermes.get("exit_code") == 0
+        and not hermes.get("error")
+        and not getattr(manifest, "error", None)
+    )
 
 
 # A clean worker run whose only output is clarifying questions is an
@@ -1642,24 +1709,48 @@ async def _run_agent_task_locked(
                 task_records.record_task_state(deps, slug, manifest_state),
             )
         if not manifest.ok:
-            # A session that produced every requested, structurally validated
-            # deliverable and only then hit the worker's context window is a
-            # completed task with an uncomfortable ending, not a failed one.
-            if _deliverables_validated(manifest) and _context_exhausted(manifest):
-                log.info(
-                    "agent_task.validated_despite_context_reset",
-                    task_slug=slug,
-                )
-                # Fall through to the normal success path with an explicit
-                # note; the deliverables themselves are validated.
-                note = (
-                    "সেশনের একেবারে শেষে কর্মীর কনটেক্সট সীমা পূর্ণ হয়েছে; "
-                    "চাহিদামতো প্রতিটি ফাইল তৈরি হয়ে যাচাই হয়েছে।"
-                )
+            # A session that produced every requested, validated deliverable
+            # is complete even when the session ended on its context window —
+            # or when a resumed continuation reused an inherited, already
+            # delivered deliverable unchanged (its seed_updated check is then
+            # expected to fail; incident 2026-12-22 task-5fb700cedfd4dbd4).
+            inherited_exemptions = _inherited_seed_exemptions(manifest, inherited_artifacts)
+            validated = _deliverables_validated(manifest, ignore=inherited_exemptions)
+            recoverable = _context_exhausted(manifest) or (
+                bool(inherited_exemptions) and _session_clean(manifest)
+            )
+            if validated and recoverable:
+                notes: list[str] = []
+                if inherited_exemptions:
+                    reused = sorted(
+                        name[len(_SEED_UPDATED_PREFIX) :] for name in inherited_exemptions
+                    )
+                    log.info(
+                        "agent_task.validated_with_inherited_deliverables",
+                        task_slug=slug,
+                        reused=len(reused),
+                    )
+                    notes.append(
+                        "আগের দফায় তৈরি ও পাঠানো ফাইল অপরিবর্তিত রাখা হয়েছে ("
+                        + ", ".join(reused)
+                        + "); বাকি চাহিদামতো ফাইলগুলো এই দফায় তৈরি ও যাচাই হয়েছে।"
+                    )
+                if _context_exhausted(manifest):
+                    log.info(
+                        "agent_task.validated_despite_context_reset",
+                        task_slug=slug,
+                    )
+                    notes.append(
+                        "সেশনের একেবারে শেষে কর্মীর কনটেক্সট সীমা পূর্ণ হয়েছে; "
+                        "চাহিদামতো প্রতিটি ফাইল তৈরি হয়ে যাচাই হয়েছে।"
+                    )
+                # Fall through to the normal success path with explicit notes;
+                # the cumulative deliverables themselves are validated.
+                note_text = "\n".join(f"({note})" for note in notes)
                 manifest = manifest.model_copy(
                     update={
                         "ok": True,
-                        "summary": f"{manifest.summary.strip()}\n\n({note})".strip(),
+                        "summary": f"{manifest.summary.strip()}\n\n{note_text}".strip(),
                     }
                 )
             else:
