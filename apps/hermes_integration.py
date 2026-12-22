@@ -73,6 +73,9 @@ ROUTE_HERMES_TASK = "hermes_task"
 _TASK_TOOL_NAME = "request_hermes_task"
 _CHAT_TOOL_NAME = "route_chat"
 _ROUTE_MAX_TOKENS = 128
+# A clarify decision carries 3-4 full questions with options, so it needs more
+# room than the bare route choice but stays a cheap bounded call.
+_CLARIFY_MAX_TOKENS = 900
 _TASK_TOOL_SCHEMA = {
     "type": "function",
     "function": {
@@ -410,6 +413,61 @@ class HermesIntegration:
         except Exception:
             log.warning("hermes.route_classify_failed", error="classification_error")
             return ROUTE_CHAT
+
+    async def clarify_questions(self, text: str, context: str = "") -> tuple[str, ...]:
+        """Decide whether the owner must be asked questions before task execution.
+
+        One bounded required-choice call through the same bridge, using
+        ``apps.task_clarify`` (pure schema/prompt/parsing). Honours an
+        explicit ask-first instruction and detects genuinely missing
+        essential parameters while skipping what the owner context already
+        answers. Fail-open: any error returns ``()`` so execution proceeds as
+        before — the post-run awaiting-input net still catches a worker that
+        asks questions instead of producing deliverables.
+        """
+        try:
+            from apps import task_clarify
+
+            url = f"{self._bridge.url.rstrip('/')}/chat/completions"
+            body = {
+                "model": self._bridge.model,
+                "messages": [
+                    {"role": "system", "content": task_clarify.clarify_system_prompt(context)},
+                    {"role": "user", "content": text},
+                ],
+                "max_tokens": _CLARIFY_MAX_TOKENS,
+                "tools": task_clarify.clarify_tools(),
+                "tool_choice": "required",
+            }
+            response = await self._post(
+                url,
+                json=body,
+                headers={"Authorization": f"Bearer {self._bridge.token}"},
+            )
+            if response.status_code != 200:
+                log.info(
+                    "hermes.clarify_decision",
+                    ask=False,
+                    questions=0,
+                    context_present=bool(context.strip()),
+                    http_status=response.status_code,
+                )
+                return ()
+            decision = task_clarify.parse_clarify_decision(response.json())
+            log.info(
+                "hermes.clarify_decision",
+                ask=decision.ask,
+                questions=len(decision.questions),
+                context_present=bool(context.strip()),
+            )
+            return decision.questions
+        except Exception:
+            log.warning("hermes.clarify_failed", error="clarification_error")
+            return ()
+
+    async def routing_context_text(self, text: str) -> str:
+        """Public bounded owner-scoped context (memory + recent conversation)."""
+        return await self._routing_context_text(text)
 
     # ── memory + prompt ────────────────────────────────────────────────────
     async def _owner_user_id(self) -> uuid.UUID | None:

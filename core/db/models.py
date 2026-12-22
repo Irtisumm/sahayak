@@ -161,7 +161,7 @@ class Task(Base):
     __table_args__ = (
         CheckConstraint(
             "status IN ('queued', 'planning', 'running', 'waiting_approval', "
-            "'verifying', 'succeeded', 'failed', 'cancelled')",
+            "'verifying', 'succeeded', 'failed', 'cancelled', 'awaiting_input')",
             name="ck_tasks_status",
         ),
     )

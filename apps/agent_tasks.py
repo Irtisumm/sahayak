@@ -26,7 +26,14 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 
-from apps import skill_capture, task_control, task_records, task_recovery, website_publishing
+from apps import (
+    clarifications,
+    skill_capture,
+    task_control,
+    task_records,
+    task_recovery,
+    website_publishing,
+)
 from apps.cloud_artifacts import config_from_settings, persist_task_artifacts
 from core.cloud.errors import CloudArtifactError, safe_log_fields
 from core.db.models import Outbox
@@ -145,6 +152,75 @@ def _deliverables_validated(manifest: RunnerManifest) -> bool:
     return bool(meaningful) and all(c.get("ok") is True for c in meaningful)
 
 
+# A clean worker run whose only output is clarifying questions is an
+# awaiting-input outcome, not a failure. Production evidence
+# (task-a3fd7b5158a900bd, 2026-12-22): the worker honoured the owner's
+# ask-first instruction, asked its questions, exited 0 with zero artifacts —
+# and the artifact-validation contract then failed the whole task and the
+# questions were discarded.
+_AWAITING_INPUT_MIN_QUESTION_MARKS = 2
+_AWAITING_INPUT_MAX_QUESTIONS = 6
+_WORKER_MD_NOISE = re.compile(r"^[\s*_>#•\-–*]+")
+_WORKER_NUMBERED_LINE = re.compile(r"^[১-৯0-9]\s*[\.\)\:]")
+
+
+def _extract_worker_questions(text: str) -> tuple[str, ...]:
+    """Markdown-tolerant extraction of the worker's numbered questions.
+
+    Worker output numbers questions like ``**১.**`` with sub-bullets under
+    each group; every segment that actually asks something becomes one
+    pending-clarification question.
+    """
+
+    segments: list[str] = []
+    current: list[str] = []
+    for raw_line in text.splitlines():
+        line = _WORKER_MD_NOISE.sub("", raw_line.strip())
+        if not line:
+            continue
+        if current and _WORKER_NUMBERED_LINE.match(line):
+            segments.append(" ".join(current))
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        segments.append(" ".join(current))
+    questions = tuple(
+        segment.strip()[:400]
+        for segment in segments
+        if ("?" in segment or "？" in segment or "নাকি" in segment)
+    )
+    if questions:
+        return questions[:_AWAITING_INPUT_MAX_QUESTIONS]
+    if text.count("?") + text.count("？") >= _AWAITING_INPUT_MIN_QUESTION_MARKS:
+        return (" ".join(text.split())[:400],)
+    return ()
+
+
+def _awaiting_input_questions(manifest: RunnerManifest) -> tuple[str, ...]:
+    """Questions from a clean completed run that ended by asking the owner.
+
+    Conservative by design: only a worker run with exit code 0, no error, no
+    partial declaration and zero artifacts, whose summary is dominated by
+    questions, counts. A run that died mid-way, timed out or produced files
+    is never reclassified — genuine failures stay failures.
+    """
+
+    hermes = getattr(manifest, "hermes", None) or {}
+    if hermes.get("exit_code") != 0:
+        return ()
+    if hermes.get("error") or getattr(manifest, "error", None) or manifest.partial:
+        return ()
+    if manifest.artifacts:
+        return ()
+    summary = _safe_delivery_text(str(manifest.summary or ""), "")
+    if not summary:
+        return ()
+    if summary.count("?") + summary.count("？") < _AWAITING_INPUT_MIN_QUESTION_MARKS:
+        return ()
+    return _extract_worker_questions(summary)
+
+
 def _autocontinue_enabled() -> bool:
     return (os.environ.get("SAHAYAK_TASK_AUTOCONTINUE", "1").strip().lower()) not in {
         "0",
@@ -173,6 +249,29 @@ def _env_task_timeout_seconds() -> float:
 TASK_TIMEOUT_SECONDS = _env_task_timeout_seconds()
 _FAILURE_REPLY = "দুঃখিত, কাজটি সম্পন্ন করা যায়নি। পরে আবার চেষ্টা করুন।"
 _TIMEOUT_REPLY = "কাজটি নির্ধারিত সময়ের মধ্যে শেষ হয়নি, তাই থামিয়ে দেওয়া হয়েছে।"
+# Honest owner-facing failure explanations (incident 2026-12-22: the owner got
+# a bare "try again later" with no reason, no state and no resume path).
+_FAILURE_REASON_DETAILS = {
+    "manifest_not_ok": ("কাজটি চালানো শেষ হয়েছিল, কিন্তু চাহিদাপূর্ণ ফাইলগুলো তৈরি বা যাচাই করা যায়নি।"),
+    "agent_task_error": "অভ্যন্তরীণ ত্রুটির কারণে কাজটি থেমে গেছে।",
+}
+
+
+def _detailed_failure_reply(reason: str) -> str:
+    detail = _FAILURE_REASON_DETAILS.get(reason)
+    lines = ["কাজটি সম্পূর্ণ করা যায়নি।"]
+    if detail:
+        lines.append(f"কারণ: {detail}")
+    else:
+        lines.append("পরে আবার চেষ্টা করুন।")
+    lines.append("কোনো ফাইল তৈরি হয়নি।")
+    lines.append(
+        "'চালিয়ে যাও' বা 'আবার চেষ্টা করো' লিখলে কাজটি সংরক্ষিত অবস্থা থেকে আবার চালাব; "
+        "নতুন কোনো তথ্য বা পরিবর্তন যোগ করতে চাইলে সরাসরি লিখুন।"
+    )
+    return "\n".join(lines)
+
+
 _MANIFEST_REPLY = "কাজটি শেষ হয়েছে, কিন্তু ফলাফলের ফাইল পাওয়া যায়নি।"
 _PARTIAL_REPLY = (
     "কাজটি সম্পূর্ণ হয়নি, তবে যেসব যাচাইকৃত অংশ তৈরি হয়েছে সেগুলো পাঠাচ্ছি। "
@@ -523,6 +622,72 @@ def _task_slug(chat_id: str, user_text: str, *, timestamp: float | None = None) 
     return f"task-{digest}"
 
 
+# Resumed prompts carry the owner's answers (apps.clarifications.
+# compose_resumed_prompt); re-interviewing them would loop forever.
+_RESUMED_PROMPT_MARKER_RE = re.compile(r"Owner's answers:|clarifying questions", re.IGNORECASE)
+_CLARIFY_HEADER = "শুরু করার আগে কয়েকটি জিজ্ঞাসা:"
+_CLARIFY_FOOTER = "উত্তর দিলেই কাজ শুরু করব (আংশিক উত্তরেও চলবে); 'বাতিল' লিখলে কাজটি বাতিল হবে।"
+_CLARIFY_NUMERALS = ("১", "২", "৩", "৪")
+
+
+def _format_clarify_reply(questions: tuple[str, ...]) -> str:
+    lines = [_CLARIFY_HEADER, ""]
+    for index, question in enumerate(questions[: len(_CLARIFY_NUMERALS)]):
+        numeral = _CLARIFY_NUMERALS[index] if index < len(_CLARIFY_NUMERALS) else str(index + 1)
+        lines.append(f"{numeral}. {question}")
+    lines.append("")
+    lines.append(_CLARIFY_FOOTER)
+    return "\n".join(lines)
+
+
+async def maybe_clarify_before_launch(deps: Deps, chat_id: str, user_text: str) -> str | None:
+    """Ask the owner 3-4 questions before Sandbox execution when they are needed.
+
+    One bounded semantic decision (``apps.task_clarify`` through the bridge)
+    honours an explicit ask-first instruction in any language and pauses
+    execution when essential parameters the owner must supply are missing —
+    regardless of which entry point selected the task (keyword intent, Hermes
+    route, or an explicit /task command) and regardless of subject. Durable
+    pending state (``apps.clarifications``) makes the owner's next natural
+    answer resume the original request. Fail-open: any error returns ``None``
+    and the task launches exactly as before.
+    """
+
+    try:
+        text = (user_text or "").strip()
+        if not text or _RESUMED_PROMPT_MARKER_RE.search(text):
+            return None
+        if not agent_task_enabled(deps):
+            return None
+        if await clarifications.load_pending(deps, chat_id) is not None:
+            # Questions are already pending; never stack a second interview.
+            return None
+        from apps import hermes_integration
+
+        config_cls = getattr(hermes_integration, "HermesBridgeConfig", None)
+        integration_cls = getattr(hermes_integration, "HermesIntegration", None)
+        if config_cls is None or integration_cls is None:
+            return None
+        bridge = config_cls.from_env()
+        if not bridge.token or not bridge.url:
+            return None
+        integration = integration_cls(deps, bridge)
+        context = await integration.routing_context_text(text)
+        questions = await integration.clarify_questions(text, context)
+        if not questions:
+            return None
+        await clarifications.save_pending(deps, chat_id, text, questions)
+        log.info(
+            "agent_task.clarify_before_launch",
+            chat_id=str(chat_id),
+            questions=len(questions),
+        )
+        return _format_clarify_reply(questions)
+    except Exception:
+        log.warning("agent_task.clarify_gate_failed", error="clarification_error")
+        return None
+
+
 def schedule_agent_task(deps: Deps, chat_id: str, user_text: str) -> asyncio.Task[None]:
     """Keep a strong reference to background work so the poller can return immediately."""
 
@@ -614,6 +779,10 @@ async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
             final_status = "completed"
         elif snapshot is not None and snapshot.status == "cancelled":
             final_status = "cancelled"
+        elif snapshot is not None and snapshot.status == "awaiting_input":
+            # Registry-side the task is suspended (awaiting owner answers); the
+            # durable record keeps the precise awaiting_input status.
+            final_status = "paused"
     except asyncio.CancelledError:
         final_status = "cancelled"
         raise
@@ -1286,6 +1455,34 @@ async def _run_agent_task_locked(
                     }
                 )
             else:
+                questions = _awaiting_input_questions(manifest)
+                if questions:
+                    # The worker completed cleanly and asked the owner
+                    # questions instead of producing deliverables: deliver
+                    # those questions, persist durable pending state, and let
+                    # the owner's next natural answer resume the task. The
+                    # task record honestly reflects "awaiting_input" — this
+                    # is not a success and not a failure.
+                    await task_records.safe(
+                        "awaiting_input",
+                        task_records.mark_awaiting_input(deps, slug, questions),
+                    )
+                    clarify_text = _safe_delivery_text(
+                        manifest.summary.strip() or _format_clarify_reply(questions),
+                        _format_clarify_reply(questions),
+                    )
+                    await _enqueue_payloads(
+                        deps,
+                        chat_id,
+                        [({"text": clarify_text}, f"agent-task:{slug}:clarify")],
+                    )
+                    await clarifications.save_pending(deps, chat_id, goal, questions)
+                    log.info(
+                        "agent_task.awaiting_input",
+                        task_slug=slug,
+                        questions=len(questions),
+                    )
+                    return
                 partial_artifacts = _partial_delivery_artifacts(
                     manifest.artifacts,
                     user_text,
@@ -1320,7 +1517,9 @@ async def _run_agent_task_locked(
                     "failed_manifest",
                     task_records.mark_failed(deps, slug, "manifest_not_ok"),
                 )
-                await _enqueue_failure(deps, chat_id, slug, _FAILURE_REPLY)
+                await _enqueue_failure(
+                    deps, chat_id, slug, _detailed_failure_reply("manifest_not_ok")
+                )
                 return
 
         summary = _safe_delivery_text(
@@ -1427,7 +1626,7 @@ async def _run_agent_task_locked(
             "failed",
             task_records.mark_failed(deps, slug, f"agent_task_error:{type(exc).__name__}"),
         )
-        await _enqueue_failure(deps, chat_id, slug, _FAILURE_REPLY)
+        await _enqueue_failure(deps, chat_id, slug, _detailed_failure_reply("agent_task_error"))
 
 
 async def _send_progress_updates(

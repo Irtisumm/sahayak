@@ -687,7 +687,8 @@ async def test_failed_manifest_does_not_publish_even_when_beacon_enabled(
     payloads = await _outbox_payloads(fake_deps)
     assert len(payloads) == 2
     assert payloads[0]["text"] == agent_tasks.TASK_ACK
-    assert "সম্পন্ন করা যায়নি" in payloads[1]["text"]
+    assert "সম্পূর্ণ করা যায়নি" in payloads[1]["text"]
+    assert "কারণ" in payloads[1]["text"]
     assert fake.calls == []
     assert not any(entry.get("event") == "agent_task.beacon_publish_failed" for entry in logs)
 

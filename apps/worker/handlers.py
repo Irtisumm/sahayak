@@ -25,6 +25,7 @@ from apps.agent_tasks import (
     agent_task_enabled,
     agent_task_status,
     cancel_agent_task,
+    maybe_clarify_before_launch,
     pause_agent_task,
     resume_agent_task,
     schedule_agent_task,
@@ -435,9 +436,7 @@ async def _route(deps: Deps, inbound: Message, unified: UnifiedMessage) -> str:
         return reply
     if unified.type == "callback":
         if unified.callback_data:
-            return await handle_approval_callback(
-                deps, unified.chat_id, unified.callback_data
-            )
+            return await handle_approval_callback(deps, unified.chat_id, unified.callback_data)
         return _CALLBACK_REPLY
     if unified.type == "text":
         natural = await handle_owner_text(deps, unified.chat_id, unified.text or "")
@@ -599,6 +598,12 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
     # File-producing agent tasks run in the background so polling can continue.
     # Disabled or non-matching requests retain the existing Hermes/chat fallthrough.
     if _task_intent(text) and agent_task_enabled(deps):
+        # General pre-launch clarification gate (incident 2026-12-22): an
+        # explicit ask-first instruction or missing essential parameters must
+        # pause execution before any Sandbox launch, regardless of subject.
+        clarify_reply = await maybe_clarify_before_launch(deps, unified.chat_id, text)
+        if clarify_reply is not None:
+            return clarify_reply
         schedule_agent_task(deps, unified.chat_id, text)
         return AgentTaskAcknowledgement(TASK_ACK)
 
@@ -636,6 +641,9 @@ async def _chat_reply(deps: Deps, inbound: Message, unified: UnifiedMessage) -> 
                     tool_cls=getattr(hermes, "HermesToolRoute", None),
                 )
                 if route_kind == "task":
+                    clarify_reply = await maybe_clarify_before_launch(deps, unified.chat_id, text)
+                    if clarify_reply is not None:
+                        return clarify_reply
                     schedule_agent_task(deps, unified.chat_id, text)
                     return AgentTaskAcknowledgement(TASK_ACK)
                 if route_kind == "reply" and isinstance(hermes_reply, str):
@@ -768,6 +776,9 @@ async def _handle_command(
             return _TASK_USAGE
         if not agent_task_enabled(deps):
             return _TASK_DISABLED_REPLY
+        clarify_reply = await maybe_clarify_before_launch(deps, unified.chat_id, task_text)
+        if clarify_reply is not None:
+            return clarify_reply
         schedule_agent_task(deps, unified.chat_id, task_text)
         return AgentTaskAcknowledgement(TASK_ACK)
     if command == "research":
@@ -787,9 +798,7 @@ async def _handle_command(
         if not tasks:
             return "এখন কোনো সক্রিয় কাজ নেই।"
         lines = ["সক্রিয় কাজ:"]
-        lines.extend(
-            f"- {item.slug} — {item.status} — {item.goal[:80]}" for item in tasks
-        )
+        lines.extend(f"- {item.slug} — {item.status} — {item.goal[:80]}" for item in tasks)
         return "\n".join(lines)
     if command == "taskstatus":
         if not args:
@@ -799,12 +808,19 @@ async def _handle_command(
             return "কাজটি পাওয়া যায়নি, অথবা এটি আপনার নয়।"
         progress = tuple(getattr(snapshot, "progress", ()) or ())
         artifacts = tuple(getattr(snapshot, "artifacts", ()) or ())
+        status_label = (
+            "উত্তরের অপেক্ষায় (আপনার কাছে প্রশ্ন পাঠানো হয়েছে)"
+            if snapshot.status == "awaiting_input"
+            else snapshot.status
+        )
         lines = [
             f"কাজ: {args[0]}",
-            f"অবস্থা: {snapshot.status}",
+            f"অবস্থা: {status_label}",
             f"ধাপ: {len(progress)}",
             f"ফাইল: {len(artifacts)}",
         ]
+        if snapshot.status == "awaiting_input":
+            lines.append("সরাসরি উত্তর লিখুন; উত্তর দিলেই কাজটি আবার শুরু হবে।")
         if progress:
             lines.append("সর্বশেষ: " + str(progress[-1])[:300])
         if bool(getattr(snapshot, "partial", False)):
@@ -828,10 +844,7 @@ async def _handle_command(
         if result.status == "resumed":
             return "কাজটি আবার চালু হয়েছে।"
         if result.status == "scheduled":
-            return (
-                "সংরক্ষিত চেকপয়েন্ট ও যাচাইকৃত ফাইল থেকে কাজটি আবার শুরু করেছি — "
-                f"নতুন কাজ: {result.slug}"
-            )
+            return f"সংরক্ষিত চেকপয়েন্ট ও যাচাইকৃত ফাইল থেকে কাজটি আবার শুরু করেছি — নতুন কাজ: {result.slug}"
         if result.status == "already_running":
             return "কাজটি এখনই চলছে; থামানোর অনুরোধ নেই।"
         if result.status == "disabled":

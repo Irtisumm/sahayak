@@ -39,9 +39,7 @@ class _FakeProcess:
         self.returncode = -9
 
 
-def _configure_runner(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> tuple[Path, Path, Path]:
+def _configure_runner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path, Path]:
     runner = tmp_path / "runner" / "run_acceptance.py"
     runner.parent.mkdir(parents=True)
     runner.write_text("# mocked runner; never executed\n", encoding="utf-8")
@@ -105,9 +103,7 @@ def _write_manifest(
 
 async def _outbox_payloads(deps) -> list[dict[str, Any]]:
     async with deps.session_factory() as session:
-        rows = (
-            (await session.execute(select(Outbox).order_by(Outbox.id))).scalars().all()
-        )
+        rows = (await session.execute(select(Outbox).order_by(Outbox.id))).scalars().all()
         return [dict(row.payload or {}) for row in rows]
 
 
@@ -178,9 +174,7 @@ async def test_failed_task_with_only_empty_or_unrelated_html_stays_failure(
     empty = tmp_path / "empty.html"
     empty.write_bytes(b"")
     unrelated = tmp_path / "unrelated.html"
-    unrelated.write_text(
-        "<html><body>Totally unrelated page</body></html>", encoding="utf-8"
-    )
+    unrelated.write_text("<html><body>Totally unrelated page</body></html>", encoding="utf-8")
     _write_manifest(
         results_dir,
         slug,
@@ -198,7 +192,7 @@ async def test_failed_task_with_only_empty_or_unrelated_html_stays_failure(
     payloads = await _outbox_payloads(fake_deps)
     assert [p.get("type", "text") for p in payloads] == ["text", "text"]
     assert payloads[0]["text"] == agent_tasks.TASK_ACK
-    assert payloads[1]["text"] == agent_tasks._FAILURE_REPLY
+    assert payloads[1]["text"] == agent_tasks._detailed_failure_reply("manifest_not_ok")
     assert all(p.get("type") != "document" for p in payloads)
 
     snapshot = await task_records.snapshot(fake_deps, slug, "12345")
@@ -308,9 +302,7 @@ def test_interfaces_requires_explicit_railway_project_environment_service_target
         "docs/phase07/INTERFACES.md has no deployment-target contract requiring "
         "explicit Railway project/environment/service targeting"
     )
-    contract = " ".join(
-        " ".join(paragraph.casefold().split()) for paragraph in railway_paragraphs
-    )
+    contract = " ".join(" ".join(paragraph.casefold().split()) for paragraph in railway_paragraphs)
     for required in ("explicit", "project", "environment", "service"):
         assert required in contract, (
             "Railway deployment-target contract must require explicit "

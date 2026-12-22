@@ -250,6 +250,32 @@ async def mark_partial(
         await session.commit()
 
 
+async def mark_awaiting_input(deps: Deps, task_id: str, questions: Sequence[str]) -> None:
+    """Record a clean worker run that ended by asking the owner questions.
+
+    The task is neither failed nor succeeded: it waits for the owner's
+    answers, which arrive as natural chat and resume the original goal
+    through the pending-clarification machinery (apps.clarifications).
+    """
+
+    async with deps.session_factory() as session:
+        task = await session.get(Task, task_id)
+        if task is None:
+            return
+        result = _as_dict(task.result)
+        result.update(
+            {
+                "schema": TASK_SCHEMA,
+                "awaiting_input": True,
+                "questions": [str(question).strip()[:400] for question in questions],
+                "awaiting_since": _iso(_utcnow()),
+            }
+        )
+        task.result = result
+        task.status = "awaiting_input"
+        await session.commit()
+
+
 async def mark_failed(deps: Deps, task_id: str, error: str) -> None:
     async with deps.session_factory() as session:
         task = await session.get(Task, task_id)
@@ -452,6 +478,7 @@ __all__ = [
     "TaskSnapshot",
     "append_progress",
     "create_or_touch",
+    "mark_awaiting_input",
     "mark_cancelled",
     "mark_failed",
     "mark_partial",

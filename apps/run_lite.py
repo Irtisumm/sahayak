@@ -456,6 +456,23 @@ async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None
 
         drift_cols = await conn.run_sync(_missing_drift_columns)
 
+        def _tasks_check_needs_rebuild(sync_conn: Connection) -> bool:
+            """True when the durable tasks CHECK lacks the awaiting_input status.
+
+            Production SQLite tables are born from ``create_all``, which never
+            ALTERs existing tables, so the reviewed status widening (2026-12-22
+            incident follow-up: a clean question-only worker run must record
+            'awaiting_input', not 'failed') needs an in-place, idempotent
+            rebuild that preserves every row and the rest of the DDL verbatim.
+            """
+            row = sync_conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'")
+            ).fetchone()
+            ddl = str(row[0]) if row else ""
+            return bool(ddl) and "awaiting_input" not in ddl
+
+        rebuild_tasks = await conn.run_sync(_tasks_check_needs_rebuild)
+
     if outdated:
         # Phase 6 makes this database permanent owner state. The historical Lite
         # rebuild was acceptable only for disposable development databases; never
@@ -479,6 +496,53 @@ async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None
             async with factory() as session:
                 conn = await session.connection()
                 await conn.run_sync(_add_column())
+                await session.commit()
+        if rebuild_tasks:
+            log.warning("lite.schema_migrate", table="tasks", column="status:awaiting_input")
+
+            def _rebuild_tasks_status_check() -> Callable[[Connection], None]:
+                def _runner(c: Connection) -> None:
+                    row = c.execute(
+                        text(
+                            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+                        )
+                    ).fetchone()
+                    ddl = str(row[0]) if row else ""
+                    old_values = (
+                        "'queued', 'planning', 'running', 'waiting_approval', "
+                        "'verifying', 'succeeded', 'failed', 'cancelled'"
+                    )
+                    if not ddl or old_values not in ddl:
+                        # Unknown DDL is never rewritten unattended (fail closed).
+                        raise RuntimeError(
+                            "unrecognized tasks table DDL; refusing to rebuild "
+                            "the status CHECK constraint"
+                        )
+                    new_ddl = ddl.replace(old_values, old_values + ", 'awaiting_input'")
+                    new_ddl = new_ddl.replace(
+                        "CREATE TABLE tasks (", "CREATE TABLE tasks_migrated (", 1
+                    )
+                    columns = [str(part[1]) for part in c.execute(text("PRAGMA table_info(tasks)"))]
+                    column_list = ", ".join(f'"{name}"' for name in columns)
+                    c.execute(text("PRAGMA foreign_keys = OFF"))
+                    try:
+                        c.execute(text(new_ddl))
+                        c.execute(
+                            text(
+                                f"INSERT INTO tasks_migrated ({column_list}) "
+                                f"SELECT {column_list} FROM tasks"
+                            )
+                        )
+                        c.execute(text("DROP TABLE tasks"))
+                        c.execute(text("ALTER TABLE tasks_migrated RENAME TO tasks"))
+                    finally:
+                        c.execute(text("PRAGMA foreign_keys = ON"))
+
+                return _runner
+
+            async with factory() as session:
+                conn = await session.connection()
+                await conn.run_sync(_rebuild_tasks_status_check())
                 await session.commit()
     await create_all(factory)
 

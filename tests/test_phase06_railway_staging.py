@@ -78,7 +78,10 @@ def test_root_initialization_is_narrow_symlink_safe_and_drops_privileges() -> No
         "benchmarks/cloud/",
         "benchmarks/hermes/*budget*.json",
         "benchmarks/hermes/*budget*.lock",
-        "deploy/phase05-acceptance/",
+        # Since c6e2a4c the runner script ships into the image (per-run script
+        # staging reads it from disk), so only the rest of the folder is ignored.
+        "deploy/phase05-acceptance/*",
+        "!deploy/phase05-acceptance/run_acceptance.py",
         "deploy/hermes-phase05/",
     ):
         assert line in dockerignore.splitlines()

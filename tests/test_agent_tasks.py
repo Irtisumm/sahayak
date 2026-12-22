@@ -449,7 +449,9 @@ async def test_nonzero_subprocess_enqueues_bengali_failure(
     payloads = await _outbox_payloads(fake_deps)
     assert len(payloads) == 2
     assert payloads[0]["text"] == agent_tasks.TASK_ACK
-    assert "সম্পন্ন করা যায়নি" in payloads[1]["text"]
+    # 2026-12-22: the failure explains itself (reason + resume path).
+    assert "সম্পূর্ণ করা যায়নি" in payloads[1]["text"]
+    assert "কারণ" in payloads[1]["text"]
     assert _TOKEN_CONTENT not in repr(logs)
 
 
@@ -571,7 +573,11 @@ async def test_nonzero_with_only_unrelated_html_stays_failure(
     payloads = await _outbox_payloads(fake_deps)
     assert [payload.get("type", "text") for payload in payloads] == ["text", "text"]
     assert payloads[0]["text"] == agent_tasks.TASK_ACK
-    assert payloads[1]["text"] == agent_tasks._FAILURE_REPLY
+    # 2026-12-22: failures explain the reason and offer the resume path
+    # instead of the old bare "try again later".
+    assert payloads[1]["text"] == agent_tasks._detailed_failure_reply("manifest_not_ok")
+    assert "কারণ" in payloads[1]["text"]
+    assert "চালিয়ে যাও" in payloads[1]["text"]
 
 
 def _command_message(args: list[str]) -> tuple[Message, UnifiedMessage]:
