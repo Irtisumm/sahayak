@@ -85,7 +85,9 @@ async def test_clarify_then_answer_resumes_task_after_restart(
 
         _script_chat(monkeypatch, "ধন্যবাদ!")
         answer = await restarted.send("ইংরেজি, Excel+PDF, ১৫টি বিশ্ববিদ্যালয়")
-        assert answer.replies == [natural_language.agent_tasks.TASK_ACK]
+        # 2026-12-22: the resume path no longer sends its own reply — the task
+        # launcher's durable acknowledgement is the single owner-visible ack.
+        assert answer.replies == []
         assert scheduled and "ইংরেজি, Excel+PDF" in scheduled[0]
         assert "গবেষণা রিপোর্ট" in scheduled[0]
         assert (

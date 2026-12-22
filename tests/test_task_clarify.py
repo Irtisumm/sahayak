@@ -307,9 +307,11 @@ async def test_incident_replay_asks_first_and_launches_nothing(
     assert scheduled == [], "no Sandbox launch may happen before the owner answers"
 
     # The owner's natural answer resumes the original task; the answers are
-    # task parameters, never an approval for external actions.
+    # task parameters, never an approval for external actions. The launcher's
+    # durable acknowledgement is the single owner-visible reply (2026-12-22:
+    # the resume path must not add a second, generic start message).
     answer = await harness.send("বাজেট $15k, Home & Kitchen ক্যাটাগরি, FBA, LLC Wyoming-এ করব।")
-    assert answer.replies == [agent_tasks.TASK_ACK]
+    assert answer.replies == []
     assert len(scheduled) == 1
     resumed = scheduled[0]
     assert "$15k" in resumed and "FBA" in resumed

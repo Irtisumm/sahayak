@@ -55,6 +55,11 @@ class TaskSnapshot:
     cancel_requested: bool
     checkpoint: str | None = None
     paused: bool = False
+    # Durable recovery bookkeeping (incident 2026-12-22): how many automatic
+    # continuations this task chain already consumed, and which artifact hashes
+    # were inherited from the parent attempt (already delivered once).
+    continuation_depth: int = 0
+    inherited_hashes: frozenset[str] = frozenset()
 
 
 def _utcnow() -> datetime:
@@ -404,6 +409,18 @@ async def seed_resumed_state(
         plan["checkpoint"] = (
             {"path": str(resolved), "sha256": digest, "at": now} if resolved is not None else None
         )
+        # Bounded recovery (incident 2026-12-22): the chain depth travels with
+        # the logical task so a continuation cannot restart the full task
+        # indefinitely, and the inherited artifact hashes let delivery skip
+        # files the owner already received from the parent attempt.
+        plan["continuation_depth"] = source.continuation_depth + 1
+        plan["inherited_hashes"] = sorted(
+            {
+                str(item.get("sha256") or "")
+                for item in artifacts
+                if isinstance(item, dict) and item.get("sha256")
+            }
+        )
         plan["paused"] = False
         plan["pause_requested"] = False
         plan["cancel_requested"] = False
@@ -457,6 +474,10 @@ async def snapshot(deps: Deps, task_id: str, chat_id: str | None = None) -> Task
                 else None
             ),
             paused=bool(plan.get("paused", False)),
+            continuation_depth=int(plan.get("continuation_depth", 0) or 0),
+            inherited_hashes=frozenset(
+                str(item) for item in (plan.get("inherited_hashes") or []) if item
+            ),
         )
 
 

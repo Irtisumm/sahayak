@@ -230,6 +230,24 @@ def _autocontinue_enabled() -> bool:
     }
 
 
+def _max_continuations() -> int:
+    """Bounded automatic-continuation budget for one logical task chain.
+
+    Production incident 2026-12-22: a context-exhausted attempt delivered a
+    verified partial and auto-continued; nothing bounded the chain, so a
+    continuation that produced no new verified work could restart again
+    indefinitely. Default 1 (one continuation, at most two attempts);
+    ``SAHAYAK_TASK_MAX_CONTINUATIONS`` may lower or raise it within 0..3.
+    """
+
+    raw = os.environ.get("SAHAYAK_TASK_MAX_CONTINUATIONS", "1").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 1
+    return min(max(value, 0), 3)
+
+
 def _env_task_timeout_seconds() -> float:
     """Worker wall-clock budget, owner-configurable and bounded.
 
@@ -1159,19 +1177,28 @@ async def _maybe_autocontinue(
     config: AgentTaskConfig,
     manifest: RunnerManifest,
 ) -> None:
-    """Schedule ONE continuation when a context-exhausted session delivered work.
+    """Schedule ONE bounded continuation when a context-exhausted session progressed.
 
     The worker's context window (not the wall clock, not a crash) is the only
-    trigger, and at most one continuation ever runs per source task: the marker
-    is written durably on the source task record before scheduling.
+    trigger. Each source task may schedule at most one continuation, and the
+    durable chain depth caps the whole logical task (``SAHAYAK_TASK_MAX_CONTINUATIONS``,
+    default 1). A continuation is only scheduled when the attempt produced at
+    least one verified artifact that was *not* inherited from its parent — no
+    automatic restart without strict progress (incident 2026-12-22).
     """
 
     if not _autocontinue_enabled() or not _context_exhausted(manifest):
         return
     snapshot = await task_records.snapshot(deps, slug, chat_id)
-    if snapshot is None or snapshot.status != "failed":
+    if snapshot is None:
         return
-    if not any(artifact.get("verified") is True for artifact in snapshot.artifacts):
+    skip_reason = _continuation_skip_reason(snapshot, manifest)
+    if skip_reason is not None:
+        log.info(
+            "agent_task.autocontinue_skipped",
+            task_slug=slug,
+            reason=skip_reason,
+        )
         return
     if _RESUME_INFLIGHT.get(slug):
         return
@@ -1226,6 +1253,56 @@ def _resume_slug(chat_id: str, source_task_id: str) -> str:
         f"{chat_id}\0resume\0{source_task_id}\0{time.time_ns()}".encode()
     ).hexdigest()[:16]
     return f"task-{digest}"
+
+
+def _continuation_skip_reason(
+    snapshot: task_records.TaskSnapshot, manifest: RunnerManifest
+) -> str | None:
+    """Why a context-exhausted attempt must not auto-continue (None = allowed).
+
+    General recovery bounds from the 2026-12-22 acceptance contract:
+    a continuation needs durable strict progress (a verified artifact the
+    parent did not already produce) and must stay inside the chain budget.
+    """
+
+    if not _context_exhausted(manifest):
+        return "not_context_exhausted"
+    if snapshot.status != "failed":
+        return "not_failed"
+    if snapshot.continuation_depth >= _max_continuations():
+        return "continuation_bound_reached"
+    inherited = snapshot.inherited_hashes
+    fresh = [
+        artifact
+        for artifact in snapshot.artifacts
+        if artifact.get("verified") is True and str(artifact.get("sha256") or "") not in inherited
+    ]
+    if not fresh:
+        return "no_verified_new_progress"
+    return None
+
+
+def _new_artifacts_only(
+    artifacts: list[ManifestArtifact],
+    inherited_artifacts: list[dict[str, Any]] | None,
+) -> list[ManifestArtifact]:
+    """Drop artifacts inherited from the parent attempt (already delivered).
+
+    Incident 2026-12-22: the automatic continuation re-declared the seeded
+    ``usa_wholesale_business_plan.md`` and the owner received the same file
+    twice. Identity is the verified (sha256, size) pair, never the name.
+    """
+
+    if not inherited_artifacts:
+        return list(artifacts)
+    delivered = {
+        (str(item.get("sha256") or ""), int(item.get("size") or 0))
+        for item in inherited_artifacts
+        if isinstance(item, dict) and item.get("sha256")
+    }
+    if not delivered:
+        return list(artifacts)
+    return [artifact for artifact in artifacts if (artifact.sha256, artifact.size) not in delivered]
 
 
 def _within(path: Path, root: Path) -> bool:
@@ -1484,7 +1561,7 @@ async def _run_agent_task_locked(
                     )
                     return
                 partial_artifacts = _partial_delivery_artifacts(
-                    manifest.artifacts,
+                    _new_artifacts_only(manifest.artifacts, inherited_artifacts),
                     user_text,
                     declared_partial=manifest.partial or manifest.status == "partial",
                 )
@@ -1546,7 +1623,10 @@ async def _run_agent_task_locked(
         entries: list[tuple[dict[str, Any], str]] = [
             ({"text": summary}, f"agent-task:{slug}:summary")
         ]
-        delivery_artifacts = _telegram_delivery_artifacts(manifest.artifacts, user_text)
+        delivery_artifacts = _telegram_delivery_artifacts(
+            _new_artifacts_only(manifest.artifacts, inherited_artifacts),
+            user_text,
+        )
         for index, artifact in enumerate(delivery_artifacts):
             caption = f"আপনার তৈরি ফাইল: {artifact.path.name[:120]}"
             entries.append(

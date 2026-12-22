@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import io
 import json
 import os
@@ -1363,6 +1364,105 @@ def _xlsx_parts(path: Path) -> tuple[list[str], str]:
     return issues, "\n".join(text_parts)
 
 
+_FORMULA_REQUEST_MARKERS = (
+    "formula",
+    "formulae",
+    "ফর্মুলা",
+    "calculate",
+    "calculation",
+    "হিসাব করে",
+    "calculations",
+)
+_CELL_REF_RE = re.compile(r"(?<![A-Za-z0-9_$])\$?([A-Z]{1,3})\$?([0-9]{1,7})(?![A-Za-z0-9_])")
+_CELL_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9_$])\$?([A-Z]{1,3})\$?([0-9]{1,7})\s*:\s*\$?([A-Z]{1,3})\$?([0-9]{1,7})"
+)
+
+
+def _split_cell(cell: str) -> tuple[str, int]:
+    match = re.fullmatch(r"([A-Z]{1,3})([0-9]{1,7})", cell.strip().upper())
+    if match is None:
+        return "", 0
+    return match.group(1), int(match.group(2))
+
+
+def _column_index(column: str) -> int:
+    value = 0
+    for char in column:
+        value = value * 26 + (ord(char) - ord("A") + 1)
+    return value
+
+
+def _formula_references_own_cell(formula: str, cell: str) -> bool:
+    """True when a formula reads its own cell directly or through a range.
+
+    Excel rejects such formulas as circular; a workbook that claims to be
+    formula-driven must not contain them (owner requirement 2026-12-22).
+    """
+
+    own_column, own_row = _split_cell(cell)
+    if not own_column:
+        return False
+    own_index = _column_index(own_column)
+    for start_col, start_row, end_col, end_row in _CELL_RANGE_RE.findall(formula):
+        columns = sorted((_column_index(start_col), _column_index(end_col)))
+        rows = sorted((int(start_row), int(end_row)))
+        if columns[0] <= own_index <= columns[1] and rows[0] <= own_row <= rows[1]:
+            return True
+    without_ranges = _CELL_RANGE_RE.sub(" ", formula)
+    for column, row in _CELL_REF_RE.findall(without_ranges):
+        if _column_index(column) == own_index and int(row) == own_row:
+            return True
+    return False
+
+
+def _xlsx_formula_issues(path: Path, prompt: str) -> list[str]:
+    """Validate workbook formulas when the owner asked for calculations.
+
+    Reads the OOXML parts directly (stdlib only, works on the host and in the
+    sandbox): every formula must be non-empty, balanced and must not reference
+    its own cell. When the request explicitly asks for formulas/calculations,
+    a workbook with no formulas at all is reported — a plain value sheet is not
+    a formula-based deliverable.
+    """
+
+    issues: list[str] = []
+    formulas: list[tuple[str, str, str]] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            sheets = sorted(
+                name
+                for name in zf.namelist()
+                if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+            )
+            if not sheets:
+                return ["no worksheet parts"]
+            for name in sheets:
+                xml = zf.read(name).decode("utf-8", errors="ignore")
+                for cell, raw_formula in re.findall(
+                    r'<c r="([A-Z]{1,3}[0-9]{1,7})"[^>]*>(?:(?!</c>).)*?<f[^>]*>(.*?)</f>',
+                    xml,
+                    re.S,
+                ):
+                    text = html.unescape(raw_formula).strip()
+                    formulas.append((name, cell, text))
+    except (zipfile.BadZipFile, KeyError):
+        return ["corrupt workbook"]
+    lowered = prompt.casefold()
+    formula_requested = any(marker in lowered for marker in _FORMULA_REQUEST_MARKERS)
+    if formula_requested and not formulas:
+        issues.append("owner requested formulas/calculations but the workbook has none")
+    for _name, cell, text in formulas:
+        if not text:
+            issues.append(f"empty formula in {cell}")
+            continue
+        if text.count("(") != text.count(")"):
+            issues.append(f"unbalanced parentheses in {cell}")
+        if _formula_references_own_cell(text, cell):
+            issues.append(f"formula in {cell} references its own cell")
+    return issues
+
+
 def _ooxml_document_parts(path: Path, *, required: tuple[str, ...], kind: str) -> list[str]:
     """Minimal structural check for a single-part OOXML document (docx/pptx)."""
 
@@ -1486,6 +1586,14 @@ def validate_task(
             issues, _text = _xlsx_parts(path)
             checks.append(
                 Check(f"custom:{rel}:xlsx", not issues, "; ".join(issues) or "OOXML parts ok")
+            )
+            formula_issues = _xlsx_formula_issues(path, prompt)
+            checks.append(
+                Check(
+                    f"custom:{rel}:formulas",
+                    not formula_issues,
+                    "; ".join(formula_issues) or "formula checks ok",
+                )
             )
         docx_files = [(rel, path) for rel, path in nonempty if path.suffix.lower() == ".docx"]
         for rel, path in docx_files:

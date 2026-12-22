@@ -179,7 +179,11 @@ async def handle_owner_text(deps: Deps, chat_id: str, text: str) -> str | None:
         if agent_tasks.agent_task_enabled(deps):
             await clarifications.clear_pending(deps, chat_id)
             agent_tasks.schedule_agent_task(deps, chat_id, prompt)
-            return agent_tasks.TASK_ACK
+            # Single owner of the start acknowledgement (incident 2026-12-22:
+            # the resume path returned a plain reply AND the task launcher
+            # enqueued its own ack, so the owner saw two "started" messages).
+            # The launcher's durable agent-task:<slug>:ack is the only one.
+            return agent_tasks.AgentTaskAcknowledgement(agent_tasks.TASK_ACK)
         return None
 
     approve = _contains(lowered, _APPROVE)
