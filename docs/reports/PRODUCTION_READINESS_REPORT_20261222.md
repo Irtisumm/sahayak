@@ -221,3 +221,75 @@ checkpoint v12, the research proxy wired, the promoted `bengali-pdf-report`
 skill on the volume, and the corrected university report + updated Expense
 Manager v2 delivered. Further changes should be driven by real problems seen in
 daily use.
+
+## 7 · Post-handover targeted defect fixes (deployment `9c2aed11`, 2026-12-22)
+
+### Defect 1 — unnecessary Hermes task escalation
+
+- **Root cause**: routing was decided twice. The classifier correctly resolved
+  "আমার জন্য একটা মুভি সাজেক্ট করো তো" to `chat` (log:
+  `hermes.route_decision route=chat`, 21:53:08), but the reply pass still
+  offered `request_hermes_task` (`_call_bridge`), and the model called it —
+  escalating a conversational recommendation into a Sandbox worker task.
+- **Fix**: single routing decision (`apps/hermes_integration.py`): a
+  chat-classified reply runs **without** the task tool, and a stray
+  tool_calls payload can no longer escalate; defence-in-depth escalation is
+  preserved through `_escalation_gate` (owner text referencing research,
+  verified sources, findings, delivery, code/files); reply-pass and classifier
+  prompts now state explicitly that recommendations/suggestions/explanations
+  are answered directly.
+- **Live verification**: the exact Bengali movie request through the deployed
+  `smart_reply` → `route=chat` → direct Bengali recommendation reply
+  ("Parasite (2019) … Netflix বা Amazon Prime Video-তে পাওয়া যায়"), no task.
+- Regression: `test_chat_classification_reply_pass_cannot_escalate_to_task`
+  (stray tool_calls payload + chat classification → plain reply, no task tool
+  in the request); defence-in-depth preserved by
+  `test_natural_research_reply_model_task_request_returns_task_route`.
+
+### Defect 2 — Hermes exit 143 (SIGTERM) on terminal-heavy coding tasks
+
+- **Root cause (proven)**: the worker's own cleanup commands used
+  `pkill`/`kill` with `-f` patterns matching text that appears in the task
+  prompt — and Hermes's argv embeds the entire prompt
+  (`hermes chat -q "<prompt>"`, with `nohup node dist/server.js …` and the
+  `pkill -f "node dist/server.js"` step inside it), so the pattern kill
+  terminated the agent itself. All three affected runs
+  (`task-expense-87d7a2b83f89` 827 s, `task-expensefin-bdacc03750aa` 326 s,
+  `task-expensefinish-86dc88877941` 203 s) had prompts containing those exact
+  literals, and every run ended exit 143 right after the tests passed, at the
+  cleanup step. Hermes's terminal backend itself spawns children with
+  `start_new_session=True` and TERMs only the child's group
+  (`terminal_backends/local.py:1641`, `_kill_process_group_posix`) — cleanup
+  of a timed-out command cannot reach the controller.
+- **Fix**: guard rule in `TASK_RUNTIME_GUARD` — no pattern-based
+  `pkill`/`killall`; stop servers by captured PID (`echo $!` → `kill <pid>`) or
+  verified `ss`/`lsof` PID.
+- **Not a false success**: `task-expensefinish` still closed as failed/partial
+  (exit 143) even though all deliverables were present and valid — the
+  classification rules were not weakened.
+
+### Defect 3 — first-call worker failure (1 request, 0 tokens, 150 s)
+
+- **Bounded live repro** of the same movie prompt through the worker
+  (production runner, proxy env, checkpoint v12, bounded 600 s): **completed,
+  exit 0, 446 s, 23 requests, 637k input tokens** — the worker itself is
+  healthy; the 2026-12-21 failure was a transient first-call transport/provider
+  failure, not reproducible.
+- **Diagnostic improvement**: the runner now copies the redacted session logs
+  (`_sessions/<slug>/stderr.txt`, `stdout.jsonl`, `command.json`) from the
+  Sandbox to the host on every run, so future zero-token first-call failures
+  carry their own evidence (verified: `_sessions/task-movierepro/` copied).
+
+### Remaining limitations
+
+1. The 2026-12-21 first-call failure is confirmed transient (not reproduced);
+   if it recurs, `_sessions/<slug>/stderr.txt` now captures the cause.
+2. Task records close failed/partial when Hermes dies mid-run (exit 143
+   history) — the guard rule removes the known trigger; genuine failures stay
+   honestly classified.
+3. Hermes's own `pyproject.toml` still pins browser-harness 0.1.13 (image
+   override to 0.1.16 verified intentional; runtime never enforces the pin).
+4. One Sandbox task at a time; research proxy stays deployed and wired.
+
+**Deployment**: `9c2aed11` (fixes) — worker checkpoint v12 and all authorized
+limits unchanged; no new infrastructure.
