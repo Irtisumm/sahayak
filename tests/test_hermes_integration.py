@@ -548,10 +548,13 @@ async def test_ordinary_chat_stays_chat_and_carries_source_attribution_rule(
     assert result == "আমি ভালো আছি, ধন্যবাদ।"
     assert len(captured) == 2
     assert captured[0]["tool_choice"] == "required"
-    assert captured[1]["tool_choice"] == "auto"
+    # The classifier already resolved this ordinary message to chat, so the
+    # reply pass runs without the task tool (single routing decision).
+    assert "tools" not in captured[1] and "tool_choice" not in captured[1]
     system = captured[1]["messages"][0]["content"]
     assert "SOURCE ATTRIBUTION" in system
     assert "source URLs" in system
+    assert "routing decision has already been made upstream" in system
 
 
 async def test_contextual_followup_reaches_classifier_with_bounded_context(
@@ -695,3 +698,63 @@ def test_chat_system_prompt_requires_real_source_retrieval_and_attribution() -> 
     assert "source retrieval" in text
     assert "source URL" in text
     assert "মেমোরি থেকে উত্তর দিও না" in text
+
+
+async def test_chat_classification_reply_pass_cannot_escalate_to_task(
+    harness: LifecycleHarness,
+) -> None:
+    """Production incident 2026-12-21 (movie suggestion): the classifier said
+    `chat`, but the reply pass still offered request_hermes_task and the model
+    escalated a conversational request into a Sandbox worker task. The routing
+    decision is now made once: a chat-classified reply runs WITHOUT the task
+    tool, and a stray tool_calls payload can no longer escalate."""
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        if body.get("tool_choice") == "required":
+            return httpx.Response(200, json=_classifier_tool_response("route_chat"))
+        # Even if the reply model ignores the missing tool and emits the task
+        # protocol anyway, the single-routing-decision gate must not escalate.
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call-stray",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "request_hermes_task",
+                                        "arguments": '{"prompt":"movie suggestion"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=httpx.MockTransport(handler),
+        enable_task_classifier=True,
+    )
+
+    result = await integration.smart_reply("আমার জন্য একটা মুভি সাজেক্ট করো তো")
+
+    assert isinstance(result, str)
+    assert not isinstance(result, HermesTaskRoute)
+    assert len(captured) == 2
+    _classifier_body, reply_body = captured
+    assert reply_body.get("tools") is None and "tool_choice" not in reply_body
+    assert "request_hermes_task" not in json.dumps(reply_body)
+    system_text = reply_body["messages"][0]["content"]
+    assert "routing decision has already been made upstream" in system_text

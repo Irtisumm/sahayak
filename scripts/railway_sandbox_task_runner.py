@@ -41,6 +41,7 @@ RESULT_MARKER = "SAHAYAK_SANDBOX_RESULT_JSON="
 ARCHIVE_BEGIN = "SAHAYAK_SANDBOX_ARCHIVE_BEGIN"
 ARCHIVE_END = "SAHAYAK_SANDBOX_ARCHIVE_END"
 DEFAULT_CHECKPOINT = "sahaya-hermes-worker-v8"
+SESSIONS_DIRNAME = "_sessions"
 _TASK_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -238,6 +239,30 @@ def _ship_sandbox_scripts(sandbox: Any) -> None:
     for source, target in _sandbox_script_sources():
         if source.is_file():
             _ship_file_to_sandbox(sandbox, source, target)
+
+
+def _copy_session_logs(sandbox_results: Path, results_dir: Path, slug: str) -> None:
+    """Copy the redacted session logs (stdout/stderr/command JSON) to the host.
+
+    ``_sessions/<slug>/stderr.txt`` inside the Sandbox holds the hermes stderr
+    that explains zero-token/exit-1 first-call failures; without this copy it
+    is destroyed together with the Sandbox (production evidence: task
+    task-1365d871ed91a2d5). Bounded: skipped when the tree exceeds 8 MB.
+    """
+
+    source = Path(sandbox_results) / SESSIONS_DIRNAME / slug
+    if not source.is_dir():
+        return
+    total = sum(p.stat().st_size for p in source.rglob("*") if p.is_file())
+    if total > 8 * 1024 * 1024:
+        return
+    destination = Path(results_dir) / SESSIONS_DIRNAME / slug
+    destination.mkdir(parents=True, exist_ok=True)
+    for path in source.rglob("*"):
+        if path.is_file():
+            target = destination / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
 
 
 def _encode_seed_dir(seed_dir: Path | None) -> str:
@@ -572,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if args.skills_dir is not None:
                     _merge_skills(staging / "skills", args.skills_dir)
+                    _copy_session_logs(staging / "results", args.results_dir, slug)
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
     except SandboxError as exc:

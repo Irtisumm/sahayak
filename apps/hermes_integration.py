@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -304,6 +305,7 @@ class HermesIntegration:
             if not self._bridge.token or not self._bridge.url:
                 log.warning("hermes.bridge_unconfigured")
                 return await self._fallback(text)
+            route: str | None = None
             if self._enable_task_classifier:
                 route_context = await self._routing_context_text(text)
                 route = await self._classify_route(text, route_context)
@@ -313,7 +315,19 @@ class HermesIntegration:
                     return HermesToolRoute(prompt=text)
             memory_context = await self._memory_context(text)
             messages = self._build_messages(text, memory_context)
-            return await self._call_bridge(messages, text)
+            # Routing is decided once (2026-12-22). A `chat` classification means
+            # the owner's request is conversational — the reply pass no longer
+            # offers the request_hermes_task tool, so a conversational request
+            # (production incident 2026-12-21: "আমার জন্য একটা মুভি সাজেক্ট করো
+            # তো") can no longer be escalated into a Sandbox worker task. Two
+            # exceptions keep genuine escalation: the owner text itself
+            # referencing external execution/delivery (defence-in-depth gate
+            # below), and the legacy path with the classifier disabled.
+            return await self._call_bridge(
+                messages,
+                text,
+                include_task_tool=route != ROUTE_CHAT or _escalation_gate(text),
+            )
         except Exception as exc:
             log.warning(
                 "hermes.smart_reply_fallback",
@@ -490,10 +504,13 @@ class HermesIntegration:
             system = "You are Sahayak, a helpful personal AI assistant."
         system += (
             "\n\nTASK ROUTING: In this reply you cannot execute tools yourself. "
-            "If the owner asks for real research/verified sources, multi-step tool "
-            "use, coding/software, or creating/sending a file/artifact/report, call "
-            "the request_hermes_task tool. Do not answer such a request directly and "
-            "do not emit another tool-call JSON in content."
+            "Answer ordinary conversation directly: recommendations, suggestions, "
+            "explanations, opinions, and general-knowledge questions never require "
+            "task routing. Only when the owner asks for real research with verified "
+            "sources, multi-step tool use, coding/software, or creating/sending a "
+            "file/artifact/report would task routing be appropriate — and in this "
+            "reply that routing decision has already been made upstream, so answer "
+            "the request directly."
         )
         system += (
             "\n\nSOURCE ATTRIBUTION: For research, current-information, or "
@@ -529,16 +546,21 @@ class HermesIntegration:
             return await client.post(url, json=json, headers=headers)
 
     async def _call_bridge(
-        self, messages: list[dict[str, str]], user_text: str
+        self,
+        messages: list[dict[str, str]],
+        user_text: str,
+        *,
+        include_task_tool: bool = True,
     ) -> str | HermesTaskRoute:
         url = f"{self._bridge.url.rstrip('/')}/chat/completions"
         body: dict[str, Any] = {
             "model": self._bridge.model,
             "messages": messages,
             "max_tokens": self._bridge.max_tokens,
-            "tools": [_TASK_TOOL_SCHEMA],
-            "tool_choice": "auto",
         }
+        if include_task_tool:
+            body["tools"] = [_TASK_TOOL_SCHEMA]
+            body["tool_choice"] = "auto"
         headers = {"Authorization": f"Bearer {self._bridge.token}"}
         try:
             response = await self._post(url, json=body, headers=headers)
@@ -550,7 +572,10 @@ class HermesIntegration:
             payload = response.json()
         except ValueError as exc:
             raise BridgeUnreachable("bridge returned invalid JSON") from exc
-        if _requests_task(payload):
+        # The task tool is only offered when the routing classifier decided the
+        # message needs Hermes work; without it, a stray tool_calls payload must
+        # never escalate (single routing decision, see smart_reply).
+        if include_task_tool and _requests_task(payload):
             return HermesTaskRoute(prompt=user_text)
         content = _completion_text(payload)
         if not content:
@@ -937,6 +962,75 @@ def _selected_route(payload: Any) -> str:
         if _CHAT_TOOL_NAME in lowered:
             return _CHAT_TOOL_NAME
     return _CHAT_TOOL_NAME
+
+
+def _escalation_gate(text: str) -> bool:
+    """Defence-in-depth gate for reply-pass task escalation (2026-12-22).
+
+    The reply model may still escalate to the Hermes worker when the owner text
+    itself references external execution or delivery — that keeps genuine
+    research/code/file requests escalating even when the small routing
+    classifier misroutes them. Conversational texts (recommendations,
+    suggestions, explanations, ordinary knowledge) never match these hints, so
+    a stray tool call can no longer turn them into worker tasks (production
+    incident 2026-12-21: "আমার জন্য একটা মুভি সাজেক্ট করো তো").
+    """
+    lowered = (text or "").casefold()
+    if not lowered:
+        return False
+    for hint in _ESCALATION_HINTS:
+        if hint.isascii():
+            if re.search(rf"(?<![a-z0-9]){re.escape(hint)}(?![a-z0-9])", lowered):
+                return True
+        elif hint in lowered:
+            return True
+    return False
+
+
+_ESCALATION_HINTS: tuple[str, ...] = (
+    # research / verified sources
+    "research",
+    "verified",
+    "sources",
+    "source",
+    "compare",
+    "findings",
+    # delivery / artifacts
+    "send me",
+    "deliver",
+    "report",
+    "pdf",
+    "excel",
+    "spreadsheet",
+    "file",
+    "document",
+    "website",
+    "zip",
+    # software work
+    "code",
+    "software",
+    "build",
+    "implement",
+    "deploy",
+    # Bengali (distinctive multi-character words; substring match is safe)
+    "গবেষণা",
+    "তুলনা",
+    "সূত্র",
+    "যাচাই",
+    "রিপোর্ট",
+    "পিডিএফ",
+    "এক্সেল",
+    "স্প্রেডশিট",
+    "ফাইল",
+    "ডকুমেন্ট",
+    "কোড",
+    "ওয়েবসাইট",
+    "বানাও",
+    "তৈরি",
+    "পাঠাও",
+    "পাঠিয়ে",
+    "ডেলিভারি",
+)
 
 
 def _requests_task(payload: Any) -> bool:

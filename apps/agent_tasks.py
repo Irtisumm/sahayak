@@ -94,7 +94,15 @@ TASK_RUNTIME_GUARD = (
     "shaping: vowel signs and conjuncts appear in the wrong order); ReportLab is fine for "
     "English-only PDFs. If no Bengali font is installed, write the PDF entirely in English "
     "(tables, headers, sources) and put any Bengali summary in the accompanying Markdown file "
-    "instead. Never ship a PDF whose text renders as ■ characters."
+    "instead. Never ship a PDF whose text renders as ■ characters.\n"
+    "Process hygiene rule: never use pkill/killall with -f patterns, and never send "
+    "signals by matching command lines - the worker's own process embeds the whole task "
+    "text in its argv, so any pattern that appears in this prompt terminates the agent "
+    "itself (production evidence: three coding tasks died with exit 143 this way). To "
+    "stop a server you started, capture its PID when launching (echo $! right after the "
+    "background start) and later `kill <pid>`; or find the PID with `ss -tlnp` / "
+    "`lsof -t -i:PORT`, verify it with `ps -p <pid> -o cmd=`, and only then `kill <pid>`. "
+    "Plain `pkill node` (no -f) is allowed only if no other node process matters."
 )
 # Railway injects RAILWAY_PRIVATE_DOMAIN for every service on private
 # networking; the default bridge URL targets that stable private hostname so
