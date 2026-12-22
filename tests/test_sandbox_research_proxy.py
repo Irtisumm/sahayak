@@ -78,7 +78,7 @@ def test_bridge_worker_with_research_proxy_sets_env_and_keeps_bridge_direct() ->
     assert f"HTTP_PROXY={GOOD}" in argv
     assert f"HTTPS_PROXY={GOOD}" in argv
     assert (
-        "NO_PROXY=127.0.0.1,localhost,host.docker.internal,railway.internal"
+        "NO_PROXY=127.0.0.1,localhost,host.docker.internal,railway.internal,registry.npmjs.org,registry.npmmirror.com"
         in argv
     )
     assert "SAHAYAK_BRIDGE_TOKEN" not in joined

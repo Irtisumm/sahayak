@@ -72,7 +72,10 @@ def test_internal_worker_has_only_reviewed_egress_and_skills_mount(tmp_path: Pat
     assert joined.count("type=bind") == 1
     assert "HTTP_PROXY=http://172.30.0.3:3128" in argv
     assert "HTTPS_PROXY=http://172.30.0.3:3128" in argv
-    assert "NO_PROXY=127.0.0.1,localhost,host.docker.internal,railway.internal,172.30.0.2" in argv
+    assert (
+        "NO_PROXY=127.0.0.1,localhost,host.docker.internal,railway.internal,registry.npmjs.org,registry.npmmirror.com,172.30.0.2"
+        in argv
+    )
     assert "SAHAYAK_BRIDGE_TOKEN" not in joined
     assert "X_SCOPED_TOKEN" not in joined
     assert "TOKEN_HARBOR_API_KEY" not in joined

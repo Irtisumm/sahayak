@@ -740,7 +740,18 @@ def research_proxy_flags(cfg: Config) -> list[str]:
     from urllib.parse import urlsplit
 
     bridge_host = (urlsplit(cfg.bridge_url).hostname or "").strip().lower()
-    ordered = ("127.0.0.1", "localhost", "host.docker.internal", "railway.internal", bridge_host)
+    # npm (Debian node/npm) fails to fetch packuments through the research
+    # proxy ("Invalid response body ... aborted"), so the npm registries
+    # bypass the proxy and connect directly (direct egress is verified).
+    ordered = (
+        "127.0.0.1",
+        "localhost",
+        "host.docker.internal",
+        "railway.internal",
+        "registry.npmjs.org",
+        "registry.npmmirror.com",
+        bridge_host,
+    )
     no_proxy_hosts = ",".join(dict.fromkeys(host for host in ordered if host))
     values = {
         "HTTP_PROXY": cfg.research_proxy,

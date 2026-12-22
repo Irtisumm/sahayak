@@ -63,11 +63,30 @@ Steps:
 Delete the `SAHAYAK_SANDBOX_CHECKPOINT` override (or set it back to
 `sahaya-hermes-worker-v11`). No database or volume change is involved.
 
-## Status in this sprint
+## Status in this sprint (2026-12-22)
 
-- Repository changes and the build-time assertion are complete and tested at
-  the file level (`tests/test_bengali_font_assets.py`).
-- The checkpoint rebuild itself (`v12`) is **not yet executed** in this
-  session: it needs a Sandbox-based Docker build and a checkpoint capture
-  (see steps above) and was deferred so the rest of the reliability sprint
-  could ship without a multi-step infrastructure change.
+- **Built and deployed:** `sahaya-hermes-worker-v12` (2026-12-22 01:07 UTC
+  capture after the final image retag) contains:
+  - Noto Sans Bengali (Regular/Bold static 141 KB + VF) in
+    `/usr/local/share/fonts/sahayak-bengali/` with `fc-list | grep -qi bengali`
+    asserted at build time (12 matches verified in a fresh v12 Sandbox);
+  - `browser-harness` 0.1.16 (live `browser_exec` navigation + 98 KB screenshot
+    verified in a production-like container; the three Hermes harness tests that
+    fail are identical on v11/0.1.13 — a pre-existing test-home guard, not a
+    regression);
+  - `uharfbuzz` 0.57.0 in both worker interpreters; HarfBuzz shapes `ক্ষ`
+    (3 codepoints) into 1 glyph, and fpdf2 `set_text_shaping(True)` output
+    embeds `NotoSansBengali` and renders non-blank (verified with pypdfium2).
+- **Production:** `SAHAYAK_SANDBOX_CHECKPOINT=sahaya-hermes-worker-v12`
+  (v11 untouched as the rollback target). `SAHAYAK_TASK_RESEARCH_PROXY` set to
+  `http://sahayak-research-proxy.railway.internal:3128`; the runner ships the
+  current `sandbox_checkpoint_task.py` + `run_acceptance.py` into `/opt/sahayak`
+  per session, so the worker gets `HTTP(S)_PROXY` with
+  `NO_PROXY=127.0.0.1,localhost,host.docker.internal,railway.internal` and
+  Chromium gets `--proxy-server` via `browser.chromium_args` (verified in a
+  production-like container: live proxy navigates, dead-proxy control fails).
+- **Live result:** the corrected university report produced a 16-page
+  `report.pdf` with a correctly shaped Bengali summary page (visual check via
+  pypdfium2 render) and an English Corrections page; the Bengali page's first
+  script used `cell()` (no wrap) and clipped the right margin — the promoted
+  `bengali-pdf-report` skill records the fix (`multi_cell`).
