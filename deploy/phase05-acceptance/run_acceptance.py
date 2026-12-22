@@ -142,9 +142,13 @@ STATE_SOURCES_NAME = "sources.jsonl"
 STATE_REQUIREMENTS_NAME = "requirements.json"
 STATE_WORKBOOK_SPEC_NAME = "workbook_spec.json"
 STATE_WORKBOOK_RESULT_NAME = "workbook_result.json"
+STATE_COVERAGE_NAME = "coverage.json"
+STATE_FAILED_SOURCES_NAME = "failed_sources.jsonl"
 WORKBOOK_GENERATOR = "/opt/sahayak/sahayak_workbook.py"
 WORKER_WORKBOOK_GENERATOR = "/workspace/state/sahayak_workbook.py"
 WORKER_WORKBOOK_GENERATOR_DIR = "/workspace/state"
+WORKBOOK_SHEETCALC = "/opt/sahayak/sahayak_sheetcalc.py"
+WORKER_WORKBOOK_SHEETCALC = "/workspace/state/sahayak_sheetcalc.py"
 WORKBOOK_RENDER_TIMEOUT = 120
 
 STAGE_STATE_PROTOCOL = (
@@ -160,23 +164,49 @@ STAGE_STATE_PROTOCOL = (
     '"completed_outputs": ["filename"], "updated_at": "ISO-8601 time"}. Use stages '
     "requirements -> research -> synthesis -> artifacts, skipping stages the request "
     "does not need.\n"
+    "- RESEARCH COVERAGE: write /workspace/state/coverage.json mapping every research "
+    "requirement or deliverable the owner asked for: "
+    '{"requirements": [{"id": "short id", "status": "covered|partial|unavailable", '
+    '"evidence": ["url", ...]}]}. Update it as evidence arrives; finish only when each '
+    "requirement is covered or honestly marked unavailable.\n"
+    "- SOURCES: append ONE compact JSON object per line to /workspace/state/sources.jsonl "
+    '(never a single wrapped object): {"url", "title", "summary" (<= 600 chars), '
+    '"source_type": "official|primary|secondary|community", "verified": true|false, '
+    '"evidence_quote" (<= 300 chars)}. Prefer primary/official sources first; verify '
+    "important claims against the retrieved text and never invent suppliers, prices, "
+    "demand figures or profitability data. URL-check sources before citing them; replace "
+    "404/blocked links with reliable alternatives. Append failed URLs to "
+    '/workspace/state/failed_sources.jsonl ({"url", "status"}) and do NOT retry them in '
+    "this or later attempts.\n"
+    "- FACTS vs ESTIMATES: label every figure in deliverables as verified (from a cited "
+    "retrieved source), estimate (assumption), or unavailable — e.g. [Verified], "
+    "[Estimate], [Unavailable] (or [নিশ্চিত]/[অনুমান]/[অনুপলব্ধ]). Never present an "
+    "estimate as verified.\n"
     "- Checkpoint proactively, not at the end: after every batch of at most 3-4 sources "
-    "(or about every 10 tool calls) append one compact JSON line per source to "
-    '/workspace/state/sources.jsonl ({"url", "title", "summary"} with summary <= 600 '
-    'chars, plus "facts" when useful) and rewrite progress.json. If your context is '
-    "getting long, checkpoint immediately before continuing.\n"
-    "- Keep context small: never paste, cat or re-read whole web pages, full reports or "
-    "long tool outputs; read only the specific lines you need and rely on the state "
-    "files for what you already found.\n"
-    "- If a new attempt starts from saved /workspace/state files, continue from the "
-    "first unfinished stage; do NOT repeat completed research or re-fetch URLs already "
-    "listed in sources.jsonl.\n"
-    "- Spreadsheet deliverables: record the collected data, formulas, sources and "
-    "assumptions in /workspace/state/workbook_spec.json (schema documented at the top of "
-    "/workspace/state/sahayak_workbook.py) and render it deterministically with: "
-    "python3 /workspace/state/sahayak_workbook.py /workspace/state/workbook_spec.json . "
-    "Use direct openpyxl code only when the request needs features the generator "
-    "cannot express.\n"
+    "(or about every 10 tool calls) update sources.jsonl, coverage.json and progress.json. "
+    "If your context is getting long, checkpoint immediately before continuing.\n"
+    "- Keep context small (input tokens are expensive): never paste, cat or re-read whole "
+    "web pages, full reports or long tool outputs. Fetch/print at most the first ~2,000 "
+    "characters you need, redirect long command output to a file and read only short line "
+    "ranges (<= 100 lines), summarise into state files, and reuse those summaries.\n"
+    "- If a new attempt starts from saved /workspace/state files, continue from the first "
+    "unfinished stage; do NOT repeat completed research or re-fetch URLs already listed "
+    "in sources.jsonl or failed_sources.jsonl.\n"
+    "- Spreadsheet deliverables: store money, quantities and percentages as REAL NUMERIC "
+    'values (numbers, not "$1,800" strings) and declare number formats; in '
+    "workbook_spec.json use the sheet 'numeric' map (range -> currency|percent|quantity|"
+    "number) for textual amounts and a top-level 'verification' list "
+    '[{"sheet", "cell", "expected", "tolerance"}] with the expected totals/percentages/'
+    "profit/ROI so the generator's independent calculation engine proves the formulas. "
+    "Editable inputs must be referenced by the dependent formulas. Record data in "
+    "/workspace/state/workbook_spec.json and render with: python3 "
+    "/workspace/state/sahayak_workbook.py /workspace/state/workbook_spec.json . Use "
+    "direct openpyxl code only when the request needs features the generator cannot "
+    "express, and then still verify calculations.\n"
+    "- PDF documents: keep correct Bengali rendering (fpdf2 set_text_shaping(True)) and "
+    "also add an invisible unshaped text layer (same text drawn with set_text_shaping("
+    "False) in the background colour) so Bengali text stays searchable/copyable; verify "
+    "pagination (no near-empty pages) and reopen the file before finishing.\n"
 )
 
 BRIDGE_TOKEN_ENV = "SAHAYAK_BRIDGE_TOKEN"
@@ -967,6 +997,11 @@ def copy_generator_argv(name: str) -> list[str]:
     return ["docker", "cp", WORKBOOK_GENERATOR, f"{name}:{WORKER_WORKBOOK_GENERATOR}"]
 
 
+def copy_sheetcalc_argv(name: str) -> list[str]:
+    """Ship the shared formula calculation engine beside the generator."""
+    return ["docker", "cp", WORKBOOK_SHEETCALC, f"{name}:{WORKER_WORKBOOK_SHEETCALC}"]
+
+
 def exec_tar_argv(name: str, rel_path: str) -> list[str]:
     return ["docker", "exec", name, "tar", "-C", HERMES_HOME, "-cf", "-", rel_path]
 
@@ -1276,6 +1311,38 @@ def scan_collected_files(task_dir: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def _count_state_sources(path: Path) -> int:
+    """Count source entries in sources.jsonl.
+
+    The documented format is one JSON object per line, but worker sessions
+    sometimes write a single line holding {"sources": [...]} — counting raw
+    lines then reports 1 for many sources (observed 2026-12-22). Parsed JSON is
+    counted by its entries instead.
+    """
+
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")[:2_000_000]
+    except OSError:
+        return 0
+    count = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            count += 1  # unparseable line = one entry
+            continue
+        if isinstance(obj, list):
+            count += len(obj)
+        elif isinstance(obj, dict) and isinstance(obj.get("sources"), list):
+            count += len(obj["sources"])
+        else:
+            count += 1
+    return count
+
+
 def snap_state(task_dir: Path) -> dict[str, Any]:
     """Summarize the internal /workspace/state working memory (bounded, safe)."""
 
@@ -1288,6 +1355,8 @@ def snap_state(task_dir: Path) -> dict[str, Any]:
         "remaining": [],
         "completed_outputs": [],
         "sources_count": 0,
+        "failed_sources_count": 0,
+        "coverage": {"total": 0, "covered": 0, "partial": 0, "unavailable": 0, "uncovered": []},
         "has_requirements": False,
         "has_workbook_spec": False,
         "workbook_result": None,
@@ -1299,14 +1368,42 @@ def snap_state(task_dir: Path) -> dict[str, Any]:
     summary["has_workbook_spec"] = (state_dir / STATE_WORKBOOK_SPEC_NAME).is_file()
     sources_path = state_dir / STATE_SOURCES_NAME
     if sources_path.is_file():
+        summary["sources_count"] = _count_state_sources(sources_path)
+    failed_path = state_dir / STATE_FAILED_SOURCES_NAME
+    if failed_path.is_file():
         try:
-            summary["sources_count"] = sum(
+            summary["failed_sources_count"] = sum(
                 1
-                for line in sources_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                for line in failed_path.read_text(encoding="utf-8", errors="ignore").splitlines()
                 if line.strip()
             )
         except OSError:
-            summary["sources_count"] = 0
+            summary["failed_sources_count"] = 0
+    coverage_path = state_dir / STATE_COVERAGE_NAME
+    if coverage_path.is_file():
+        try:
+            coverage_raw = json.loads(coverage_path.read_text(encoding="utf-8")[:100_000])
+        except (OSError, ValueError):
+            coverage_raw = None
+        if isinstance(coverage_raw, dict):
+            requirements = [
+                item for item in (coverage_raw.get("requirements") or []) if isinstance(item, dict)
+            ][:100]
+            counts = {"covered": 0, "partial": 0, "unavailable": 0}
+            uncovered: list[str] = []
+            for item in requirements:
+                status = str(item.get("status") or "").strip().lower()
+                if status in counts:
+                    counts[status] += 1
+                if status != "covered":
+                    uncovered.append(str(item.get("id") or item.get("requirement") or "")[:80])
+            summary["coverage"] = {
+                "total": len(requirements),
+                "covered": counts["covered"],
+                "partial": counts["partial"],
+                "unavailable": counts["unavailable"],
+                "uncovered": uncovered[:20],
+            }
     progress_path = state_dir / STATE_PROGRESS_NAME
     if progress_path.is_file():
         try:
@@ -1609,7 +1706,32 @@ def _xlsx_formula_issues(path: Path, prompt: str) -> list[str]:
             issues.append(f"unbalanced parentheses in {cell}")
         if _formula_references_own_cell(text, cell):
             issues.append(f"formula in {cell} references its own cell")
+    # Functional validation (2026-12-22): actually parse and calculate every
+    # formula with the independent engine shared with the workbook generator.
+    # Catches invalid formula text, unknown functions, circular references,
+    # text operands in arithmetic and aggregate ranges that contain text but
+    # no numbers — none of which the structural checks above can see.
+    if not issues:
+        engine_issues = _sheetcalc_formula_issues(path)
+        if engine_issues:
+            issues.extend(engine_issues)
     return issues
+
+
+def _sheetcalc_formula_issues(path: Path) -> list[str]:
+    """Run the shared calculation engine on a workbook (best effort)."""
+
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import sahayak_sheetcalc  # type: ignore[import-not-found]
+    except Exception:
+        return []
+    try:
+        return list(sahayak_sheetcalc.check_workbook_formulas(path))
+    except Exception as exc:  # never break validation on an engine error
+        return [f"formula engine error: {type(exc).__name__}"]
 
 
 def _ooxml_document_parts(path: Path, *, required: tuple[str, ...], kind: str) -> list[str]:
@@ -2621,7 +2743,14 @@ def run_live_task(
                 # the post-session hook can use it without an image rebuild.
                 gen_dir = runner(ensure_generator_dir_argv(container), timeout=DOCKER_CMD_TIMEOUT)
                 gen_cp = runner(copy_generator_argv(container), timeout=COPY_TIMEOUT)
-                generator_ready = gen_dir.returncode == 0 and gen_cp.returncode == 0
+                calc_cp = (
+                    runner(copy_sheetcalc_argv(container), timeout=COPY_TIMEOUT)
+                    if Path(WORKBOOK_SHEETCALC).is_file()
+                    else gen_cp
+                )
+                generator_ready = (
+                    gen_dir.returncode == 0 and gen_cp.returncode == 0 and calc_cp.returncode == 0
+                )
                 if not generator_ready:
                     evidence_notes.append("workbook_generator_copy_failed")
             else:

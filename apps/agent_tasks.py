@@ -219,6 +219,56 @@ def _session_clean(manifest: RunnerManifest) -> bool:
     )
 
 
+def _completion_record(
+    manifest: RunnerManifest,
+    *,
+    delivered: list[str],
+    inherited_artifacts: list[dict[str, Any]] | None,
+    partial: bool = False,
+) -> dict[str, Any]:
+    """Durable record separating file delivery, execution and content checks.
+
+    A task can deliver its files after a context reset (execution ended
+    uncomfortably), or be delivered partially without validation. Keeping these
+    dimensions explicit stops "files exist" from being reported as "complete
+    clean run with validated content".
+    """
+
+    hermes = getattr(manifest, "hermes", None) or {}
+    if _context_exhausted(manifest):
+        execution = "context_reset"
+    elif _session_clean(manifest):
+        execution = "clean"
+    elif hermes.get("exit_code") is None:
+        execution = "unknown"
+    else:
+        execution = "error"
+    validation = getattr(manifest, "validation", None) or {}
+    checks = [c for c in (validation.get("checks") or []) if isinstance(c, dict)]
+    failed = [
+        str(c.get("name"))
+        for c in checks
+        if c.get("name") != "validation:all" and c.get("ok") is not True
+    ]
+    inherited_names = sorted(
+        {
+            Path(str(item.get("path") or "")).name
+            for item in (inherited_artifacts or [])
+            if isinstance(item, dict) and item.get("path")
+        }
+    )
+    return {
+        "deliverables_delivered": True,
+        "partial": partial,
+        "session_execution": execution,
+        "validation_ok": not failed,
+        "failed_checks": failed[:10],
+        "content_verification": "validated" if not failed else "partial",
+        "delivered_new": [str(name)[:160] for name in delivered[:20]],
+        "reused_inherited": inherited_names[:20],
+    }
+
+
 # A clean worker run whose only output is clarifying questions is an
 # awaiting-input outcome, not a failure. Production evidence
 # (task-a3fd7b5158a900bd, 2026-12-22): the worker honoured the owner's
@@ -476,8 +526,14 @@ _STATE_CARRY_FILES = (
     "requirements.json",
     "progress.json",
     "sources.jsonl",
+    "failed_sources.jsonl",
+    "coverage.json",
     "workbook_spec.json",
     "workbook_result.json",
+    "research_data.json",
+    "research_raw.json",
+    "research_v2.json",
+    "research_evidence.json",
 )
 _INTERNAL_STATE_BASENAMES = frozenset(_STATE_CARRY_FILES) | {"progress.json"}
 _MAX_STATE_FILE_BYTES = 2 * 1024 * 1024
@@ -1539,6 +1595,37 @@ def _stage_resume_seed(
                 "verified": True,
             }
         )
+    # Cumulative chain inventory: files delivered by *earlier* attempts
+    # (grandparent continuations) live in the parent's task directory too.
+    # Seed them as well so a depth-N continuation starts with every verified
+    # deliverable of the chain and validation evaluates the whole chain.
+    carried = {item["sha256"] for item in inherited}
+    for item in getattr(snapshot, "chain_inventory", ()):
+        sha = str(item.get("sha256") or "")
+        rel_name = str(item.get("name") or "")
+        if not sha or not rel_name or sha in carried:
+            continue
+        parts = Path(rel_name).parts
+        if not parts or any(part in {"..", ""} for part in parts) or Path(rel_name).is_absolute():
+            continue
+        candidate = results_dir / snapshot.task_id / rel_name
+        if not candidate.is_file() or not _within(candidate, root):
+            continue
+        target = seed / rel_name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidate, target)
+        if _sha256_file(target) != sha:
+            target.unlink(missing_ok=True)
+            continue
+        inherited.append(
+            {
+                "path": f"/workspace/{rel_name}",
+                "size": int(item.get("size") or target.stat().st_size),
+                "sha256": sha,
+                "verified": True,
+            }
+        )
+        carried.add(sha)
     checkpoint_path: str | None = None
     if snapshot.checkpoint:
         source = Path(snapshot.checkpoint)
@@ -1788,6 +1875,12 @@ async def _run_agent_task_locked(
                     declared_partial=manifest.partial or manifest.status == "partial",
                 )
                 if partial_artifacts:
+                    partial_completion = _completion_record(
+                        manifest,
+                        delivered=[artifact.path.name for artifact in partial_artifacts],
+                        inherited_artifacts=inherited_artifacts,
+                        partial=True,
+                    )
                     await task_records.safe(
                         "partial",
                         task_records.mark_partial(
@@ -1795,6 +1888,7 @@ async def _run_agent_task_locked(
                             slug,
                             partial_artifacts,
                             "Hermes returned a non-complete manifest with verified artifacts",
+                            completion=partial_completion,
                         ),
                     )
                     await _enqueue_partial(deps, chat_id, slug, partial_artifacts)
@@ -1858,9 +1952,16 @@ async def _run_agent_task_locked(
                 )
             )
         await _enqueue_payloads(deps, chat_id, entries)
+        completion = _completion_record(
+            manifest,
+            delivered=[artifact.path.name for artifact in delivery_artifacts],
+            inherited_artifacts=inherited_artifacts,
+        )
         await task_records.safe(
             "succeeded",
-            task_records.mark_succeeded(deps, slug, summary, delivery_artifacts),
+            task_records.mark_succeeded(
+                deps, slug, summary, delivery_artifacts, completion=completion
+            ),
         )
         # Archival is deliberately non-gating: the accepted local files and
         # durable Telegram outbox remain authoritative if optional R2 fails.

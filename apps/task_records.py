@@ -70,6 +70,9 @@ class TaskSnapshot:
     sources_count: int = 0
     inherited_stage_signature: str = ""
     inherited_stages_done: tuple[str, ...] = ()
+    # Cumulative verified artifacts across the whole continuation chain
+    # (every earlier attempt's delivered files + this attempt's artifacts).
+    chain_inventory: tuple[dict[str, Any], ...] = ()
 
 
 def _utcnow() -> datetime:
@@ -213,6 +216,8 @@ async def mark_succeeded(
     task_id: str,
     summary: str,
     artifacts: Sequence[ArtifactLike | dict[str, Any]] = (),
+    *,
+    completion: dict[str, Any] | None = None,
 ) -> None:
     async with deps.session_factory() as session:
         task = await session.get(Task, task_id)
@@ -229,6 +234,8 @@ async def mark_succeeded(
                 "finished_at": _iso(_utcnow()),
             }
         )
+        if completion is not None:
+            result["completion"] = completion
         task.result = result
         task.status = "succeeded"
         task.finished_at = _utcnow()
@@ -243,6 +250,7 @@ async def mark_partial(
     reason: str,
     *,
     summary: str = "কাজটি সম্পূর্ণ হয়নি; যাচাইকৃত অংশ সংরক্ষণ করা হয়েছে।",
+    completion: dict[str, Any] | None = None,
 ) -> None:
     async with deps.session_factory() as session:
         task = await session.get(Task, task_id)
@@ -259,6 +267,8 @@ async def mark_partial(
                 "finished_at": _iso(_utcnow()),
             }
         )
+        if completion is not None:
+            result["completion"] = completion
         task.result = result
         task.status = "failed"
         task.finished_at = _utcnow()
@@ -522,6 +532,18 @@ async def seed_resumed_state(
         plan["cancel_requested"] = False
         plan["inherited_stage_signature"] = source.stage_signature
         plan["inherited_stages_done"] = list(source.stages_done)
+        # Cumulative chain inventory: earlier attempts' verified artifacts keep
+        # travelling with the chain so a depth-N continuation seeds and
+        # validates every file produced anywhere in the chain.
+        plan["chain_inventory"] = [
+            {
+                "name": str(item.get("name") or ""),
+                "size": int(item.get("size") or 0),
+                "sha256": str(item.get("sha256") or ""),
+            }
+            for item in source.chain_inventory
+            if item.get("name") and item.get("sha256")
+        ]
         task.plan = plan
         result = _as_dict(task.result)
         result.update(
@@ -540,6 +562,58 @@ async def seed_resumed_state(
         task.error = None
         await session.commit()
         return True
+
+
+def _relative_artifact_name(raw: str, task_id: str | None = None) -> str:
+    text = str(raw or "").replace("\\", "/").strip()
+    if not text:
+        return ""
+    if text.startswith("/workspace/"):
+        return text[len("/workspace/") :].lstrip("/")
+    parts = [part for part in text.split("/") if part]
+    if task_id:
+        for index, part in enumerate(parts):
+            if part == task_id and index + 1 < len(parts):
+                return "/".join(parts[index + 1 :])
+    return parts[-1] if parts else ""
+
+
+def chain_inventory_from(
+    plan: dict[str, Any], result: dict[str, Any], *, task_id: str | None = None
+) -> tuple[dict[str, Any], ...]:
+    """Cumulative verified artifact inventory of one task chain.
+
+    ``plan["chain_inventory"]`` carries what earlier attempts produced or held
+    (written by ``seed_resumed_state``); ``result["artifacts"]`` adds what this
+    attempt delivered. Entries are deduplicated by (name, size, sha256).
+    """
+
+    seen: set[tuple[str, int, str]] = set()
+    items: list[dict[str, Any]] = []
+
+    def _add(entry: Any) -> None:
+        if not isinstance(entry, dict):
+            return
+        sha = str(entry.get("sha256") or "")
+        if not sha:
+            return
+        name = str(entry.get("name") or "") or _relative_artifact_name(
+            str(entry.get("path") or ""), task_id
+        )
+        if not name:
+            return
+        size = int(entry.get("size") or 0)
+        key = (name, size, sha)
+        if key in seen:
+            return
+        seen.add(key)
+        items.append({"name": name, "size": size, "sha256": sha})
+
+    for entry in plan.get("chain_inventory") or []:
+        _add(entry)
+    for entry in result.get("artifacts") or []:
+        _add(entry)
+    return tuple(items)
 
 
 async def snapshot(deps: Deps, task_id: str, chat_id: str | None = None) -> TaskSnapshot | None:
@@ -589,6 +663,7 @@ async def snapshot(deps: Deps, task_id: str, chat_id: str | None = None) -> Task
             inherited_stages_done=tuple(
                 str(item) for item in (plan.get("inherited_stages_done") or [])
             ),
+            chain_inventory=chain_inventory_from(plan, result, task_id=task.id),
         )
 
 
@@ -609,6 +684,7 @@ __all__ = [
     "TERMINAL",
     "TaskSnapshot",
     "append_progress",
+    "chain_inventory_from",
     "create_or_touch",
     "mark_awaiting_input",
     "mark_cancelled",

@@ -60,8 +60,26 @@ import json
 import math
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+# The calculation engine lives next to this script (shipped together into the
+# Sandbox); make sure the sibling module is importable however this file runs.
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from sahayak_sheetcalc import (  # noqa: E402
+    Evaluator,
+    SheetError,
+    Text,
+    check_workbook_formulas,
+    column_index,
+    column_letter,
+    evaluate_model,
+    parse_cell_ref,
+)
 
 EXIT_OK = 0
 EXIT_INVALID_SPEC = 2
@@ -76,7 +94,7 @@ MAX_SOURCES = 200
 MAX_ASSUMPTIONS = 100
 MAX_SHEET_NAME = 31
 
-_ALLOWED_SPEC_KEYS = {"title", "output", "sheets", "sources", "assumptions", "meta"}
+_ALLOWED_SPEC_KEYS = {"title", "output", "sheets", "sources", "assumptions", "meta", "verification"}
 _ALLOWED_SHEET_KEYS = {
     "name",
     "headers",
@@ -85,8 +103,15 @@ _ALLOWED_SHEET_KEYS = {
     "inputs",
     "widths",
     "number_formats",
+    "numeric",
     "freeze",
     "validations",
+}
+_NUMERIC_KIND_FORMATS = {
+    "currency": "$#,##0.00",
+    "percent": "0.0%",
+    "quantity": "#,##0",
+    "number": "#,##0.00",
 }
 _ALLOWED_FUNCTIONS = frozenset(
     {
@@ -336,6 +361,113 @@ def validate_formula(formula: Any, *, sheet: str, cell_ref: str, sheet_names: se
     return text
 
 
+def _coerce_numeric(text: str, kind: str, where: str) -> float | int:
+    """Coerce a textual amount ('$1,800', '6.7%', '1,200') into a real number.
+
+    Monetary amounts, quantities and percentages must be stored as numeric
+    values so formulas actually calculate; text numbers silently break SUM.
+    """
+
+    raw = text.strip()
+    if not raw:
+        raise SpecError(f"{where}: empty value in a numeric range")
+    percent = raw.endswith("%")
+    cleaned = (
+        raw.replace("$", "").replace("£", "").replace("€", "").replace(",", "").replace(" ", "")
+    )
+    if percent:
+        cleaned = cleaned[:-1]
+    negative = cleaned.startswith("(") and cleaned.endswith(")")
+    if negative:
+        cleaned = cleaned[1:-1]
+    try:
+        number = float(cleaned)
+    except ValueError as exc:
+        raise SpecError(
+            f"{where}: {text!r} is not a numeric value for kind {kind!r} "
+            "(store amounts as numbers, not text)"
+        ) from exc
+    if not math.isfinite(number):
+        raise SpecError(f"{where}: {text!r} is not a finite number")
+    if negative:
+        number = -number
+    if percent:
+        if kind != "percent":
+            raise SpecError(f"{where}: percent value {text!r} is not allowed in a {kind} range")
+        number = number / 100.0
+    elif kind == "percent":
+        if number > 1:
+            raise SpecError(
+                f"{where}: percent value {text!r} must be written like '15%' or as a fraction"
+            )
+        return number
+    if kind == "quantity" and number != int(number):
+        raise SpecError(f"{where}: quantity {text!r} must be a whole number")
+    return int(number) if number == int(number) else number
+
+
+def _spec_cells(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build the cell map (values + formulas) the evaluator verifies."""
+
+    model: dict[str, dict[str, Any]] = {}
+    for sheet in spec["sheets"]:
+        cells: dict[str, Any] = {}
+        row_offset = 1
+        headers = sheet.get("headers")
+        if headers:
+            for index, value in enumerate(headers, 1):
+                cells[f"{column_letter(index)}1"] = value
+            row_offset = 2
+        for row_index, row in enumerate(sheet["rows"]):
+            for column, value in enumerate(row, 1):
+                if value is None:
+                    continue
+                # A text value that starts with '=' is stored as literal text
+                # in the workbook; keep it out of the formula evaluator.
+                if isinstance(value, str) and value.startswith("="):
+                    value = Text(value)
+                cells[f"{column_letter(column)}{row_index + row_offset}"] = value
+        cells.update(sheet["formulas"])
+        model[sheet["name"]] = cells
+    return model
+
+
+def _values_match(actual: Any, expected: Any, tolerance: float) -> bool:
+    if isinstance(expected, bool):
+        return isinstance(actual, bool) and actual == expected
+    if isinstance(expected, (int, float)):
+        if not isinstance(actual, (int, float)) or isinstance(actual, bool):
+            return False
+        return abs(float(actual) - float(expected)) <= tolerance * max(1.0, abs(float(expected)))
+    if isinstance(expected, str):
+        return isinstance(actual, str) and actual.strip() == expected.strip()
+    return actual is expected
+
+
+def _verify_calculations(spec: dict[str, Any], cells: dict[str, dict[str, Any]]) -> int:
+    """Evaluate every formula and check spec expectations; returns check count."""
+
+    issues = evaluate_model(cells)
+    if issues:
+        detail = "; ".join(f"{sheet}!{ref}: {message}" for sheet, ref, message in issues[:5])
+        raise SpecError(f"formula evaluation failed: {detail}")
+    evaluator = Evaluator(cells)
+    checks = spec.get("verification") or []
+    for check in checks:
+        try:
+            actual = evaluator.cell_value(check["sheet"], *parse_cell_ref(check["cell"]))
+        except SheetError as exc:
+            raise SpecError(
+                f"verification failed: {check['sheet']}!{check['cell']}: {exc.message}"
+            ) from exc
+        if not _values_match(actual, check["expected"], check["tolerance"]):
+            raise SpecError(
+                f"verification failed: {check['sheet']}!{check['cell']} "
+                f"expected {check['expected']!r} got {actual!r}"
+            )
+    return len(checks)
+
+
 def _validate_sheet(sheet: Any, index: int, sheet_names: set[str]) -> dict[str, Any]:
     where = f"sheets[{index}]"
     if not isinstance(sheet, dict):
@@ -369,6 +501,50 @@ def _validate_sheet(sheet: Any, index: int, sheet_names: set[str]) -> dict[str, 
             ]
         )
     cleaned["rows"] = cleaned_rows
+    numeric = sheet.get("numeric") or {}
+    if not isinstance(numeric, dict) or len(numeric) > 40:
+        raise SpecError(f"{where}.numeric: must be an object of range/cell -> kind (max 40)")
+    numeric_formats: dict[str, str] = {}
+    row_offset = 2 if cleaned.get("headers") is not None else 1
+    for target, kind in numeric.items():
+        if not isinstance(kind, str) or kind.strip().lower() not in _NUMERIC_KIND_FORMATS:
+            raise SpecError(
+                f"{where}.numeric[{target}]: kind must be one of currency, percent, quantity, number"
+            )
+        kind_name = kind.strip().lower()
+        target_text = str(target).strip().upper()
+        if ":" in target_text:
+            start_col, start_row, end_col, end_row = _split_range(target_text, f"{where}.numeric")
+            cells: list[str] = [
+                f"{column_letter(column)}{row}"
+                for column in range(column_index(start_col), column_index(end_col) + 1)
+                for row in range(start_row, end_row + 1)
+            ]
+        else:
+            _check_cell_ref(target_text, f"{where}.numeric")
+            cells = [target_text]
+        if len(cells) > 2000:
+            raise SpecError(f"{where}.numeric[{target}]: range too large")
+        for ref in cells:
+            numeric_formats[ref] = _NUMERIC_KIND_FORMATS[kind_name]
+            _column, row = parse_cell_ref(ref)
+            row_index = row - row_offset
+            column_index_zero = column_index(ref.rstrip("0123456789")) - 1
+            if not (0 <= row_index < len(cleaned_rows)):
+                continue
+            row_values = cleaned_rows[row_index]
+            if not (0 <= column_index_zero < len(row_values)):
+                continue
+            value = row_values[column_index_zero]
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                raise SpecError(f"{where}.numeric[{ref}]: boolean is not a numeric value")
+            if isinstance(value, str):
+                row_values[column_index_zero] = _coerce_numeric(
+                    value, kind_name, f"{where}.numeric[{ref}]"
+                )
+    cleaned["numeric_formats"] = numeric_formats
     formulas = sheet.get("formulas") or {}
     if not isinstance(formulas, dict):
         raise SpecError(f"{where}.formulas: must be an object of cell -> formula")
@@ -498,12 +674,53 @@ def validate_spec(spec: Any) -> dict[str, Any]:
     meta = spec.get("meta")
     if meta is not None and (not isinstance(meta, dict) or len(json.dumps(meta)) > 4000):
         raise SpecError("meta must be a small JSON object")
+    canonical_sheets = {name.casefold(): name for name in names}
+    verification = spec.get("verification") or []
+    if not isinstance(verification, list) or len(verification) > 200:
+        raise SpecError("verification must be a list of at most 200 expected-value checks")
+    cleaned_verification: list[dict[str, Any]] = []
+    for index, check in enumerate(verification):
+        if not isinstance(check, dict) or set(check) - {"sheet", "cell", "expected", "tolerance"}:
+            raise SpecError(
+                f"verification[{index}]: allow sheet, cell, expected and tolerance only"
+            )
+        sheet_key = str(check.get("sheet") or "").strip()
+        sheet_name = canonical_sheets.get(sheet_key.casefold())
+        if sheet_name is None:
+            raise SpecError(f"verification[{index}]: unknown sheet {sheet_key!r}")
+        cell_ref = str(check.get("cell") or "").strip().upper()
+        _check_cell_ref(cell_ref, f"verification[{index}]")
+        if "expected" not in check:
+            raise SpecError(f"verification[{index}]: expected is required")
+        expected = check["expected"]
+        if not isinstance(expected, (int, float, str, bool)) or (
+            isinstance(expected, float) and not math.isfinite(expected)
+        ):
+            raise SpecError(
+                f"verification[{index}]: expected must be a finite number, string or bool"
+            )
+        tolerance = check.get("tolerance", 1e-6)
+        if (
+            isinstance(tolerance, bool)
+            or not isinstance(tolerance, (int, float))
+            or not (0 <= float(tolerance) <= 1)
+        ):
+            raise SpecError(f"verification[{index}]: tolerance must be between 0 and 1")
+        cleaned_verification.append(
+            {
+                "sheet": sheet_name,
+                "cell": cell_ref,
+                "expected": expected,
+                "tolerance": float(tolerance),
+            }
+        )
     return {
         "title": title.strip() if isinstance(title, str) else "",
         "output": output.strip() if isinstance(output, str) else "",
         "sheets": cleaned_sheets,
         "sources": cleaned_sources,
         "assumptions": cleaned_assumptions,
+        "verification": cleaned_verification,
     }
 
 
@@ -560,9 +777,15 @@ def _apply_sheet(workbook: Any, sheet: dict[str, Any], styles: dict[str, Any]) -
             else:
                 cell.value = value
             cell.border = border
+            numeric_format = sheet.get("numeric_formats", {}).get(cell.coordinate)
+            if numeric_format:
+                cell.number_format = numeric_format
     for ref, formula in sheet["formulas"].items():
         ws[ref] = formula
         ws[ref].border = border
+        numeric_format = sheet.get("numeric_formats", {}).get(ref)
+        if numeric_format:
+            ws[ref].number_format = numeric_format
     for range_text in sheet["inputs"]:
         for row in ws[range_text]:
             for cell in row:
@@ -685,6 +908,11 @@ def _existing_workbook_valid(path: Path, spec: dict[str, Any]) -> bool:
                             return False
             if spec_has_formulas and formula_count == 0:
                 return False
+            # Structural checks are not enough: a workbook with invalid,
+            # circular or text-operand formulas must be regenerated from the
+            # spec (the audited 22 Dec workbook passed structure but failed here).
+            if check_workbook_formulas(path):
+                return False
             return True
         finally:
             workbook.close()
@@ -695,6 +923,11 @@ def _existing_workbook_valid(path: Path, spec: dict[str, Any]) -> bool:
 def generate(spec: dict[str, Any], output: Path) -> dict[str, Any]:
     from openpyxl import Workbook
     from openpyxl.styles import Border, Font, PatternFill, Side
+
+    # Independent calculation first: every formula must parse/evaluate cleanly
+    # and every expected value in the spec must match before anything is written.
+    cells_model = _spec_cells(spec)
+    verified_checks = _verify_calculations(spec, cells_model)
 
     workbook = Workbook()
     workbook.remove(workbook.active)
@@ -714,7 +947,20 @@ def generate(spec: dict[str, Any], output: Path) -> dict[str, Any]:
     tmp_path = output.with_name(f".{output.name}.tmp")
     workbook.save(tmp_path)
     os.replace(tmp_path, output)
-    return _verify_workbook(output, spec)
+    summary = _verify_workbook(output, spec)
+    written_issues = check_workbook_formulas(output)
+    if written_issues:
+        raise SpecError(
+            "written workbook failed formula verification: " + "; ".join(written_issues[:5])
+        )
+    summary["evaluated_formulas"] = sum(
+        1
+        for cells in cells_model.values()
+        for value in cells.values()
+        if isinstance(value, str) and value.startswith("=")
+    )
+    summary["verified_checks"] = verified_checks
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -736,6 +982,8 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as exc:
             raise SpecError(f"cannot read specification: {type(exc).__name__}") from exc
         spec = validate_spec(raw)
+        cells_model = _spec_cells(spec)
+        verified_checks = _verify_calculations(spec, cells_model)
         if args.validate_only:
             print(
                 json.dumps(
@@ -743,6 +991,7 @@ def main(argv: list[str] | None = None) -> int:
                         "ok": True,
                         "status": "validated",
                         "sheets": [s["name"] for s in spec["sheets"]],
+                        "verified_checks": verified_checks,
                     }
                 )
             )
@@ -776,6 +1025,8 @@ def main(argv: list[str] | None = None) -> int:
                     "output": str(output),
                     "sheets": summary["sheets"],
                     "formulas": summary["formulas"],
+                    "evaluated_formulas": summary.get("evaluated_formulas", 0),
+                    "verified_checks": summary.get("verified_checks", 0),
                 }
             )
         )

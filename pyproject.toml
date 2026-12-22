@@ -94,6 +94,7 @@ module = [
     "yaml.*",
     # Optional MCP SDK is imported lazily and intentionally absent from the runtime venv.
     "mcp.*",
+    "openpyxl.*",
 ]
 ignore_missing_imports = true
 

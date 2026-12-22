@@ -101,6 +101,7 @@ def test_dockerfile_excludes_secrets_and_non_runtime_paths() -> None:
                 (
                     "deploy/phase05-acceptance/run_acceptance.py",
                     "deploy/phase05-acceptance/sahayak_workbook.py",
+                    "deploy/phase05-acceptance/sahayak_sheetcalc.py",
                 )
             ), f"unexpected acceptance file copied: {line}"
         assert "tests/" not in line and "docs/" not in line, f"dev docs/tests copied: {line}"

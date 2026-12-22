@@ -228,6 +228,10 @@ def _sandbox_script_sources() -> tuple[tuple[Path, str], ...]:
             ROOT / "deploy" / "phase05-acceptance" / "sahayak_workbook.py",
             "/opt/sahayak/sahayak_workbook.py",
         ),
+        (
+            ROOT / "deploy" / "phase05-acceptance" / "sahayak_sheetcalc.py",
+            "/opt/sahayak/sahayak_sheetcalc.py",
+        ),
     )
 
 

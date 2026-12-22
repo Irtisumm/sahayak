@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
 
-from apps.task_records import TASK_SCHEMA, TaskSnapshot
+from apps.task_records import TASK_SCHEMA, TaskSnapshot, chain_inventory_from
 from core.db.models import ChannelIdentity, Task
 
 if TYPE_CHECKING:
@@ -98,6 +98,7 @@ def _to_snapshot(task: Task) -> TaskSnapshot:
         inherited_stages_done=tuple(
             str(item) for item in (plan.get("inherited_stages_done") or [])
         ),
+        chain_inventory=chain_inventory_from(plan, result, task_id=task.id),
     )
 
 
