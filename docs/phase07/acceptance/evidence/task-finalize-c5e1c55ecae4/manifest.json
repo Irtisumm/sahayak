@@ -1,0 +1,293 @@
+{
+  "schema": "sahayak.acceptance.task.v1",
+  "run_id": "20261220-153556-b4fb",
+  "mode": "live",
+  "status": "completed",
+  "task": {
+    "number": 0,
+    "key": "task-finalize-c5e1c55ecae4",
+    "title": "Custom task: task-finalize-c5e1c55ecae4",
+    "prompt": "/workspace-এ আগের সংশোধিত গবেষণা উপকরণ সিড করা আছে: university_data.json (১৫টি বিশ্ববিদ্যালয়ের সংশোধিত ডেটা), generate_pdf.py (fpdf2; university_data.json থেকে report.pdf বানায়), generate_excel.py (openpyxl; university_data.json থেকে university_comparison.xlsx বানায়), report.pdf ও university_comparison.xlsx (পুরনো/আংশিক), application_roadmap.md।\n\nনতুন করে গবেষণা করো না, স্ক্রিপ্ট নতুন করে লেখো না। ছোট ও সংক্ষিপ্ত ধাপে (~১০-১২টি টুল কলে) কাজ শেষ করো; বড় ফাইল cat/print করো না।\n\nধাপ:\n১) `python3 generate_pdf.py` চালিয়ে report.pdf নতুন করে তৈরি করো (১৫টি বিশ্ববিদ্যালয়) এবং `python3 generate_excel.py` চালিয়ে university_comparison.xlsx পুনরায় তৈরি করো। কোনো স্ক্রিপ্ট হালকা ভুলে ব্যর্থ হলে ন্যূনতম ঠিক করো।\n২) bengali_summary.py নামে ছোট স্ক্রিপ্ট লেখো যা fpdf2 দিয়ে এক পাতার বাংলা সারসংক্ষেপ PDF বানায়:\n   - pdf.add_font(\"NotoSansBengali\", \"\", \"/usr/local/share/fonts/sahayak-bengali/NotoSansBengali-Regular.ttf\")\n   - pdf.set_font(\"NotoSansBengali\", size=13); pdf.set_text_shaping(True)\n   - বিষয়বস্তু (বাংলায়, ১০-১২ লাইন): রিপোর্টের উদ্দেশ্য; ১৫টি জার্মান পাবলিক বিশ্ববিদ্যালয়ের ইংরেজি-ভাষার Cybersecurity মাস্টার্স; সংশোধনসমূহ — HPI (বেসরকারি প্রতিষ্ঠান) বাদ দেওয়া হয়েছে, TU Berlin-এর প্রোগ্রামের নাম \"M.Sc. Computer Science (Informatik)\" করা হয়েছে, যাচাই না হওয়া তথ্য [unverified] চিহ্নিত; সতর্কতা: আবেদনের আগে অফিসিয়াল ওয়েবসাইটে যাচাই করুন।\n   আউটপুট: /workspace/bengali_summary.pdf\n৩) একই স্ক্রিপ্টে (বা corrections.py) ইংরেজি \"Corrections\" পাতা বানাও (Helvetica; শিরোনাম + ৪-৫ বুলেট: HPI row removed — private institution; TU Berlin program renamed to M.Sc. Computer Science (Informatik); URLs/data that could not be verified are marked [unverified]; no new university added because no official English-taught cybersecurity master's page could be verified) → /workspace/corrections.pdf।\n৪) pypdf দিয়ে নতুন report.pdf তৈরি করো: প্রথমে bengali_summary.pdf-এর পাতা, তারপর generate_pdf.py-এর তৈরি report.pdf-এর সব পাতা, শেষে corrections.pdf-এর পাতা (PdfWriter)।\n৫) application_roadmap.md-এর একেবারে শুরুতে এই নোট যোগ করো:\n   \"> **Corrections (2026-12-20):** HPI (private institution) removed from the university list; TU Berlin programme corrected to M.Sc. Computer Science (Informatik); items that could not be verified from official pages are marked [unverified].\"\n৬) যাচাই করো: report.pdf খোলে, পাতার সংখ্যা আগের ১৫-এর চেয়ে বেশি (বাংলা সারসংক্ষেপ + Corrections যোগ হয়েছে), PDF-এ NotoSansBengali ফন্ট এমবেড আছে, বাংলা লেখা আছে (বক্স নয়), university_comparison.xlsx খোলে (১৫টি সারি)। বড় আউটপুট ছাপিও না — শুধু ছোট যাচাই ফলাফল।\n\nশেষ উত্তরে সংক্ষেপে বলো কী তৈরি ও যাচাই হলো।\n\n\nRuntime rules for this task: work only inside /workspace. Never write to /tmp or any other path outside /workspace. For research, use the available web-search or research tools first; do not substitute ad-hoc scraping for a search tool unless no search tool is available. Never save an empty, blocked, or unrelated page as a source. Write the final report or deliverable under /workspace and include full https:// source URLs for every factual source you rely on.\nEgress fallback protocol (general, applies to every research task): if a page fails to load in the browser (chrome-error, blank, or timeout), do NOT conclude the site blocks you. Retry the same URL with a plain Python HTTP fetch (python3 urllib/urllib.request) — Python's HTTP stack usually succeeds where the browser engine cannot. Parse the fetched HTML for the facts you need. If python itself fails to resolve the hostname ('Name or service not known'), sleep a few seconds and retry once before giving up on that host, and look for the same facts on a different official host instead of declaring the topic blocked. Only after BOTH the browser and a python fetch fail may you record a source as inaccessible, and quote the actual HTTP status/error you received. Never present from-memory knowledge as verified; label every unverified item explicitly and say which sources could not be fetched.\nDeliverable rule (applies even when research is partly blocked): you MUST still write the requested deliverable files under /workspace before finishing. A clearly-labeled partial deliverable — verified rows with sources, unverified rows explicitly marked '[unverified]', plus a section listing every URL you attempted and the exact error each returned — is a success. Ending the task without the requested files is a failure. Prepare the PDF/Excel/report tooling early (python with the preinstalled libraries) and fill it with whatever you have verified, rather than abandoning the deliverables when live sources are blocked.\nTime budget rule: finish collecting data by roughly HALF of your available runtime, then stop collecting and write the deliverables with what you have. Do not let fetching consume the entire session - a complete deliverable built from partial verified data beats an exhausted session with no files.\nLarge-write rule: never emit one enormous tool call. Create each deliverable with a short first write (a header or the generator script), then extend it with follow-up appends of a few thousand characters each. A single very large write can be cut off mid-action and the whole deliverable is lost; several small writes always land.\nContext budget rule: the conversation has a hard size limit, and every tool result counts against it - pages fetched one at a time through browser or shell tools exhaust the session before the deliverables exist. For multi-page research, write ONE python batch script that fetches every candidate URL, strips the HTML down to text, extracts only the fields you need (program, deadlines, tuition, language requirement, ...), and writes a compact JSON file (at most a few hundred characters per source). Run that script once and continue the task from the JSON only. browser_exec is the most context-expensive tool: use it only for pages that genuinely need JavaScript rendering, and even then save the page to a file and print only the extracted lines. Never let a terminal command dump a whole HTML page - redirect large output to a file and print just the counts and lines you need.\nPDF font rule: a Bengali-capable font may or may not be installed in this image. Check first: `fc-list | grep -i bengali` and look for /usr/local/share/fonts/sahayak-bengali/NotoSansBengali-Regular.ttf (plus -Bold.ttf). For Bengali text in a PDF use fpdf2 with HarfBuzz shaping (uharfbuzz is installed): pdf.add_font('NotoSansBengali', '', path); pdf.set_font('NotoSansBengali', size=...); pdf.set_text_shaping(True) - this shapes matras and conjuncts correctly. Do NOT render Bengali with ReportLab's TTFont (no complex-script shaping: vowel signs and conjuncts appear in the wrong order); ReportLab is fine for English-only PDFs. If no Bengali font is installed, write the PDF entirely in English (tables, headers, sources) and put any Bengali summary in the accompanying Markdown file instead. Never ship a PDF whose text renders as ■ characters.\nConcrete time budget for THIS session: about 3000 seconds of wall-clock in total. Plan backwards from it: finish data collection by roughly 40% of that time, and reserve the remaining 60% for writing, running and verifying the deliverable files. When in doubt, stop researching and start writing.",
+    "toolsets": "file,terminal,skills,browser"
+  },
+  "image": "hermes-worker:zk4417-browser",
+  "container": "acc-20261220-153556-b4fb-t0",
+  "model": "sahayak-qwen37-flash",
+  "bridge_url": "http://host.docker.internal:8791/v1",
+  "worker_network": "bridge",
+  "research_proxy": "http://sahayak-research-proxy.railway.internal:3128",
+  "persistent_skills_dir": "/workspace/skills",
+  "started_at": "2026-12-20T15:35:56Z",
+  "finished_at": "2026-12-20T15:39:24Z",
+  "duration_seconds": 208.111,
+  "error": null,
+  "validation": {
+    "ok": true,
+    "checks": [
+      {
+        "name": "custom:artifacts",
+        "ok": true,
+        "detail": "9/9 non-empty artifact(s)"
+      },
+      {
+        "name": "custom:requested_pdf",
+        "ok": true,
+        "detail": "PDF deliverable required"
+      },
+      {
+        "name": "custom:requested_xlsx",
+        "ok": true,
+        "detail": "XLSX deliverable required"
+      },
+      {
+        "name": "custom:bengali_summary.pdf:pdf:header",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "custom:bengali_summary.pdf:pdf:eof",
+        "ok": true,
+        "detail": "trailer present"
+      },
+      {
+        "name": "custom:bengali_summary.pdf:pdf:page",
+        "ok": true,
+        "detail": "page object"
+      },
+      {
+        "name": "custom:corrections.pdf:pdf:header",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "custom:corrections.pdf:pdf:eof",
+        "ok": true,
+        "detail": "trailer present"
+      },
+      {
+        "name": "custom:corrections.pdf:pdf:page",
+        "ok": true,
+        "detail": "page object"
+      },
+      {
+        "name": "custom:report.pdf:pdf:header",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "name": "custom:report.pdf:pdf:eof",
+        "ok": true,
+        "detail": "trailer present"
+      },
+      {
+        "name": "custom:report.pdf:pdf:page",
+        "ok": true,
+        "detail": "page object"
+      },
+      {
+        "name": "custom:university_comparison.xlsx:xlsx",
+        "ok": true,
+        "detail": "OOXML parts ok"
+      },
+      {
+        "name": "validation:all",
+        "ok": true,
+        "detail": ""
+      }
+    ]
+  },
+  "hermes": {
+    "exit_code": 0,
+    "requests_upper": 36,
+    "tokens": {
+      "input": 932348,
+      "output": 8127,
+      "total": 940475,
+      "cache_read": 0,
+      "cache_write": 0
+    },
+    "tool_names": [
+      "read_file",
+      "read_file",
+      "read_file",
+      "read_file",
+      "read_file",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "terminal",
+      "search_files",
+      "patch",
+      "terminal",
+      "terminal",
+      "patch",
+      "patch",
+      "terminal",
+      "terminal",
+      "terminal",
+      "patch",
+      "patch",
+      "terminal",
+      "write_file",
+      "terminal",
+      "patch",
+      "terminal",
+      "write_file",
+      "terminal",
+      "patch",
+      "patch",
+      "read_file",
+      "patch",
+      "read_file",
+      "terminal",
+      "terminal"
+    ],
+    "tool_errors": [
+      "terminal",
+      "terminal",
+      "patch",
+      "terminal",
+      "terminal"
+    ],
+    "frames": 72,
+    "final_text": "All done. Here's what was created and verified:\n\n**Files modified/created:**\n- **report.pdf** — 16 pages (bengali summary + 15 universities from generate_pdf.py + corrections page). NotoSansBengali font embedded, Bengali text renders properly (530 Bengali characters).\n- **university_comparison.xlsx** — regenerated fresh with openpyxl; Universitiest sheet has exactly 15 data rows + Summary sheet.\n- **bengali_summary.pdf** — 1-page Bengali summary (fpdf2 + HarfBuzz shaping), covers purpose, 15 public universities, corrections list, and warning to verify officially.\n- **corrections.pdf** — 1-page English corrections note (Helvetica): HPI removed, TU Berlin renamed, [unverified] labels explained, no new university added.\n- **application_roadmap.md** — correction note appended at the top as a blockquote.\n\n**Minor fix applied to generate_pdf.py:** stripped non-latin-1 characters (`€`, `ü`, em-dashes) from JSON data via a `sanitize_entry()` function so Helvetica core fonts render cleanly."
+  },
+  "spend": {
+    "ledger": "/workspace/ledger.json",
+    "before": {
+      "path": "/workspace/ledger.json",
+      "available": false,
+      "used_requests": 0,
+      "used_input": 0,
+      "used_output": 0,
+      "used_cost": 0.0,
+      "exhausted": false,
+      "error": "FileNotFoundError"
+    },
+    "after": {
+      "path": "/workspace/ledger.json",
+      "available": false,
+      "used_requests": 0,
+      "used_input": 0,
+      "used_output": 0,
+      "used_cost": 0.0,
+      "exhausted": false,
+      "error": "FileNotFoundError"
+    },
+    "delta": {
+      "available": false,
+      "delta_requests": null,
+      "delta_input": null,
+      "delta_output": null,
+      "delta_cost": null
+    },
+    "available": false,
+    "delta_requests": null,
+    "delta_input": null,
+    "delta_output": null,
+    "delta_cost": null
+  },
+  "files": [
+    {
+      "path": "application_roadmap.md",
+      "size": 20866,
+      "sha256": "2fdd2ea3bbd6dee8cb6573b65858a277fdcb4ab21bdff965884c2e5d91e6c1f3"
+    },
+    {
+      "path": "bengali_summary.pdf",
+      "size": 19141,
+      "sha256": "3b06c972716cb0ea7d77a1213a795069d4ccb21cf4e60865ad94061a67b8bafe"
+    },
+    {
+      "path": "bengali_summary.py",
+      "size": 4076,
+      "sha256": "9a47109bd14b56ffa1644656544bf24c9d2bf12eb29fc9c13265c649c5f27257"
+    },
+    {
+      "path": "corrections.pdf",
+      "size": 1554,
+      "sha256": "6b0610e4265341cee839f55979e26e7877ebb6954b04584531f5bb07497a4124"
+    },
+    {
+      "path": "generate_excel.py",
+      "size": 5198,
+      "sha256": "488141b23f848744307393f235d22062706add4a219ad3dd172d74b725dff6d7"
+    },
+    {
+      "path": "generate_pdf.py",
+      "size": 16933,
+      "sha256": "4712c12a90d7e41e53476786e5d98f9033e7c80f975f64ae47010a81f3b0255d"
+    },
+    {
+      "path": "report.pdf",
+      "size": 39578,
+      "sha256": "c559f0f0e0b3af88d88eaa9ffe6c3194a9b61314cbeafae47fd6724464acd61f"
+    },
+    {
+      "path": "university_comparison.xlsx",
+      "size": 10032,
+      "sha256": "be79aedb5007eeca28bda09e853a647badb75001817ee2fe1f60cb7e15f5051e"
+    },
+    {
+      "path": "university_data.json",
+      "size": 10015,
+      "sha256": "20db9195367f91c17f80bc82cb79e531aca920695f6d317dd58d4593ed9676e1"
+    }
+  ],
+  "files_count": 9,
+  "files_bytes": 127393,
+  "evidence_notes": [],
+  "session": {
+    "dir": "_sessions/task-finalize-c5e1c55ecae4"
+  },
+  "ok": true,
+  "summary": "All done. Here's what was created and verified:\n\n**Files modified/created:**\n- **report.pdf** — 16 pages (bengali summary + 15 universities from generate_pdf.py + corrections page). NotoSansBengali font embedded, Bengali text renders properly (530 Bengali characters).\n- **university_comparison.xlsx** — regenerated fresh with openpyxl; Universitiest sheet has exactly 15 data rows + Summary sheet.\n- **bengali_summary.pdf** — 1-page Bengali summary (fpdf2 + HarfBuzz shaping), covers purpose, 15 public universities, corrections list, and warning to verify officially.\n- **corrections.pdf** — 1-page English corrections note (Helvetica): HPI removed, TU Berlin renamed, [unverified] labels explained, no new university added.\n- **application_roadmap.md** — correction note appended at the top as a blockquote.\n\n**Minor fix applied to generate_pdf.py:** stripped non-latin-1 characters (`€`, `ü`, em-dashes) from JSON data via a `sanitize_entry()` function so Helvetica core fonts render cleanly.",
+  "artifacts": [
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/application_roadmap.md",
+      "size": 20866,
+      "sha256": "2fdd2ea3bbd6dee8cb6573b65858a277fdcb4ab21bdff965884c2e5d91e6c1f3"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/bengali_summary.pdf",
+      "size": 19141,
+      "sha256": "3b06c972716cb0ea7d77a1213a795069d4ccb21cf4e60865ad94061a67b8bafe"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/bengali_summary.py",
+      "size": 4076,
+      "sha256": "9a47109bd14b56ffa1644656544bf24c9d2bf12eb29fc9c13265c649c5f27257"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/corrections.pdf",
+      "size": 1554,
+      "sha256": "6b0610e4265341cee839f55979e26e7877ebb6954b04584531f5bb07497a4124"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/generate_excel.py",
+      "size": 5198,
+      "sha256": "488141b23f848744307393f235d22062706add4a219ad3dd172d74b725dff6d7"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/generate_pdf.py",
+      "size": 16933,
+      "sha256": "4712c12a90d7e41e53476786e5d98f9033e7c80f975f64ae47010a81f3b0255d"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/report.pdf",
+      "size": 39578,
+      "sha256": "c559f0f0e0b3af88d88eaa9ffe6c3194a9b61314cbeafae47fd6724464acd61f"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/university_comparison.xlsx",
+      "size": 10032,
+      "sha256": "be79aedb5007eeca28bda09e853a647badb75001817ee2fe1f60cb7e15f5051e"
+    },
+    {
+      "path": "/data/sahayak/agent-tasks/task-finalize-c5e1c55ecae4/university_data.json",
+      "size": 10015,
+      "sha256": "20db9195367f91c17f80bc82cb79e531aca920695f6d317dd58d4593ed9676e1"
+    }
+  ]
+}

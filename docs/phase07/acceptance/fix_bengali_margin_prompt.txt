@@ -1,0 +1,15 @@
+আগের রিপোর্ট কাজটি প্রায় শেষ — শুধু একটি ছোট সংশোধন দরকার।
+
+/workspace-এ সিড করা আছে: bengali_summary.py (fpdf2 স্ক্রিপ্ট), generate_pdf.py, university_data.json, report.pdf (সর্বশেষ সংশোধিত), bengali_summary.pdf, corrections.pdf এবং অন্য ফাইলগুলো।
+
+সমস্যা: report.pdf-এর প্রথম পাতার বাংলা সারসংক্ষেপের কয়েকটি লাইন ডান মার্জিন ছাড়িয়ে কেটে গেছে, কারণ স্ক্রিপ্টে `pdf.cell(...)` ব্যবহার করা হয়েছে (cell কখনো wrap করে না)।
+
+প্রথমে /workspace/skills/bengali-pdf-report/SKILL.md (প্রচারিত skill) পড়ে নাও এবং তার নির্দেশনা অনুযায়ী কাজ করো।
+তারপর সংক্ষেপে (~৮-১০টি টুল কলে):
+১) bengali_summary.py ঠিক করো যেন প্রতিটি অনুচ্ছেদ `pdf.multi_cell(0, 8, text=...)` দিয়ে লেখা হয় (NotoSansBengali ফন্ট ও set_text_shaping(True) আগের মতোই থাকবে) — সব লাইন মার্জিনের ভেতরে থাকবে, কিছুই কাটা পড়বে না।
+২) `python3 bengali_summary.py` চালিয়ে bengali_summary.pdf নতুন করে বানাও।
+৩) `python3 generate_pdf.py` চালিয়ে ইংরেজি report.pdf নতুন করে বানাও।
+৪) pypdf দিয়ে report.pdf পুনর্গঠন করো: প্রথমে নতুন bengali_summary.pdf-এর পাতা, তারপর ইংরেজি রিপোর্টের সব পাতা, শেষে corrections.pdf-এর পাতা (PdfWriter; শেষে টেম্প ফাইল বদলে report.pdf করো)।
+৫) যাচাই করো: report.pdf খোলে, পাতার সংখ্যা ১৬ বা তার বেশি, প্রথম পাতার লেখা মার্জিনের ভেতরে (ডান দিকে কাটা নেই), PDF-এ NotoSansBengali এমবেড আছে। বড় আউটপুট ছাপিও না।
+
+শেষ উত্তরে সংক্ষেপে বলো কী ঠিক করলে ও যাচাই ফলাফল।

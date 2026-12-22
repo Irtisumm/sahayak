@@ -1,0 +1,18 @@
+/workspace-এ আগের সংশোধিত গবেষণা উপকরণ সিড করা আছে: university_data.json (১৫টি বিশ্ববিদ্যালয়ের সংশোধিত ডেটা), generate_pdf.py (fpdf2; university_data.json থেকে report.pdf বানায়), generate_excel.py (openpyxl; university_data.json থেকে university_comparison.xlsx বানায়), report.pdf ও university_comparison.xlsx (পুরনো/আংশিক), application_roadmap.md।
+
+নতুন করে গবেষণা করো না, স্ক্রিপ্ট নতুন করে লেখো না। ছোট ও সংক্ষিপ্ত ধাপে (~১০-১২টি টুল কলে) কাজ শেষ করো; বড় ফাইল cat/print করো না।
+
+ধাপ:
+১) `python3 generate_pdf.py` চালিয়ে report.pdf নতুন করে তৈরি করো (১৫টি বিশ্ববিদ্যালয়) এবং `python3 generate_excel.py` চালিয়ে university_comparison.xlsx পুনরায় তৈরি করো। কোনো স্ক্রিপ্ট হালকা ভুলে ব্যর্থ হলে ন্যূনতম ঠিক করো।
+২) bengali_summary.py নামে ছোট স্ক্রিপ্ট লেখো যা fpdf2 দিয়ে এক পাতার বাংলা সারসংক্ষেপ PDF বানায়:
+   - pdf.add_font("NotoSansBengali", "", "/usr/local/share/fonts/sahayak-bengali/NotoSansBengali-Regular.ttf")
+   - pdf.set_font("NotoSansBengali", size=13); pdf.set_text_shaping(True)
+   - বিষয়বস্তু (বাংলায়, ১০-১২ লাইন): রিপোর্টের উদ্দেশ্য; ১৫টি জার্মান পাবলিক বিশ্ববিদ্যালয়ের ইংরেজি-ভাষার Cybersecurity মাস্টার্স; সংশোধনসমূহ — HPI (বেসরকারি প্রতিষ্ঠান) বাদ দেওয়া হয়েছে, TU Berlin-এর প্রোগ্রামের নাম "M.Sc. Computer Science (Informatik)" করা হয়েছে, যাচাই না হওয়া তথ্য [unverified] চিহ্নিত; সতর্কতা: আবেদনের আগে অফিসিয়াল ওয়েবসাইটে যাচাই করুন।
+   আউটপুট: /workspace/bengali_summary.pdf
+৩) একই স্ক্রিপ্টে (বা corrections.py) ইংরেজি "Corrections" পাতা বানাও (Helvetica; শিরোনাম + ৪-৫ বুলেট: HPI row removed — private institution; TU Berlin program renamed to M.Sc. Computer Science (Informatik); URLs/data that could not be verified are marked [unverified]; no new university added because no official English-taught cybersecurity master's page could be verified) → /workspace/corrections.pdf।
+৪) pypdf দিয়ে নতুন report.pdf তৈরি করো: প্রথমে bengali_summary.pdf-এর পাতা, তারপর generate_pdf.py-এর তৈরি report.pdf-এর সব পাতা, শেষে corrections.pdf-এর পাতা (PdfWriter)।
+৫) application_roadmap.md-এর একেবারে শুরুতে এই নোট যোগ করো:
+   "> **Corrections (2026-12-20):** HPI (private institution) removed from the university list; TU Berlin programme corrected to M.Sc. Computer Science (Informatik); items that could not be verified from official pages are marked [unverified]."
+৬) যাচাই করো: report.pdf খোলে, পাতার সংখ্যা আগের ১৫-এর চেয়ে বেশি (বাংলা সারসংক্ষেপ + Corrections যোগ হয়েছে), PDF-এ NotoSansBengali ফন্ট এমবেড আছে, বাংলা লেখা আছে (বক্স নয়), university_comparison.xlsx খোলে (১৫টি সারি)। বড় আউটপুট ছাপিও না — শুধু ছোট যাচাই ফলাফল।
+
+শেষ উত্তরে সংক্ষেপে বলো কী তৈরি ও যাচাই হলো।
