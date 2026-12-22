@@ -1,0 +1,19 @@
+/workspace/expense-manager-v2 ফোল্ডারে Expense Management App v2-এর হালনাগাদ কোড, টেস্ট ও dist তৈরি হয়ে গেছে (build সফল, ১৪/১৪ টেস্ট পাস — build_output.txt ও test_output.txt দেখুন)। শুধু বাকি ধাপগুলো সম্পন্ন করো।
+
+গুরুত্বপূর্ণ: ছোট ছোট কমান্ড ব্যবহার করো এবং প্রতিটি ঝুঁকিপূর্ণ কমান্ডের আগে `timeout` দাও (যেমন `timeout 30 ...`); দীর্ঘ চলমান সার্ভার কখনো ফোরগ্রাউন্ডে চালাবে না — `setsid nohup node dist/server.js > server.log 2>&1 < /dev/null &` দিয়ে চালাও এবং পরের কমান্ড আলাদা রাখো। ~৬-৮টি টুল কলে শেষ করো; বড় ফাইল print করো না।
+
+১) সার্ভার চালাও: `cd /workspace/expense-manager-v2 && setsid nohup node dist/server.js > server.log 2>&1 < /dev/null & sleep 1; head -3 server.log`
+২) আলাদা কমান্ডে যাচাই করো (`timeout 20 curl ...`):
+   - `curl -s -X POST http://localhost:3000/api/expenses -H "Content-Type: application/json" -d '{"category":"Food","amount":120,"date":"2026-12-22","note":"test"}'`
+   - `curl -s http://localhost:3000/api/expenses`
+   - `curl -s http://localhost:3000/api/summary/monthly`
+   - `curl -s http://localhost:3000/api/export`
+   - এবং export করা JSON দিয়ে `POST /api/import`
+   ফলাফল সংক্ষেপে `/workspace/expense-manager-v2/server_check.txt`-এ সংরক্ষণ করো।
+৩) `timeout 40 chromium --headless --no-sandbox --disable-gpu --window-size=1280,900 --screenshot=/workspace/expense-manager-v2/preview.png http://localhost:3000/` চালাও; নিশ্চিত করো preview.png তৈরি হয়েছে (সাইজ > ১০ KB)।
+৪) `cd /workspace && timeout 60 zip -r expense-manager-v2.zip expense-manager-v2 -x 'expense-manager-v2/node_modules/*'` (zip না থাকলে python zipfile দিয়ে বানাও)।
+৫) `expense-manager-v2/CHANGELOG.md`-এ নতুন সংস্করণের সেকশন যোগ করো (monthly summary, export/import API, UI প্যানেল, ১৪ টেস্ট) এবং `expense-manager-v2/PREVIEW.md` হালনাগাদ করো (চালানোর নিয়ম, নতুন এন্ডপয়েন্ট তালিকা, ফিচার, preview.png)।
+৬) শেষে আলাদা কমান্ডে সার্ভার বন্ধ করো: `pkill -f "node dist/server.js" || true`
+৭) যাচাই: build_output.txt, test_output.txt, server_check.txt, preview.png, expense-manager-v2.zip, CHANGELOG.md, PREVIEW.md সব আছে ও খালি নয়।
+
+শেষ উত্তরে সংক্ষেপে ফলাফল বলো।

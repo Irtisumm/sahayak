@@ -1,0 +1,13 @@
+/workspace/expense-manager-v2 ফোল্ডারে Expense Management App v2-এর হালনাগাদ কাজ চলছে (সিড করা): src/storage.ts, src/service.ts, src/server.ts, public/index.html, public/app.js, test/expenses.test.ts এবং package.json, tsconfig.json, dist/* । আগের ধাপে কোড যোগ করা হয়েছে কিন্তু build/test/preview যাচাই সম্পূর্ণ হয়নি।
+
+ছোট ও সংক্ষিপ্ত ধাপে (~১০-১২টি টুল কলে) কাজ শেষ করো; বড় ফাইল print করো না।
+
+১) `cd /workspace/expense-manager-v2 && npm install --no-audit --no-fund` (দরকার হলে) তারপর `npx tsc --noEmit` চালাও; TypeScript ত্রুটি থাকলে ন্যূনতম ঠিক করো (যেমন ESM-এ `require` ব্যবহার ইত্যাদি)। সফল build-এর আউটপুট build_output.txt-এ সংরক্ষণ করো।
+২) `npm test` (package.json-এর test স্ক্রিপ্ট) চালিয়ে সব টেস্ট পাস করাও (মোট কমপক্ষে ৯টি টেস্ট থাকবে — monthly summary, export/import সহ)। আউটপুট test_output.txt-এ সংরক্ষণ করো।
+৩) `npx tsc` দিয়ে dist/ তৈরি করো; তারপর ব্যাকগ্রাউন্ডে সার্ভার চালাও (`nohup node dist/server.js > server.log 2>&1 &` বা equivalent), `curl` দিয়ে যাচাই করো: POST /api/expenses (একটি খরচ যোগ), GET /api/expenses, GET /api/summary/monthly, GET /api/export, POST /api/import। ফলাফল সংক্ষেপে server_check.txt-এ রাখো।
+৪) সার্ভার চলাকালীন headless Chromium দিয়ে UI-এর স্ক্রিনশট নাও: `chromium --headless --no-sandbox --disable-gpu --window-size=1280,900 --screenshot=/workspace/preview.png http://localhost:3000/` ।
+৫) `/workspace/expense-manager-v2.zip` তৈরি করো: `cd /workspace && zip -r expense-manager-v2.zip expense-manager-v2 -x 'expense-manager-v2/node_modules/*' -x 'expense-manager-v2/.npmrc'` (zip না থাকলে python zipfile দিয়ে বানাও)।
+৬) `expense-manager-v2/CHANGELOG.md`-এ নতুন সংস্করণের সেকশন যোগ করো (monthly summary, export/import API, UI প্যানেল, টেস্ট) এবং `expense-manager-v2/PREVIEW.md` হালনাগাদ করো (কীভাবে চালাবে, নতুন এন্ডপয়েন্ট তালিকা, ফিচার)।
+৭) `.npmrc` ফাইলটি মুছে দাও (থাকলে)। যাচাই করো: build_output.txt, test_output.txt, server_check.txt, preview.png, zip, CHANGELOG.md, PREVIEW.md সব আছে ও খালি নয়।
+
+শেষ উত্তরে সংক্ষেপে ফলাফল (টেস্ট সংখ্যা, যাচাই) বলো।
