@@ -294,6 +294,18 @@ def test_runner_excludes_state_from_artifacts_and_reports_state(tmp_path: Path) 
     assert ok is True
 
 
+def test_railway_image_packages_the_workbook_generator_and_runner_scripts() -> None:
+    dockerfile = (ROOT / "Dockerfile.railway").read_text(encoding="utf-8")
+    assert (
+        "COPY --chown=10001:10001 deploy/phase05-acceptance/sahayak_workbook.py"
+        " /app/deploy/phase05-acceptance/sahayak_workbook.py"
+    ) in dockerfile
+    assert "deploy/phase05-acceptance/run_acceptance.py" in dockerfile
+    assert "deploy/railway/sandbox_checkpoint_task.py" in dockerfile
+    dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "!deploy/phase05-acceptance/sahayak_workbook.py" in dockerignore
+
+
 def test_generator_ships_into_the_worker_writable_state_dir() -> None:
     # The worker container runs as UID 10001 and cannot mkdir under /opt, so
     # the generator is copied into the internal state/ working-memory dir.
