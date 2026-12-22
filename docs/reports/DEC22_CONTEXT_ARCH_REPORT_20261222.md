@@ -167,3 +167,37 @@ unchanged · all four rolling API limits unchanged.
 
 Commit + deploy-dir refresh prepared. **Awaiting owner authorization before
 deploying to `sahaya-prod`.**
+
+## 8 · Deployment record (2026-12-22, owner-authorized)
+
+- **Active deployment:** `cb82f313-94f7-4746-8539-67df618ab401` (SUCCESS)
+  from commit `53ebc01` (91aa120 + Railway image packaging fix for
+  `sahayak_workbook.py`). First deployment `91e797ab-16fc-464d-a39e-31136826542a`
+  of 91aa120 went SUCCESS but post-deploy verification found the workbook
+  generator absent from `/app`; the Dockerfile COPY line was added and the
+  service redeployed; `91e797ab` is REMOVED.
+- **Rollback point:** previous deployment `905060c9-e019-4e40-8fcd-a6e8aea5b2d5`
+  (source era of `1100ae04`), restorable with `railway down`; DB backup
+  `/data/sahayak/backups/pre-91aa120-20261222-125445Z.db` (1,830,912 B,
+  sha256 `ba6d884c…`, integrity ok, counts match).
+- **Post-deploy verification:** all 7 deployed source files match HEAD blobs;
+  DB integrity ok and all table counts identical to pre-deploy (tasks 51,
+  outbox 574, messages 20, events 239, approvals 6 approved, settings 6,
+  memory_chunks 180, memory_facts 26); one `apps.run_lite` process and one
+  supervisor; poller/dispatcher/scheduler running with 0 errors; agent tasks
+  enabled; research proxy and bridge URL unchanged; checkpoint
+  `sahaya-hermes-worker-v12` present (v2..v12 preserved); four rolling limits
+  and ledger unchanged (2000/30M/1.5M/$2.0/86400 s, per-response 16,384).
+- **Behavioural acceptance (isolated replay of the 22 Dec Bengali Amazon
+  request, synthetic chat `qa-isolated-replay-cb82f313`, scheduler stubbed for
+  the resume step):** gate decided `ask=True questions=4` with owner context;
+  4 Bengali questions delivered; full original intent persisted; zero tasks,
+  outbox rows, events or sandbox dirs created; resume returned
+  `AgentTaskAcknowledgement` (single ack owner) and scheduled once with the
+  full 410-char original request, all four deliverables, answers and the
+  no-repeat clause; pending cleared; second answer did nothing; all production
+  counts/dirs unchanged afterwards; temporary settings removed.
+- **API usage after verification:** rolling 24 h 367/2000 requests,
+  10,711,538/30,000,000 input tokens, 373,515/1,500,000 output tokens,
+  $0.36990/$2.00, 4,419 ledger events (+1 request / 1,422 input tokens for the
+  isolated clarify decision).
