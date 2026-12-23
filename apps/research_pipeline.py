@@ -47,6 +47,7 @@ RESEARCH_SCHEMA = "sahayak.phase07.research.v1"
 REPORT_FILENAME = "research_report.md"
 MIN_VERIFIED_SOURCES = 2
 DEFAULT_MAX_FETCHES = 8
+MAX_FETCHES_LIMIT = DEFAULT_MAX_FETCHES
 _MAX_QUERY_CHARS = 300
 _MAX_TOPIC_CHARS = 220
 
@@ -90,6 +91,7 @@ class FetchedPage:
     text: str = ""
     status_hint: str | None = None
     status_code: int | None = None
+    publisher: str = ""
 
 
 @dataclass(frozen=True)
@@ -227,6 +229,7 @@ def _coerce_fetched_page(result: object) -> FetchedPage:
     if isinstance(result, Mapping):
         data: Mapping[str, Any] = result
         title = data.get("title", "")
+        publisher = data.get("publisher", data.get("site_name", ""))
         text = data.get("text")
         if text is None:
             text = data.get("content", data.get("body", ""))
@@ -238,6 +241,7 @@ def _coerce_fetched_page(result: object) -> FetchedPage:
             text=text if isinstance(text, str) else "",
             status_hint=raw_hint if isinstance(raw_hint, str) else None,
             status_code=_coerce_status_code(data.get("status_code")),
+            publisher=publisher if isinstance(publisher, str) else "",
         )
     if isinstance(result, tuple):
         if len(result) == 2:
@@ -260,7 +264,11 @@ def _coerce_fetched_page(result: object) -> FetchedPage:
 def _hint_from_status_code(status_code: int) -> str | None:
     if status_code in _BLOCKED_STATUS_CODES:
         return "blocked"
-    if status_code in _EMPTY_STATUS_CODES or status_code >= 400:
+    if status_code in _EMPTY_STATUS_CODES:
+        return "empty"
+    if status_code in (408, 429) or status_code >= 500:
+        return "unavailable"
+    if status_code >= 400:
         return "empty"
     return None
 
@@ -281,7 +289,7 @@ def fetch_and_assess(url: str, topic: str, fetcher: Fetcher) -> SourceEvidence:
     try:
         raw_page = fetcher(valid_url)
     except Exception:
-        return assess_source(valid_url, "", "", cleaned_topic, status_hint="empty")
+        return assess_source(valid_url, "", "", cleaned_topic, status_hint="unavailable")
     page = _coerce_fetched_page(raw_page)
 
     evidence_url = valid_url
@@ -300,6 +308,8 @@ def fetch_and_assess(url: str, topic: str, fetcher: Fetcher) -> SourceEvidence:
         page.text,
         cleaned_topic,
         status_hint=status_hint,
+        publisher=page.publisher,
+        requested_url=valid_url,
     )
 
 
@@ -328,6 +338,11 @@ def _evidence_to_dict(evidence: SourceEvidence) -> dict[str, Any]:
         "content_sha256": evidence.content_sha256,
         "excerpt": evidence.excerpt,
         "claims": list(evidence.claims),
+        "publisher": evidence.publisher,
+        "classification": evidence.classification,
+        "retrieval_status": evidence.retrieval_status,
+        "excerpt_sha256": evidence.excerpt_sha256,
+        "requested_url": evidence.requested_url,
     }
 
 
@@ -361,16 +376,23 @@ def build_synthesis_messages(
         title = " ".join(item.title.split()) or item.url
         lines.append(f"[{index}] {title}")
         lines.append(f"URL: {item.url}")
+        lines.append(f"Publisher: {item.publisher or 'Unknown'}")
         lines.append(f"Accessed: {item.accessed_at}")
+        lines.append(f"Retrieval status: {item.retrieval_status}")
+        lines.append(f"Evidence classification: {item.classification}")
         excerpt = " ".join(item.excerpt.split())
         if excerpt:
             lines.append(f"Excerpt: {excerpt}")
+        lines.append(f"Excerpt SHA-256: {item.excerpt_sha256}")
         claims = [claim.strip() for claim in item.claims if claim.strip()]
         if claims:
             lines.append("Claim labels: " + "; ".join(claims))
         lines.append("")
 
     lines.append("Explicit gaps and uncertainty instructions:")
+    lines.append(
+        "- Retrieval qualification means only that a page was retrieved and appeared relevant; it does not establish claim truth, accuracy, authority, or currency."
+    )
     if not sources:
         lines.append(
             "- No verified sources were provided. Do not present any findings as "
@@ -484,10 +506,14 @@ def _evidence_details(evidence: Sequence[SourceEvidence]) -> list[str]:
         title = " ".join(item.title.split()) or item.url
         lines.append(f"### {title}")
         lines.append(f"- URL: {item.url}")
+        lines.append(f"- Publisher: {item.publisher or 'Unknown'}")
         lines.append(f"- Accessed: {item.accessed_at}")
+        lines.append(f"- Retrieval status: {item.retrieval_status}")
+        lines.append(f"- Evidence classification: {item.classification}")
         excerpt = " ".join(item.excerpt.split())
         if excerpt:
             lines.append(f"- Excerpt: {excerpt}")
+        lines.append(f"- Excerpt SHA-256: {item.excerpt_sha256}")
         claims = [claim.strip() for claim in item.claims if claim.strip()]
         if claims:
             lines.append("- Claim labels: " + "; ".join(claims))
@@ -506,9 +532,9 @@ def _build_partial_markdown(
         "**Status: PARTIAL — not a complete research report.**",
         "",
         (
-            f"Only {len(verified)} verified source(s) were found; at least "
-            f"{MIN_VERIFIED_SOURCES} verified sources are required before synthesis. "
-            "No unsupported findings are presented."
+            f"Only {len(verified)} relevant retrieved source(s) were found; at least "
+            f"{MIN_VERIFIED_SOURCES} are required before synthesis. Retrieval relevance "
+            "does not verify factual claims; no unsupported findings are presented."
         ),
         "",
         "## Verified sources",
@@ -520,7 +546,8 @@ def _build_partial_markdown(
     else:
         lines.append(
             "- None. No page passed the verified-source checks (non-empty, not "
-            "blocked/login, subject-relevant)."
+            "blocked/login, subject-relevant); retrieval relevance would not verify "
+            "factual claims."
         )
     lines.extend(
         [
@@ -532,7 +559,7 @@ def _build_partial_markdown(
                 f"minimum of {MIN_VERIFIED_SOURCES}."
             ),
             "- No synthesis was generated from insufficient evidence; unanswered "
-            "aspects of the topic remain gaps.",
+            "aspects and unsupported claims remain gaps.",
         ]
     )
     if rejected:
@@ -555,11 +582,12 @@ def _build_deterministic_markdown(
     lines = [
         f"# Research report: {topic}",
         "",
-        "## Verified evidence",
+        "## Retrieved relevant evidence (not fact-verified)",
         "",
         (
-            "This report lists verified source excerpts only. It was assembled "
-            "deterministically without an LLM synthesis."
+            "This report lists excerpts from retrieved, topic-relevant pages. "
+            "Relevance is not fact verification; it was assembled deterministically "
+            "without an LLM synthesis."
         ),
         "",
     ]
@@ -597,19 +625,12 @@ def _ensure_verified_sources_in_report(
 ) -> str:
     body = markdown.strip()
     missing = [
-        item
-        for item in verified
-        if item.url not in body or item.accessed_at[:10] not in body
+        item for item in verified if item.url not in body or item.accessed_at[:10] not in body
     ]
     if not missing:
         return body + "\n"
     block = render_source_list(verified)
-    return (
-        body
-        + "\n\n## Verified sources (full URLs and access dates)\n\n"
-        + block
-        + "\n"
-    )
+    return body + "\n\n## Verified sources (full URLs and access dates)\n\n" + block + "\n"
 
 
 def _attempted_urls(task_dir: Path) -> set[str]:
@@ -629,9 +650,10 @@ def _attempted_urls(task_dir: Path) -> set[str]:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(data, dict):
-                    url = data.get("url")
-                    if isinstance(url, str) and url:
-                        urls.add(url)
+                    for key in ("url", "requested_url"):
+                        url = data.get(key)
+                        if isinstance(url, str) and url:
+                            urls.add(url.casefold())
     except OSError:
         return set()
     return urls
@@ -662,8 +684,12 @@ def run_research_pipeline(
         raise TypeError("search must be callable")
     if not callable(fetcher):
         raise TypeError("fetcher must be callable")
-    if isinstance(max_fetches, bool) or not isinstance(max_fetches, int) or max_fetches < 1:
-        raise ValueError("max_fetches must be a positive integer")
+    if (
+        isinstance(max_fetches, bool)
+        or not isinstance(max_fetches, int)
+        or not 1 <= max_fetches <= DEFAULT_MAX_FETCHES
+    ):
+        raise ValueError(f"max_fetches must be an integer from 1 to {DEFAULT_MAX_FETCHES}")
     cleaned_topic = _clean_topic(topic)
     root = _resolve_task_dir(task_dir, create=True)
     queries = plan_queries(cleaned_topic)
@@ -682,7 +708,7 @@ def run_research_pipeline(
             raw_results = "" if raw_results is None else str(raw_results)
         for record in parse_search_results(raw_results):
             url = record["url"]
-            if url in seen_candidates or url in attempted:
+            if url in seen_candidates or url.casefold() in attempted:
                 continue
             try:
                 validate_source_url(url)
@@ -690,11 +716,13 @@ def run_research_pipeline(
                 continue
             seen_candidates.add(url)
             candidates.append(record)
+            if len(candidates) >= max_fetches:
+                break
+        if len(candidates) >= max_fetches:
+            break
 
     fetched: list[SourceEvidence] = []
     for record in candidates:
-        if len(fetched) >= max_fetches:
-            break
         try:
             evidence = fetch_and_assess(record["url"], cleaned_topic, fetcher)
         except ValueError:
@@ -716,9 +744,10 @@ def run_research_pipeline(
             f"{len(search_errors)} search query/queries failed and may have reduced coverage."
         )
     if rejected:
+        rejected_statuses = ", ".join(sorted({item.status for item in rejected}))
         gaps.append(
-            f"{len(rejected)} fetched page(s) were rejected as empty, blocked or "
-            "irrelevant and are not used as sources."
+            f"{len(rejected)} fetched page(s) were rejected ({rejected_statuses}) and "
+            "are not used as sources. Their claims remain unsupported."
         )
     gaps.append(
         "Evidence coverage is limited to the pages fetched; recent changes, "
@@ -787,6 +816,7 @@ def run_research_pipeline(
 
 __all__ = [
     "DEFAULT_MAX_FETCHES",
+    "MAX_FETCHES_LIMIT",
     "MIN_VERIFIED_SOURCES",
     "REPORT_FILENAME",
     "RESEARCH_SCHEMA",

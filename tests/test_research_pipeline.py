@@ -18,8 +18,10 @@ from apps.research_evidence import (
     SourceEvidence,
     assess_source,
     load_verified_sources,
+    render_source_list,
 )
 from apps.research_pipeline import (
+    DEFAULT_MAX_FETCHES,
     MIN_VERIFIED_SOURCES,
     REPORT_FILENAME,
     FetchedPage,
@@ -146,6 +148,10 @@ def test_fetch_and_assess_rejects_empty_blocked_wrong_and_invalid_pages() -> Non
             "text": "Some unrelated body",
             "status_code": 403,
         },
+        "https://example.org/challenge": FetchedPage(
+            title="Germany study information",
+            text="Germany applications are discussed. Complete the security check to continue.",
+        ),
     }
     calls: list[str] = []
 
@@ -157,6 +163,9 @@ def test_fetch_and_assess_rejects_empty_blocked_wrong_and_invalid_pages() -> Non
     assert good.status == "verified"
     assert good.url == GOOD_URL_1
     assert good.title == GOOD_TITLE_1
+    assert good.publisher == ""
+    assert good.requested_url == GOOD_URL_1
+    assert good.excerpt_sha256
     assert good.excerpt
 
     wrong = fetch_and_assess(WRONG_URL, TOPIC, fetcher)
@@ -174,11 +183,29 @@ def test_fetch_and_assess_rejects_empty_blocked_wrong_and_invalid_pages() -> Non
     forbidden = fetch_and_assess(FORBIDDEN_URL, TOPIC, fetcher)
     assert forbidden.status == "blocked"
 
+    challenge = fetch_and_assess("https://example.org/challenge", TOPIC, fetcher)
+    assert challenge.status == "blocked"
+    assert challenge.classification == "unavailable"
+
+    mapped = fetch_and_assess(
+        GOOD_URL_1,
+        TOPIC,
+        lambda url: {
+            "url": GOOD_URL_1,
+            "title": GOOD_TITLE_1,
+            "text": GOOD_TEXT_1,
+            "publisher": "German Academic Exchange Service",
+        },
+    )
+    assert mapped.publisher == "German Academic Exchange Service"
+
     def raising_fetcher(url: str) -> Any:
         raise RuntimeError("network unavailable")
 
     failed = fetch_and_assess(GOOD_URL_1, TOPIC, raising_fetcher)
-    assert failed.status == "empty"
+    assert failed.status == "unavailable"
+    assert failed.retrieval_status == "unavailable"
+    assert failed.classification == "unavailable"
     assert failed.url == GOOD_URL_1
 
     before = len(calls)
@@ -218,10 +245,7 @@ def test_persist_evidence_jsonl_round_trip(tmp_path: Path) -> None:
         digest_char="c",
         status="empty",
     )
-    paths = [
-        persist_evidence(task_dir, item)
-        for item in (verified, blocked, empty)
-    ]
+    paths = [persist_evidence(task_dir, item) for item in (verified, blocked, empty)]
     assert all(path == paths[0] for path in paths)
     assert paths[0].parent == task_dir.resolve()
     assert paths[0].name == EVIDENCE_FILENAME
@@ -269,6 +293,7 @@ def test_build_synthesis_messages_uses_only_verified_sources_with_gaps() -> None
     assert "2026-12-20T11:30:00Z" in joined
     assert "applications go to each university" in joined
     assert "Gaps and uncertainties" in joined
+    assert "does not establish claim truth" in joined
     assert "1 unverified or rejected record(s) were excluded" in joined
     assert "never invent" in joined.lower()
     assert WRONG_URL not in joined  # rejected pages are never cited
@@ -335,7 +360,11 @@ def test_pipeline_partial_result_when_fewer_than_two_verified_sources(tmp_path: 
     def fetcher(url: str) -> FetchedPage:
         fetched_urls.append(url)
         if url == GOOD_URL_1:
-            return FetchedPage(title=GOOD_TITLE_1, text=GOOD_TEXT_1)
+            return FetchedPage(
+                title=GOOD_TITLE_1,
+                text=GOOD_TEXT_1,
+                publisher="German Academic Exchange Service",
+            )
         return FetchedPage(title=WRONG_TITLE, text=WRONG_TEXT)
 
     def synthesizer(messages: list[dict[str, str]]) -> str:
@@ -372,22 +401,82 @@ def test_pipeline_partial_result_when_fewer_than_two_verified_sources(tmp_path: 
     assert any("Only 1 verified source(s)" in gap for gap in result["gaps"])
 
     evidence_path = task_dir / EVIDENCE_FILENAME
-    records = [
-        json.loads(line) for line in evidence_path.read_text(encoding="utf-8").splitlines()
-    ]
+    records = [json.loads(line) for line in evidence_path.read_text(encoding="utf-8").splitlines()]
     assert sorted(record["status"] for record in records) == ["irrelevant", "verified"]
     loaded = load_verified_sources(task_dir)
     assert [source.url for source in loaded] == [GOOD_URL_1]
+
+
+@pytest.mark.parametrize("max_fetches", [DEFAULT_MAX_FETCHES + 1, 10**9])
+def test_pipeline_rejects_max_fetches_above_hard_limit(tmp_path: Path, max_fetches: int) -> None:
+    search_calls: list[str] = []
+    fetch_calls: list[str] = []
+
+    def search(_query: str) -> str:
+        search_calls.append(_query)
+        return ""
+
+    def fetcher(url: str) -> FetchedPage:
+        fetch_calls.append(url)
+        raise AssertionError("fetcher must not run for an invalid limit")
+
+    with pytest.raises(ValueError, match=f"1 to {DEFAULT_MAX_FETCHES}"):
+        run_research_pipeline(
+            TOPIC,
+            tmp_path / "invalid-limit",
+            search=search,
+            fetcher=fetcher,
+            max_fetches=max_fetches,
+        )
+    assert search_calls == []
+    assert fetch_calls == []
+
+
+def test_pipeline_caps_large_result_batches_and_returns_honest_partial(tmp_path: Path) -> None:
+    task_dir = tmp_path / "bounded-results"
+    urls = [f"https://research-{index}.example.org/page" for index in range(1, 30)]
+    search_calls: list[str] = []
+    fetch_calls: list[str] = []
+
+    def search(query: str) -> str:
+        search_calls.append(query)
+        return "\n".join(
+            f"- Germany applications result {index} (source: {url})"
+            for index, url in enumerate(urls, start=1)
+        )
+
+    def fetcher(url: str) -> FetchedPage:
+        fetch_calls.append(url)
+        return FetchedPage(title=WRONG_TITLE, text=WRONG_TEXT)
+
+    result = run_research_pipeline(
+        TOPIC,
+        task_dir,
+        search=search,
+        fetcher=fetcher,
+        max_fetches=DEFAULT_MAX_FETCHES,
+    )
+
+    assert 1 <= len(search_calls) <= len(plan_queries(TOPIC))
+    assert fetch_calls == urls[:DEFAULT_MAX_FETCHES]
+    records = (task_dir / EVIDENCE_FILENAME).read_text(encoding="utf-8").splitlines()
+    assert len(records) == DEFAULT_MAX_FETCHES
+    assert result["status"] == "partial"
+    assert result["partial"] is True
+    assert result["verified_source_count"] == 0
+    assert result["sources"] == []
+    assert [source["url"] for source in result["rejected_sources"]] == urls[:DEFAULT_MAX_FETCHES]
+    report = Path(result["artifact"]["path"]).read_text(encoding="utf-8")
+    assert "PARTIAL" in report
+    assert "No page passed the verified-source checks" in report
+    assert any("Only 0 verified source(s)" in gap for gap in result["gaps"])
 
 
 def test_pipeline_zero_verified_sources_still_returns_honest_partial(tmp_path: Path) -> None:
     task_dir = tmp_path / "task-zero"
 
     def search(query: str) -> str:
-        return (
-            "সার্চ ফলাফল (retrieved 2026-12-19 10:00 UTC):\n"
-            f"- Empty page (source: {EMPTY_URL})\n"
-        )
+        return f"সার্চ ফলাফল (retrieved 2026-12-19 10:00 UTC):\n- Empty page (source: {EMPTY_URL})\n"
 
     def fetcher(url: str) -> FetchedPage:
         return FetchedPage(title="Empty", text="")
@@ -496,3 +585,53 @@ def test_pipeline_does_not_refetch_previously_failed_urls(tmp_path: Path) -> Non
     # Only one new verified source (plus the prior blocked record cannot count).
     assert result["status"] == "partial"
     assert result["verified_source_count"] == 1
+
+
+def test_pipeline_does_not_refetch_unavailable_url_and_keeps_source_url(tmp_path: Path) -> None:
+    task_dir = tmp_path / "task-failed-resume"
+    calls: list[str] = []
+
+    def search(_query: str) -> str:
+        return f"- Failed: Germany master's applications (source: {GOOD_URL_1})" + chr(10)
+
+    def failed_fetcher(url: str) -> FetchedPage:
+        calls.append(url)
+        raise RuntimeError("offline")
+
+    first = run_research_pipeline(TOPIC, task_dir, search=search, fetcher=failed_fetcher)
+    assert first["status"] == "partial"
+    assert calls == [GOOD_URL_1]
+
+    def must_not_fetch(url: str) -> FetchedPage:
+        raise AssertionError(f"previously failed URL was fetched again: {url}")
+
+    second = run_research_pipeline(TOPIC, task_dir, search=search, fetcher=must_not_fetch)
+    assert second["status"] == "partial"
+    assert second["sources"] == []
+    records = [
+        json.loads(line)
+        for line in (task_dir / EVIDENCE_FILENAME).read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(records) == 1
+    assert records[0]["url"] == GOOD_URL_1
+    assert records[0]["requested_url"] == GOOD_URL_1
+    assert records[0]["status"] == "unavailable"
+
+
+def test_final_redirect_url_is_kept_without_inventing_or_rewriting_source_url() -> None:
+    final_url = "https://www.daad.de/en/study-in-germany/applications/?from=search#deadlines"
+    evidence = fetch_and_assess(
+        GOOD_URL_1,
+        TOPIC,
+        lambda _url: {
+            "url": final_url,
+            "title": GOOD_TITLE_1,
+            "text": GOOD_TEXT_1,
+            "publisher": "DAAD",
+        },
+    )
+    assert evidence.url == final_url
+    assert evidence.requested_url == GOOD_URL_1
+    rendered = render_source_list([evidence])
+    assert final_url in rendered
+    assert rendered.count("https://") == 1

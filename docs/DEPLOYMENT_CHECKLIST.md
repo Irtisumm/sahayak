@@ -24,9 +24,9 @@ separate owner approval — nothing here has been executed against production.
 4. **Deploy the worktree build**: sync the candidate tree to the production
    layout (same layout as the current shim: 13560 → child), preserving
    `.env`, `docker-compose.yml` (kept dirty by design), and the data files.
-5. **Apply migrations**: alembic 0008/0009 (memory_facts, memory_embeddings) —
-   rehearsed on a prod copy; rollback = restore the pre-deploy backup per
-   `docs/ROLLBACK_RUNBOOK.md` (manual, owner-instructed only).
+5. **Apply migrations**: alembic 0010/0011 (task_awaiting_input_status,
+   capability_registry) — rehearsed on a prod copy; rollback = restore the
+   pre-deploy backup per `docs/ROLLBACK_RUNBOOK.md` (manual, owner-instructed only).
 6. **Start the runtime** and verify: PID file + lock created, log
    `run_lite_live_v6.log` (or the owner's preferred name), health probe,
    `auth.rejected` audit working.

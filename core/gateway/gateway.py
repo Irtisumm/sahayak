@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from core.gateway import inbox
+from core.security.error_sanitizer import redact_payload
 
 if TYPE_CHECKING:
     from core.deps import Deps
@@ -42,7 +43,7 @@ class Gateway:
                 return
 
             event = await inbox.insert_event_idempotent(
-                session, channel, msg.channel_message_id, payload
+                session, channel, msg.channel_message_id, redact_payload(payload)
             )
             if event is None:
                 await session.commit()

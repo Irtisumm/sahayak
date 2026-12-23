@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.channels.schema import UnifiedMessage
 from core.db.models import Conversation, Event, Message
+from core.security.error_sanitizer import redact_chat_credentials, redact_payload
 
 
 async def insert_event_idempotent(
@@ -46,12 +47,15 @@ async def upsert_conversation(
 async def insert_inbound_message(
     session: AsyncSession, conversation: Conversation, msg: UnifiedMessage, event_id: object
 ) -> Message:
+    content = redact_payload(msg.model_dump(mode="json"))
+    if not isinstance(content, dict):
+        content = {}
     message = Message(
         conversation_id=conversation.id,
         direction="in",
         role="user",
-        text=msg.text,
-        content=msg.model_dump(mode="json"),
+        text=redact_chat_credentials(msg.text),
+        content=content,
         event_id=event_id,
         channel_message_id=msg.channel_message_id,
     )

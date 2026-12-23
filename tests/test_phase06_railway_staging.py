@@ -43,7 +43,13 @@ def test_staging_root_dockerfile_is_railway_image_and_no_secrets_or_runtime_stat
     )
     assert (destination / ".railway-staging").is_file()
     assert not (destination / "benchmarks/cloud").exists()
-    assert not (destination / "deploy/phase05-acceptance").exists()
+    staged_acceptance = destination / "deploy/phase05-acceptance"
+    assert staged_acceptance.is_dir()
+    assert {path.name for path in staged_acceptance.iterdir() if path.is_file()} == {
+        "run_acceptance.py",
+        "sahayak_workbook.py",
+        "sahayak_sheetcalc.py",
+    }
     assert not (destination / ".env").exists()
     for path in destination.rglob("*"):
         if path.is_file():

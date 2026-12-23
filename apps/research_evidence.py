@@ -25,7 +25,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 EVIDENCE_FILENAME = "evidence.jsonl"
-VALID_STATUSES = frozenset({"verified", "blocked", "empty", "irrelevant"})
+VALID_STATUSES = frozenset(
+    {"verified", "blocked", "empty", "irrelevant", "incomplete", "unavailable"}
+)
+VALID_CLASSIFICATIONS = frozenset(
+    {"verified", "calculated", "estimated", "unverified", "outdated", "unavailable"}
+)
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 EXCERPT_MAX_CHARS = 20000
 
@@ -166,6 +171,25 @@ _BLOCKED_TITLE_MARKERS = (
     "verify you are human",
 )
 
+_INCOMPLETE_TEXT_MARKERS = (
+    "content could not be loaded",
+    "content is unavailable",
+    "enable javascript to view",
+    "error loading page",
+    "javascript is required to view",
+    "page content not available",
+    "unable to extract page content",
+)
+
+_CHALLENGE_TEXT_MARKERS = (
+    "automated queries",
+    "challenge-platform",
+    "complete the security check",
+    "enable cookies to continue",
+    "performing security verification",
+    "temporarily blocked",
+)
+
 _BLOCKED_TEXT_MARKERS = (
     "401 unauthorized",
     "403 forbidden",
@@ -231,9 +255,11 @@ def validate_source_url(url: str) -> str:
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("source URL must not contain credentials")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError("source URL has an invalid port") from exc
+    if port == 0:
+        raise ValueError("source URL port must be between 1 and 65535")
 
     host = parsed.hostname
     if host is None or not host:
@@ -255,13 +281,23 @@ def validate_source_url(url: str) -> str:
     if ip is not None:
         _reject_non_public_ip(ip)
     else:
-        # Reject numeric shorthand/octal/hex IP forms and single-label hosts.
-        if host.replace(".", "").isdigit():
+        try:
+            ascii_host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError as exc:
+            raise ValueError("source URL host is not valid IDNA") from exc
+        labels = ascii_host.split(".")
+        if "." not in ascii_host:
             raise ValueError("source URL host must be a public hostname")
-        if "." not in host:
+        if len(ascii_host) > 253 or any(
+            not label
+            or len(label) > 63
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+            for label in labels
+        ):
+            raise ValueError("source URL host is not a valid public hostname")
+        if all(re.fullmatch(r"[0-9]+|0[xX][0-9a-fA-F]+|0[0-7]+", label) for label in labels):
             raise ValueError("source URL host must be a public hostname")
-        labels = host.split(".")
-        if any(not label for label in labels) or labels[-1].isdigit():
+        if labels[-1].isdigit():
             raise ValueError("source URL host must be a public hostname")
     return candidate
 
@@ -286,15 +322,24 @@ def _subject_tokens(text: str) -> set[str]:
 
 def _looks_blocked(title: str, text: str) -> bool:
     title_lower = " ".join(title.lower().split())
-    head_lower = " ".join(text[:1200].lower().split())
+    head_lower = " ".join(text[:3000].casefold().split())
     if any(marker in title_lower for marker in _BLOCKED_TITLE_MARKERS):
         return True
     if any(marker in head_lower for marker in _BLOCKED_TEXT_MARKERS):
         return True
+    if any(marker in head_lower for marker in _CHALLENGE_TEXT_MARKERS):
+        return True
     stripped = text.strip()
-    if len(stripped) <= 2000 and any(marker in head_lower for marker in ("log in", "sign in", "login")):
+    if len(stripped) <= 3000 and any(
+        marker in head_lower for marker in ("log in", "sign in", "login")
+    ):
         return True
     return False
+
+
+def _looks_incomplete(text: str) -> bool:
+    normalized = " ".join(text[:3000].casefold().split())
+    return any(marker in normalized for marker in _INCOMPLETE_TEXT_MARKERS)
 
 
 def _excerpt(text: str, topic: str = "") -> str:
@@ -334,7 +379,10 @@ def _excerpt(text: str, topic: str = "") -> str:
                 break
             begin = max(0, index - 260)
             end = min(len(collapsed), index + 620)
-            if not any(begin < existing_end and end > existing_start for existing_start, existing_end in windows):
+            if not any(
+                begin < existing_end and end > existing_start
+                for existing_start, existing_end in windows
+            ):
                 windows.append((begin, end))
             start = index + len(keyword)
             found += 1
@@ -378,16 +426,29 @@ class SourceEvidence:
     content_sha256: str
     excerpt: str
     claims: tuple[str, ...]
+    publisher: str = ""
+    classification: str = "unverified"
+    retrieval_status: str | None = None
+    excerpt_sha256: str | None = None
+    requested_url: str | None = None
 
     def __post_init__(self) -> None:
         validate_source_url(self.url)
+        if self.requested_url is not None:
+            validate_source_url(self.requested_url)
         if self.status not in VALID_STATUSES:
             raise ValueError(f"invalid source status: {self.status!r}")
+        if self.classification not in VALID_CLASSIFICATIONS:
+            raise ValueError(f"invalid evidence classification: {self.classification!r}")
+        if self.retrieval_status is not None and self.retrieval_status != self.status:
+            raise ValueError("retrieval_status must match status")
+        object.__setattr__(self, "retrieval_status", self.status)
         for field_name, value in (
             ("title", self.title),
             ("accessed_at", self.accessed_at),
             ("content_sha256", self.content_sha256),
             ("excerpt", self.excerpt),
+            ("publisher", self.publisher),
         ):
             if not isinstance(value, str):
                 raise ValueError(f"{field_name} must be a string")
@@ -399,6 +460,13 @@ class SourceEvidence:
             raise ValueError("accessed_at must be an ISO-8601 timestamp") from exc
         if not _SHA256_RE.match(self.content_sha256):
             raise ValueError("content_sha256 must be a 64-character hex digest")
+        excerpt_digest = hashlib.sha256(self.excerpt.encode("utf-8")).hexdigest()
+        if self.excerpt_sha256 is None:
+            object.__setattr__(self, "excerpt_sha256", excerpt_digest)
+        elif not _SHA256_RE.match(self.excerpt_sha256):
+            raise ValueError("excerpt_sha256 must be a 64-character hex digest")
+        elif self.excerpt_sha256.lower() != excerpt_digest:
+            raise ValueError("excerpt_sha256 does not match excerpt")
         claims = self.claims
         if isinstance(claims, str) or not isinstance(claims, (tuple, list)):
             raise ValueError("claims must be a tuple of strings")
@@ -416,6 +484,9 @@ def assess_source(
     text: str,
     topic: str,
     status_hint: str | None = None,
+    publisher: str = "",
+    classification: str | None = None,
+    requested_url: str | None = None,
 ) -> SourceEvidence:
     """Grade one retrieved page and return its evidence record.
 
@@ -424,6 +495,7 @@ def assess_source(
     and at least one subject-token overlap with ``topic``.
     """
     valid_url = validate_source_url(url)
+    requested = validate_source_url(requested_url) if requested_url is not None else valid_url
     if status_hint is not None and status_hint not in VALID_STATUSES:
         raise ValueError(f"invalid status_hint: {status_hint!r}")
 
@@ -435,6 +507,10 @@ def assess_source(
 
     if status_hint == "blocked":
         status = "blocked"
+    elif status_hint == "unavailable":
+        status = "unavailable"
+    elif status_hint == "incomplete":
+        status = "incomplete"
     elif status_hint == "empty":
         status = "empty"
     elif status_hint == "irrelevant":
@@ -443,6 +519,8 @@ def assess_source(
         status = "blocked"
     elif not collapsed:
         status = "empty"
+    elif _looks_incomplete(body_text):
+        status = "incomplete"
     else:
         topic_tokens = _subject_tokens(topic_text)
         page_tokens = _subject_tokens(f"{title_text}\n{body_text}")
@@ -451,6 +529,12 @@ def assess_source(
         else:
             status = "irrelevant"
 
+    if classification is None:
+        classification = (
+            "unavailable"
+            if status in {"blocked", "empty", "incomplete", "unavailable"}
+            else "unverified"
+        )
     return SourceEvidence(
         url=valid_url,
         title=" ".join(title_text.split()),
@@ -459,6 +543,9 @@ def assess_source(
         content_sha256=digest,
         excerpt=_excerpt(body_text, topic_text),
         claims=(),
+        publisher=" ".join(publisher.split()),
+        classification=classification,
+        requested_url=requested,
     )
 
 
@@ -486,6 +573,11 @@ def _evidence_to_dict(evidence: SourceEvidence) -> dict[str, object]:
         "content_sha256": evidence.content_sha256,
         "excerpt": evidence.excerpt,
         "claims": list(evidence.claims),
+        "publisher": evidence.publisher,
+        "classification": evidence.classification,
+        "retrieval_status": evidence.retrieval_status,
+        "excerpt_sha256": evidence.excerpt_sha256,
+        "requested_url": evidence.requested_url,
     }
 
 
@@ -497,6 +589,16 @@ def _evidence_from_dict(data: dict[str, object]) -> SourceEvidence:
     content_sha256 = data.get("content_sha256")
     excerpt = data.get("excerpt", "")
     claims = data.get("claims", [])
+    publisher = data.get("publisher", "")
+    classification = data.get("classification", "unverified")
+    retrieval_status = data.get("retrieval_status", status)
+    excerpt_sha256 = data.get("excerpt_sha256")
+    requested_url = data.get("requested_url")
+    publisher = data.get("publisher", "")
+    classification = data.get("classification", "unverified")
+    retrieval_status = data.get("retrieval_status", status)
+    excerpt_sha256 = data.get("excerpt_sha256")
+    requested_url = data.get("requested_url")
     if not isinstance(url, str):
         raise ValueError("evidence url must be a string")
     if not isinstance(title, str):
@@ -509,6 +611,14 @@ def _evidence_from_dict(data: dict[str, object]) -> SourceEvidence:
         raise ValueError("evidence content_sha256 must be a string")
     if not isinstance(excerpt, str):
         raise ValueError("evidence excerpt must be a string")
+    if not isinstance(publisher, str) or not isinstance(classification, str):
+        raise ValueError("evidence publisher and classification must be strings")
+    if not isinstance(retrieval_status, str):
+        raise ValueError("evidence retrieval_status must be a string")
+    if excerpt_sha256 is not None and not isinstance(excerpt_sha256, str):
+        raise ValueError("evidence excerpt_sha256 must be a string")
+    if requested_url is not None and not isinstance(requested_url, str):
+        raise ValueError("evidence requested_url must be a string")
     if not isinstance(claims, (list, tuple)) or not all(isinstance(item, str) for item in claims):
         raise ValueError("evidence claims must be a list of strings")
     return SourceEvidence(
@@ -519,6 +629,11 @@ def _evidence_from_dict(data: dict[str, object]) -> SourceEvidence:
         content_sha256=content_sha256,
         excerpt=excerpt,
         claims=tuple(claims),
+        publisher=publisher,
+        classification=classification,
+        retrieval_status=retrieval_status,
+        excerpt_sha256=excerpt_sha256,
+        requested_url=requested_url,
     )
 
 
@@ -629,6 +744,7 @@ def render_source_list(
         title = " ".join(item.title.split()) or url
         accessed = item.accessed_at.strip()
         date = accessed[:10] if len(accessed) >= 10 else accessed
+        publisher = f" — {item.publisher}" if item.publisher else ""
         suffix = "" if item.status == "verified" else f" [{item.status} - not used as a source]"
-        lines.append(f"- {title} — {url} (accessed {date}){suffix}")
+        lines.append(f"- {title}{publisher} — {url} (accessed {date}){suffix}")
     return "\n".join(lines)

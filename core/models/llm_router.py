@@ -12,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Any, Literal
+import uuid
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import httpx
 import structlog
@@ -20,11 +21,47 @@ from pydantic import BaseModel
 
 from core.api_budget import BudgetExceeded, RequestBudget
 from core.config import Settings
+from core.models.provider_runtime import (
+    ProviderCompleter,
+    ProviderRuntime,
+    ProviderRuntimeError,
+    SecretResolver,
+)
 from core.security.error_sanitizer import sanitize_error
+
+if TYPE_CHECKING:
+    from core.models.provider_registry import ProviderConfigProtocol
 
 log = structlog.get_logger("core.models.llm_router")
 
 _Alias = Literal["fast", "smart"]
+
+# A dynamic provider route is explicit: "provider://<uuid>" or a bare provider
+# UUID selects the persisted registry route; every other mode_override value
+# flows to the legacy environment route unchanged.
+_PROVIDER_ROUTE_PREFIX = "provider://"
+
+
+class OwnerResolver(Protocol):
+    """Resolves the application's owner identity; returns ``None`` when unset."""
+
+    async def resolve_owner_id(self) -> uuid.UUID | None: ...
+
+
+class ProviderSelector(Protocol):
+    """Resolves a persisted explicit selection and validates its active route."""
+
+    async def load_active_selection(self) -> str | None: ...
+
+    async def select_active(self, provider_id: str) -> ProviderConfigProtocol | None: ...
+
+
+class _NoopSecretResolver:
+    """Satisfy runtime injection for auth_method=none without resolving secrets."""
+
+    async def resolve(self, secret_id: str, owner_id: str, purpose: str) -> str:
+        raise RuntimeError("unauthenticated provider cannot resolve secrets")
+
 
 # Ollama can be slow to answer /api/tags while it loads a model into memory or
 # discovers GPUs (~77 s worst case, live-verified 2026-12-12), so a negative
@@ -58,6 +95,10 @@ class LLMClient:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         budget: RequestBudget | None = None,
+        provider_vault: SecretResolver | None = None,
+        provider_completer: ProviderCompleter | None = None,
+        provider_selector: ProviderSelector | None = None,
+        owner_resolver: OwnerResolver | None = None,
     ) -> None:
         self.settings = settings
         # Enforced at the transmission boundary: every cloud attempt (including a
@@ -65,6 +106,13 @@ class LLMClient:
         # closed rather than sending unauthorised requests.
         self._budget = budget
         self._transport = transport
+        # Explicit registry route dependencies. None => route unavailable; the
+        # legacy environment route is untouched.
+        self._provider_vault = provider_vault
+        self._provider_completer = provider_completer
+        self._provider_selector = provider_selector
+        self._owner_resolver = owner_resolver
+        self._provider_runtime: ProviderRuntime | None = None
         self._local_ok: bool | None = None
         self._local_checked_at: float = 0.0
         self._warned: set[str] = set()
@@ -79,9 +127,25 @@ class LLMClient:
         mode_override: str | None = None,
     ) -> LLMResult:
         start = time.monotonic()
-        mode = await self._resolve_mode(mode_override)
+        provider_request_id = _parse_provider_request_id(mode_override)
+        if provider_request_id is None and mode_override in {None, "auto"}:
+            selector = self._provider_selector
+            if selector is not None:
+                try:
+                    selected = await selector.load_active_selection()
+                except Exception:
+                    raise LLMUnavailable("active provider selection could not be loaded") from None
+                if selected is not None:
+                    provider_request_id = _parse_provider_request_id(selected)
+                    if provider_request_id is None:
+                        raise LLMUnavailable("active provider selection is invalid")
+        mode = (
+            "provider"
+            if provider_request_id is not None
+            else await self._resolve_mode(mode_override)
+        )
         model, text, input_tokens, output_tokens = await self._dispatch(
-            mode, alias, messages, max_tokens
+            mode, alias, messages, max_tokens, provider_request_id
         )
         return LLMResult(
             text=text,
@@ -114,10 +178,19 @@ class LLMClient:
         return "fake"  # explicit test mode only
 
     async def _dispatch(
-        self, mode: str, alias: _Alias, messages: list[dict[str, Any]], max_tokens: int
+        self,
+        mode: str,
+        alias: _Alias,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        provider_request_id: str | None = None,
     ) -> tuple[str, str, int, int]:
         if mode == "fake":
             return self._fake(messages)
+        if mode == "provider":
+            if provider_request_id is None:
+                raise LLMUnavailable("provider route requires an explicit provider ID")
+            return await self._complete_provider_route(provider_request_id, messages, max_tokens)
         providers = {"local": ["local"], "cloud": ["cloud"]}.get(mode, [])
         last_error = "unknown"
         for provider in providers:
@@ -141,6 +214,58 @@ class LLMClient:
         if provider == "cloud":
             return await self._complete_cloud(messages, max_tokens)
         return self._fake(messages)
+
+    async def _complete_provider_route(
+        self, provider_request_id: str, messages: list[dict[str, Any]], max_tokens: int
+    ) -> tuple[str, str, int, int]:
+        """Explicit registry route: no fallback, no retry, same caller budget."""
+        selector = self._provider_selector
+        owner_resolver = self._owner_resolver
+        if selector is None or owner_resolver is None:
+            raise LLMUnavailable("registry provider route is not configured")
+        if self._budget is None:
+            raise BudgetExceeded("registry provider route requires the caller RequestBudget")
+        provider = await selector.select_active(provider_request_id)
+        if provider is None:
+            raise LLMUnavailable("no active validated registry provider matches the explicit ID")
+        owner_id = await owner_resolver.resolve_owner_id()
+        if owner_id is None:
+            raise LLMUnavailable("owner identity is not configured")
+        if provider.auth_method == "secret_ref" and self._provider_vault is None:
+            raise LLMUnavailable("provider secret vault is not configured")
+        if self._provider_completer is None:
+            raise LLMUnavailable("provider completion adapter is not configured")
+        if provider.auth_method == "none" and self._provider_vault is None:
+            # ProviderRuntime still requires a resolver object for unauthenticated
+            # records; its resolver is never called for auth_method=none.
+            vault: SecretResolver = _NoopSecretResolver()
+        else:
+            vault = cast(SecretResolver, self._provider_vault)
+        runtime = self._provider_runtime
+        if runtime is None:
+            runtime = ProviderRuntime(
+                vault=vault,
+                completer=self._provider_completer,
+            )
+            self._provider_runtime = runtime
+        try:
+            result = await runtime.complete(
+                provider,
+                [dict(message) for message in messages],
+                owner_id=str(owner_id),
+                budget=self._budget,
+                max_output_tokens=min(max_tokens, self.settings.llm_max_output_tokens),
+            )
+        except BudgetExceeded:
+            raise
+        except ProviderRuntimeError as exc:
+            raise LLMUnavailable(str(exc)) from None
+        text = str(result.get("text") or "").strip()
+        usage = result.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        input_tokens = int(usage.get("prompt_tokens") or 0)
+        output_tokens = int(usage.get("completion_tokens") or 0)
+        return provider.model_id, text, input_tokens, output_tokens
 
     async def _complete_local(
         self, alias: _Alias, messages: list[dict[str, Any]], max_tokens: int
@@ -339,6 +464,22 @@ class LLMClient:
         if event not in self._warned:
             self._warned.add(event)
             log.warning(event, **kwargs)
+
+
+def _parse_provider_request_id(mode_override: str | None) -> str | None:
+    """Return a canonical ID only for an explicit registry route selection."""
+    if mode_override is None:
+        return None
+    candidate = mode_override.removeprefix(_PROVIDER_ROUTE_PREFIX)
+    if mode_override.startswith(_PROVIDER_ROUTE_PREFIX) or candidate != mode_override:
+        try:
+            return str(uuid.UUID(candidate))
+        except (ValueError, AttributeError):
+            raise LLMUnavailable("explicit provider route requires a valid provider ID") from None
+    try:
+        return str(uuid.UUID(mode_override))
+    except (ValueError, AttributeError):
+        return None
 
 
 def _last_user_text(messages: list[dict[str, Any]]) -> str:

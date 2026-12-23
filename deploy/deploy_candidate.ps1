@@ -19,12 +19,12 @@
 # Usage (after owner approval):
 #   powershell -ExecutionPolicy Bypass -File deploy\deploy_candidate.ps1 [-ApplyMigrations]
 # Without -ApplyMigrations the script stops after sync + start (SQLite drift
-# migration runs inside run_lite at startup; alembic 0004-0009 applies to PG
+# migration runs inside run_lite at startup; alembic 0004-0011 applies to PG
 # only when explicitly requested).
 
 [CmdletBinding()]
 param(
-    # Apply alembic migrations 0004->0009 to PostgreSQL (checklist step 5).
+    # Apply alembic migrations 0004->0011 to PostgreSQL (checklist step 5).
     # Default off: the live runtime is the SQLite LITE runtime; PG migration is
     # a separate owner decision (rehearsed per ROLLBACK_RUNBOOK.md §2).
     [switch]$ApplyMigrations,
@@ -339,7 +339,7 @@ try {
 # ---------------------------------------------------------------------------
 if ($ApplyMigrations) {
     Write-Host "== Step 4: alembic upgrade head (PostgreSQL) =="
-    Write-Host "  Rehearsal per ROLLBACK_RUNBOOK.md §2: 0003 -> 0009. DATABASE_URL for the"
+    Write-Host "  Rehearsal per ROLLBACK_RUNBOOK.md §2: 0003 -> 0011. DATABASE_URL for the"
     Write-Host "  migration must point at the PG instance (127.0.0.1:5432) via env var —"
     Write-Host "  the script does NOT read or print .env values."
     Push-Location $ProdRoot

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from apps import agent_tasks, approval_workflow, clarifications, form_workflow
+from apps.capability_admin_intents import parse_capability_admin_intent
 
 if TYPE_CHECKING:
     from core.deps import Deps
@@ -92,6 +93,139 @@ def _ordinal(text: str) -> int | None:
     if any(token in text.split() or token in text for token in second):
         return 1
     return None
+
+
+_PROVIDER_TERMS = (
+    "provider",
+    "providers",
+    "model",
+    "openai-compatible",
+    "openai compatible",
+    "প্রোভাইডার",
+    "প্রভাইডার",
+    "মডেল",
+)
+_PROVIDER_QUERY_MARKERS = (
+    "currently using",
+    "using",
+    "current",
+    "active",
+    "configured",
+    "which ai",
+    "what ai",
+    "what model",
+    "which model",
+    "ব্যবহার করছ",
+    "ব্যবহার করা হচ্ছে",
+    "বর্তমান",
+    "সক্রিয়",
+    "কোন মডেল",
+    "কী মডেল",
+    "কি মডেল",
+)
+_PROVIDER_SETUP_MARKERS = (
+    "configure",
+    "set up",
+    "setup",
+    "add",
+    "connect",
+    "switch",
+    "change",
+    "different",
+    "another",
+    "new provider",
+    "নতুন প্রোভাইডার",
+    "প্রোভাইডার বদল",
+    "প্রোভাইডার যোগ",
+    "প্রোভাইডার সেট",
+    "প্রোভাইডার পরিবর্তন",
+)
+
+
+def _is_provider_query(lowered: str) -> bool:
+    return (
+        any(term in lowered for term in _PROVIDER_TERMS)
+        and any(marker in lowered for marker in _PROVIDER_QUERY_MARKERS)
+        and not any(marker in lowered for marker in _PROVIDER_SETUP_MARKERS)
+    )
+
+
+def _is_provider_setup(lowered: str) -> bool:
+    return any(term in lowered for term in _PROVIDER_TERMS) and any(
+        marker in lowered for marker in _PROVIDER_SETUP_MARKERS
+    )
+
+
+async def _provider_status_reply(deps: Deps, chat_id: str) -> str:
+    """Trusted description of the selected provider and effective route."""
+    from apps.provider_admin import ProviderAdminError, build_provider_admin
+    from core.db.settings import get_setting
+
+    try:
+        admin = build_provider_admin(deps)
+        view = await admin.current_provider(chat_id)
+    except ProviderAdminError:
+        # Registry runtime is not configured (e.g. no vault key): no registry
+        # provider can be active, so a truthful legacy answer is possible.
+        view = None
+    except Exception:
+        return (
+            "প্রোভাইডার স্ট্যাটাস এখন যাচাই করা যায়নি; কোনো নির্বাচিত বা legacy রুট "
+            "নিয়ে দাবি করা হচ্ছে না। একটু পরে আবার চেষ্টা করুন।"
+        )
+    async with deps.session_factory() as session:
+        override = await get_setting(session, "llm.mode")
+    mode = override if isinstance(override, str) and override else deps.settings.llm_mode
+    if view is not None:
+        lines = [
+            f"সক্রিয় AI প্রোভাইডার: {view.name} ({view.id})",
+            f"প্রদানকারী ধরন: {view.provider_type}",
+            f"মডেল: {view.model_id}",
+            f"অবস্থা: {view.status}",
+        ]
+        if mode not in {"auto", None}:
+            lines.append(
+                f"সতর্কতা: llm.mode={mode} সেট আছে; এই ওভাররাইড সক্রিয় থাকলে নির্বাচিত "
+                "প্রোভাইডার ব্যবহার হবে না। /model auto দিয়ে নির্বাচিত প্রোভাইডার চালু করুন।"
+            )
+        else:
+            lines.append("কার্যকর রুট: অনুমোদিত সক্রিয় প্রোভাইডার (registry route)।")
+        return "\n".join(lines)
+    resolved = mode or deps.settings.llm_mode
+    if resolved == "cloud":
+        model = deps.settings.llm_model_cloud or "cloud"
+        label = "legacy cloud route"
+    elif resolved == "local":
+        model = deps.settings.llm_model_smart
+        label = "local route"
+    elif resolved == "fake":
+        model = "fake"
+        label = "deterministic test mode"
+    else:
+        model = str(resolved)
+        label = "configured legacy route"
+    return (
+        "কোনো অনুমোদিত সক্রিয় প্রোভাইডার নির্বাচিত নেই।\n"
+        f"সক্রিয় legacy রুট: {resolved}\n"
+        f"কার্যকর মডেল: {model} ({label})\n"
+        "নতুন OpenAI-compatible প্রোভাইডার যোগ করতে চাইলে বলুন অথবা /provider help দেখুন।"
+    )
+
+
+def _provider_setup_reply() -> str:
+    return (
+        "একটি নতুন OpenAI-compatible AI প্রোভাইডার নিরাপদে যোগ করতে এই ধাপগুলো লাগবে:\n"
+        "১) Protected operator terminal থেকে credential vault-এ key সংরক্ষণ করুন "
+        "(key Telegram বা চ্যাটে পাঠাবেন না): "
+        "`python scripts/sahayak_secret.py store --owner <owner-uuid> --label <label>`\n"
+        "২) এরপর শুধু non-secret metadata ও vault reference দিয়ে দিন: "
+        "`/provider add name=<name> provider_type=custom base_url=https://<host>/v1 "
+        "model=<model-id> secret_ref=vault://<secret-id>`\n"
+        "৩) যাচাই ও অনুমোদন: `/provider validate <id>` → `/provider activate <id>` → "
+        "`/provider approve <apr_...>` → `/provider use <id>`\n"
+        "দরকারি তথ্য: provider name, OpenAI-compatible base URL (/v1), model id, এবং "
+        "vault secret reference। এখনো কোনো প্রোভাইডার তৈরি, যাচাই বা সক্রিয় করা হয়নি।"
+    )
 
 
 def _task_line(task: agent_tasks.task_control.TaskControlSnapshot) -> str:
@@ -188,6 +322,74 @@ async def handle_owner_text(deps: Deps, chat_id: str, text: str) -> str | None:
 
     approve = _contains(lowered, _APPROVE)
     reject = _contains(lowered, _REJECT)
+
+    capability_intent = parse_capability_admin_intent(cleaned)
+    if capability_intent is not None:
+        # This safe preview path never stores config, reads secrets, probes a
+        # provider, calls an integration, or changes lifecycle state. Such actions
+        # remain unavailable until their durable runtime wiring and approval gates
+        # are complete.
+        if capability_intent.operation is None or capability_intent.capability_kind is None:
+            details = "\n".join(capability_intent.questions)
+            return "কোন সক্ষমতা-পরিচালনার কাজটি চান তা স্পষ্ট করুন।\n" + details
+        if capability_intent.operation == "list":
+            if capability_intent.capability_kind == "provider":
+                from apps.provider_admin import build_provider_admin
+
+                try:
+                    views = await build_provider_admin(deps).list_metadata(str(chat_id))
+                except Exception:
+                    views = None
+                if views is not None:
+                    lines = ["প্রোভাইডার তালিকা (কোনো পরিবর্তন করা হয়নি):"]
+                    if not views:
+                        lines.append("- কোনো প্রোভাইডার নেই।")
+                    for view in views:
+                        mark = " [selected]" if view.selected else ""
+                        lines.append(
+                            f"- {view.name} — {view.model_id} — {view.status} — id={view.id}{mark}"
+                        )
+                    return "\n".join(lines)
+            return (
+                "সক্ষমতার তালিকা এখনো নিরাপদভাবে দেখানোর জন্য রেজিস্ট্রি runtime-এ যুক্ত নয়। "
+                "কোনো পরিবর্তন করা হয়নি।"
+            )
+        if capability_intent.operation in {"test", "activate", "disable", "revoke"}:
+            if capability_intent.target_name is None:
+                details = "\n".join(capability_intent.questions)
+                return "নির্দিষ্ট capability target না পাওয়ায় কোনো operation করা হয়নি।\n" + details
+            if capability_intent.operation == "activate":
+                suffix = (
+                    "\nনির্দিষ্ট মালিক-অনুমোদনের পর সক্রিয়করণ হবে; এই preview-তে "
+                    "কোনো activation অনুমোদন তৈরি করা হয়নি।"
+                )
+            else:
+                suffix = ""
+            return (
+                f"অনুরোধটি বুঝেছি: {capability_intent.operation} "
+                f"{capability_intent.capability_kind}."
+                f"\n{capability_intent.operation_description}"
+                f"\nএই operation এখনো runtime-এ চালু নয়; কোনো পরিবর্তন করা হয়নি।"
+                f"{suffix}"
+            )
+        if capability_intent.operation == "add":
+            missing = "\n".join(f"- {field}" for field in capability_intent.missing_fields)
+            questions = "\n".join(capability_intent.questions)
+            if missing:
+                return (
+                    "নতুন capability তৈরি করা হয়নি। প্রয়োজনীয় তথ্যের উত্তর দিন:"
+                    + f"\n{missing}"
+                    + (f"\n{questions}" if questions else "")
+                )
+            return (
+                "নতুন capability সংরক্ষণের operation এই runtime-এ যুক্ত নয়; "
+                "কোনো configuration তৈরি বা সংরক্ষণ করা হয়নি।"
+            )
+
+    if _is_provider_query(cleaned.casefold()):
+        return await _provider_status_reply(deps, chat_id)
+    if _is_provider_setup(cleaned.casefold()):
+        return _provider_setup_reply()
 
     pending = await approval_workflow.pending_approvals(deps, chat_id)
     if pending and (approve or reject):

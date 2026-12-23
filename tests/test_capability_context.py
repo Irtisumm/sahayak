@@ -27,14 +27,16 @@ AVAILABLE_NAMES = {
     "hermes_file",
     "hermes_terminal",
     "hermes_research",
-    "hermes_browser",
     "hermes_pdf",
     "hermes_xlsx",
     "hermes_document_delivery",
     "scheduling",
 }
 UNAVAILABLE_NAMES = {
+    "hermes_browser",
     "browser_automation",
+    "provider_administration",
+    "integration_administration",
     "external_account_creation",
     "unapproved_deployment",
 }
@@ -102,13 +104,12 @@ def test_build_capability_context_returns_exact_truthful_set() -> None:
         assert item.limitation.strip(), f"{name} needs a truthful limitation"
 
 
-def test_hermes_worker_capabilities_are_available() -> None:
+def test_hermes_file_research_and_document_capabilities_are_available() -> None:
     indexed = _by_name()
     for name in (
         "hermes_file",
         "hermes_terminal",
         "hermes_research",
-        "hermes_browser",
         "hermes_pdf",
         "hermes_xlsx",
         "hermes_document_delivery",
@@ -118,14 +119,16 @@ def test_hermes_worker_capabilities_are_available() -> None:
 
 def test_browser_and_external_effects_are_explicitly_unavailable() -> None:
     indexed = _by_name()
+    assert indexed["hermes_browser"].available is False
     assert indexed["browser_automation"].available is False
     assert indexed["external_account_creation"].available is False
     assert indexed["unapproved_deployment"].available is False
     assert BROWSER_DRIVER_AVAILABLE is False
     assert "browser_contract.py" in indexed["browser_automation"].evidence
     assert "browser_runtime.py" in indexed["browser_automation"].evidence
-    assert indexed["hermes_browser"].available is True
-    assert "Dockerfile.browser" in indexed["hermes_browser"].evidence
+    assert "historical worker smoke only" in indexed["hermes_browser"].evidence
+    assert "CAPTCHA" in indexed["hermes_browser"].limitation
+    assert "unwired" in indexed["hermes_browser"].limitation
 
 
 def test_capability_evidence_points_at_real_sources() -> None:
@@ -138,7 +141,7 @@ def test_capability_evidence_points_at_real_sources() -> None:
         "hermes_file": "deploy/phase05-acceptance/run_acceptance.py",
         "hermes_terminal": "deploy/phase05-acceptance/run_acceptance.py",
         "hermes_research": "deploy/phase05-acceptance/run_acceptance.py",
-        "hermes_browser": "deploy/phase05-acceptance/Dockerfile.browser",
+        "hermes_browser": "apps/browser_runtime.py",
         "hermes_pdf": "deploy/phase05-acceptance/run_acceptance.py",
         "hermes_xlsx": "deploy/phase05-acceptance/run_acceptance.py",
         "hermes_document_delivery": "apps/agent_tasks.py",
@@ -292,9 +295,7 @@ def test_render_handles_all_available_or_all_unavailable_sets() -> None:
     unavailable_section = rendered.split("Unavailable (do not claim these):", 1)[1]
     assert "- none" in unavailable_section
 
-    unavailable_only = (
-        Capability(name="browser_automation", available=False, evidence="e"),
-    )
+    unavailable_only = (Capability(name="browser_automation", available=False, evidence="e"),)
     rendered = render_capability_context("en", capabilities=unavailable_only)
     available_section = rendered.split("Available now:", 1)[1].split(
         "Unavailable (do not claim these):", 1

@@ -38,6 +38,12 @@ def test_valid_source_is_verified_with_full_evidence() -> None:
     assert evidence.content_sha256 != EMPTY_SHA256
     assert evidence.excerpt
     assert evidence.claims == ()
+    assert evidence.classification == "unverified"
+    assert evidence.retrieval_status == "verified"
+    assert (
+        evidence.excerpt_sha256
+        == __import__("hashlib").sha256(evidence.excerpt.encode()).hexdigest()
+    )
 
 
 def test_empty_body_is_not_verified() -> None:
@@ -114,6 +120,13 @@ def test_wrong_subject_page_is_irrelevant() -> None:
         "http://intranet/",
         "http://printer.local/",
         "https://example.com/with space",
+        "http://127.1/",
+        "http://0x7f000001/",
+        "http://0177.0.0.1/",
+        "http://example.999/",
+        "http://example.com:0/",
+        "http://a..example.com/",
+        "http://-bad.example.com/",
     ],
 )
 def test_private_and_non_http_urls_are_rejected(bad_url: str) -> None:
@@ -125,6 +138,11 @@ def test_public_urls_are_accepted_and_preserved() -> None:
     assert validate_source_url(GOOD_URL) == GOOD_URL
     assert validate_source_url("http://example.com/a?b=1#c") == "http://example.com/a?b=1#c"
     assert validate_source_url("https://8.8.8.8/dns") == "https://8.8.8.8/dns"
+    assert validate_source_url("https://bücher.de/research") == "https://bücher.de/research"
+    assert (
+        validate_source_url("https://xn--bcher-kva.de/research")
+        == "https://xn--bcher-kva.de/research"
+    )
 
     with pytest.raises(ValueError):
         assess_source("http://127.0.0.1/secret", "Title", GOOD_TEXT, TOPIC)
@@ -236,3 +254,53 @@ def test_no_fabricated_url(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         assess_source("not a url", GOOD_TITLE, GOOD_TEXT, TOPIC)
+
+
+def test_evidence_metadata_and_excerpt_hash_round_trip(tmp_path: Path) -> None:
+    evidence = assess_source(
+        GOOD_URL,
+        GOOD_TITLE,
+        GOOD_TEXT,
+        TOPIC,
+        publisher="  German Academic Exchange Service  ",
+    )
+    append_evidence_jsonl(tmp_path, evidence)
+    record = json.loads((tmp_path / EVIDENCE_FILENAME).read_text(encoding="utf-8"))
+    assert record["publisher"] == "German Academic Exchange Service"
+    assert record["classification"] == "unverified"
+    assert record["retrieval_status"] == "verified"
+    assert record["requested_url"] == GOOD_URL
+    assert (
+        record["excerpt_sha256"]
+        == __import__("hashlib").sha256(record["excerpt"].encode()).hexdigest()
+    )
+    loaded = load_verified_sources(tmp_path)
+    assert loaded[0].publisher == evidence.publisher
+    assert loaded[0].excerpt_sha256 == evidence.excerpt_sha256
+
+
+@pytest.mark.parametrize(
+    "challenge_text",
+    [
+        "Germany applications information. Complete the security check to continue.",
+        "Germany study details. Enable cookies to continue.",
+        "Germany study overview. Performing security verification.",
+        "Germany application notes. Temporary block due to automated queries.",
+    ],
+)
+def test_challenge_pages_are_blocked_not_verified(challenge_text: str) -> None:
+    evidence = assess_source(GOOD_URL, GOOD_TITLE, challenge_text, TOPIC)
+    assert evidence.status == "blocked"
+    assert evidence.classification == "unavailable"
+
+
+def test_incomplete_extraction_is_not_verified() -> None:
+    evidence = assess_source(
+        GOOD_URL,
+        GOOD_TITLE,
+        "Germany applications are outlined here. JavaScript is required to view the full content.",
+        TOPIC,
+    )
+    assert evidence.status == "incomplete"
+    assert evidence.classification == "unavailable"
+    assert evidence not in load_verified_sources(Path("nonexistent-evidence-directory"))

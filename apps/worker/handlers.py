@@ -62,6 +62,7 @@ from apps.memory import (
     summarize_old_turns,
 )
 from apps.natural_language import handle_owner_text
+from apps.provider_commands import handle_provider_command
 from apps.research_task import (
     RESEARCH_ACK,
     RESEARCH_USAGE,
@@ -108,6 +109,7 @@ _HELP = (
     "/status — সিস্টেমের অবস্থা\n"
     "/memory — আপনার প্রোফাইল, স্কিল ও মেমোরি\n"
     "/model [local|cloud|auto|fake] — LLM মোড\n"
+    "/provider — AI provider ব্যবস্থাপনা (list/add/validate/activate/approve/use/clear)\n"
     "/task <text> — ফাইল, কোড বা গবেষণার কাজ চালান\n"
     "/research <বিষয়> | <URL1> <URL2> — যাচাইকৃত সূত্রসহ রিপোর্ট\n"
     "/build new <বর্ণনা> — নতুন ওয়েব প্রজেক্ট\n"
@@ -882,6 +884,8 @@ async def _handle_command(
         return await _status(deps, session)
     if command == "model":
         return await _model_command(session, args)
+    if command == "provider":
+        return await handle_provider_command(deps, session, unified.chat_id, args)
     if command == "reset":
         conversation = await session.get(Conversation, inbound.conversation_id)
         if conversation is not None:

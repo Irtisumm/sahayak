@@ -29,6 +29,10 @@ ROOT_FILES = (
 SOURCE_DIRS = ("apps", "core", "migrations", "prompts", "scripts")
 EXTRA_PATHS = (
     "deploy/railway/entrypoint.sh",
+    "deploy/railway/sandbox_checkpoint_task.py",
+    "deploy/phase05-acceptance/run_acceptance.py",
+    "deploy/phase05-acceptance/sahayak_workbook.py",
+    "deploy/phase05-acceptance/sahayak_sheetcalc.py",
     "deploy/cloud/hermes/bridge-proxy/bridge_proxy.py",
     "benchmarks/hermes/bridge_serve.py",
 )

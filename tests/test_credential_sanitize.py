@@ -46,3 +46,27 @@ def test_redact_reveals_no_characters() -> None:
     assert rendered == f"<set: {len(REAL_LOOKING)} chars>"
     assert REAL_LOOKING[-4:] not in rendered
     assert redact("") == "<absent>"
+
+
+def test_redact_chat_credentials_masks_assignments_and_provider_commands() -> None:
+    from core.security.error_sanitizer import redact_chat_credentials
+
+    raw = (
+        "/provider add name=Bad provider_type=custom base_url=https://api.x.com/v1 "
+        "model=gpt-4o-mini api_key=synthetic-secret-value client-secret=abc123"
+    )
+    cleaned = redact_chat_credentials(raw)
+    assert cleaned is not None
+    assert "synthetic-secret-value" not in cleaned
+    assert "abc123" not in cleaned
+    assert "base_url=https://api.x.com/v1" in cleaned
+    assert "api_key=***" in cleaned
+
+    safe_ref = (
+        "/provider add name=Good base_url=https://api.x.com/v1 model=gpt-4o-mini "
+        "secret_ref=vault://provider-key"
+    )
+    assert redact_chat_credentials(safe_ref) == safe_ref
+    assert "sk-secret-token-value" not in redact_chat_credentials(
+        "Authorization: Bearer sk-secret-token-value"
+    )

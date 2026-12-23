@@ -14,6 +14,9 @@ dependencies = [
     "pydantic>=2.14,<3.0",
     "pydantic-settings>=2.16,<3.0",
     "structlog>=26.1,<27.0",
+    # Pinned per the approved vault implementation (core/security/crypto.py
+    # imports it directly, so it is a runtime dependency, not just types).
+    "cryptography==51.0.1",
     "arq>=0.28,<1.0",
     # arq 0.28 caps redis <6 (its own dependency range), so redis-py is
     # pinned to the newest 5.x rather than 7.x/8.x.

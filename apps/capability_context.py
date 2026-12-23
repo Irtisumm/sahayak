@@ -59,8 +59,7 @@ _CAPABILITIES: tuple[Capability, ...] = (
         name="chat",
         available=True,
         evidence=(
-            "apps/hermes_integration.py::HermesIntegration.smart_reply; "
-            "prompts/chat_system.yaml"
+            "apps/hermes_integration.py::HermesIntegration.smart_reply; prompts/chat_system.yaml"
         ),
         limitation=(
             "ordinary conversation and direct replies in Bengali, English or "
@@ -144,17 +143,18 @@ _CAPABILITIES: tuple[Capability, ...] = (
     ),
     Capability(
         name="hermes_browser",
-        available=True,
+        available=False,
         evidence=(
-            "deploy/phase05-acceptance/Dockerfile.browser (Chromium 156); "
-            "checkpoint sahaya-hermes-worker-v8; "
-            "deploy/phase05-acceptance/run_acceptance.py::BROWSER_TOOLSETS"
+            "apps/browser_contract.py::BROWSER_DRIVER_AVAILABLE (False); "
+            "apps/browser_runtime.py (adapter not wired); "
+            "docs/reports/PRODUCTION_READINESS_REPORT_20261222.md (historical worker smoke only)"
         ),
         limitation=(
-            "real browser navigation, page extraction and screenshots inside "
-            "the isolated Hermes worker; read-only actions are allowed, while "
-            "form submission and other external effects require owner approval; "
-            "CAPTCHA and access-control bypass are never used"
+            "the historical worker-browser smoke is not evidence of a currently "
+            "configured callable browser path; this application's browser driver "
+            "remains unwired and no authenticated session is connected. CAPTCHA/access "
+            "challenges must be reported "
+            "and handed to an authorized human; bypass is forbidden"
         ),
     ),
     Capability(
@@ -249,6 +249,37 @@ _CAPABILITIES: tuple[Capability, ...] = (
             "enabled"
         ),
     ),
+    Capability(
+        name="provider_administration",
+        available=False,
+        evidence=(
+            "apps/provider_commands.py (owner-only /provider commands); "
+            "apps/provider_admin.py (candidate, validation, approval, selection); "
+            "apps/capability_admin.py (hash-bound approval); "
+            "scripts/sahayak_secret.py (operator credential vault CLI); "
+            "docs/reports/ (controlled Provider A/B fixture verification)"
+        ),
+        limitation=(
+            "unavailable by default: owner-only /provider commands exist in code, but "
+            "live onboarding requires a configured MASTER_ENCRYPTION_KEY, approved "
+            "pricing metadata and an approved endpoint resolver; no live third-party "
+            "provider was validated and the Hermes worker bridge route does not consult "
+            "dynamic provider selection"
+        ),
+    ),
+    Capability(
+        name="integration_administration",
+        available=False,
+        evidence=(
+            "core/tools/integration_registry.py (injected store/transport required); "
+            "core/mcp_client.py (injected transport required); "
+            "apps/capability_admin.py (approval service not wired into runtime)"
+        ),
+        limitation=(
+            "unavailable — REST and remote MCP configuration can be prepared only in "
+            "isolated tests; no persistent owner-facing runtime integration is enabled"
+        ),
+    ),
 )
 
 
@@ -256,8 +287,7 @@ _CAPABILITIES: tuple[Capability, ...] = (
 
 _DESC_BN: dict[str, str] = {
     "chat": (
-        "সাধারণ কথোপকথন ও সরাসরি উত্তর (বাংলা, ইংরেজি বা Banglish); "
-        "গবেষণা বা বর্তমান তথ্যের দাবি বাস্তব যাচাই ছাড়া নয়"
+        "সাধারণ কথোপকথন ও সরাসরি উত্তর (বাংলা, ইংরেজি বা Banglish); গবেষণা বা বর্তমান তথ্যের দাবি বাস্তব যাচাই ছাড়া নয়"
     ),
     "calculator": (
         "নীতিমালায় সক্রিয় calculator টুল দিয়ে সীমিত গাণিতিক হিসাব; "
@@ -268,8 +298,7 @@ _DESC_BN: dict[str, str] = {
         "রাউটিংয়ের সময় শুধু পড়া হয় এবং গোপন তথ্য বাদ দেওয়া হয়"
     ),
     "web_search": (
-        "হালকা টুল লুপে একটি নির্দিষ্ট লাইভ ওয়েব সার্চ ও বাস্তব সোর্স উল্লেখ; "
-        "পেজ রেন্ডার করা বা ফর্ম পূরণ করা হয় না"
+        "হালকা টুল লুপে একটি নির্দিষ্ট লাইভ ওয়েব সার্চ ও বাস্তব সোর্স উল্লেখ; পেজ রেন্ডার করা বা ফর্ম পূরণ করা হয় না"
     ),
     "hermes_file": (
         "বিচ্ছিন্ন Hermes worker workspace (/workspace)-এ ফাইল তৈরি, সম্পাদনা ও "
@@ -284,8 +313,9 @@ _DESC_BN: dict[str, str] = {
         "ব্যর্থ, খালি বা ব্লকড পেজ সোর্স হিসেবে গণ্য হয় না; অসম্পূর্ণ ফলাফল সৎভাবে জানানো হয়"
     ),
     "hermes_browser": (
-        "Hermes worker-এর ভেতরে Chromium দিয়ে বাস্তব নেভিগেশন, পেজ এক্সট্রাকশন ও স্ক্রিনশট; "
-        "ফর্ম সাবমিট বা বাইরের প্রভাবের জন্য মালিকের অনুমোদন লাগে"
+        "উপলব্ধ নয় — বর্তমান worker-এ ব্রাউজার driver নিশ্চিতভাবে wired নয়; "
+        "পুরোনো smoke-test live capability প্রমাণ করে না। CAPTCHA বা access challenge হলে "
+        "উৎসকে unavailable চিহ্নিত করে অনুমোদিত মানব সহায়তা চাইতে হবে; bypass নিষিদ্ধ"
     ),
     "hermes_pdf": (
         "Hermes worker-এ PDF তৈরি ও যাচাই করে যাচাইকৃত ফাইল মালিকের কাছে পাঠানো; "
@@ -314,6 +344,16 @@ _DESC_BN: dict[str, str] = {
     "unapproved_deployment": (
         "উপলব্ধ নয় — প্রকাশ বা ডিপ্লয়ের জন্য মালিকের স্পষ্ট অনুমোদন ও "
         "কনফিগার করা লক্ষ্য লাগে; স্পষ্টভাবে সক্রিয় না হলে প্রকাশ বন্ধ থাকে"
+    ),
+    "provider_administration": (
+        "ডিফল্টভাবে উপলব্ধ নয় — owner-only /provider কমান্ড কোডে আছে, তবে লাইভ "
+        "onboarding-এর জন্য MASTER_ENCRYPTION_KEY, অনুমোদিত pricing ও endpoint "
+        "resolver প্রয়োজন; কোনো লাইভ তৃতীয় পক্ষের provider যাচাই করা হয়নি এবং "
+        "Hermes worker bridge আলাদা static রুট ব্যবহার করে"
+    ),
+    "integration_administration": (
+        "উপলব্ধ নয় — REST ও remote MCP কনফিগারেশন durable owner runtime-এ "
+        "যুক্ত নয়; network execution বন্ধ রাখা হয়েছে"
     ),
 }
 
@@ -349,9 +389,9 @@ _DESC_EN: dict[str, str] = {
         "is labeled honestly"
     ),
     "hermes_browser": (
-        "real browser navigation, page extraction and screenshots inside the "
-        "isolated Hermes worker; form submission and external effects require "
-        "owner approval"
+        "unavailable — historical worker-browser smoke does not prove a currently "
+        "configured callable runtime; no app-side driver or authenticated session is "
+        "wired. CAPTCHA/access challenges require authorized human handoff; bypass is forbidden"
     ),
     "hermes_pdf": (
         "generate and validate a PDF deliverable in the Hermes worker and deliver "
@@ -384,6 +424,16 @@ _DESC_EN: dict[str, str] = {
         "and a configured target; publication stays disabled unless explicitly "
         "enabled"
     ),
+    "provider_administration": (
+        "unavailable by default — owner-only /provider commands exist in code, but "
+        "live onboarding needs a configured MASTER_ENCRYPTION_KEY, approved pricing "
+        "and endpoint resolver; no live third-party provider was validated and the "
+        "Hermes worker bridge route does not consult dynamic provider selection"
+    ),
+    "integration_administration": (
+        "unavailable — REST and remote MCP configuration are not connected to a "
+        "persistent owner-facing runtime; network execution remains disabled"
+    ),
 }
 
 _LABELS: dict[str, dict[str, str]] = {
@@ -400,10 +450,7 @@ _LABELS: dict[str, dict[str, str]] = {
         "header": CAPABILITY_CONTEXT_HEADER,
         "available": "Available now:",
         "unavailable": "Unavailable (do not claim these):",
-        "intro": (
-            "Describe only these real capabilities; never claim an unavailable "
-            "capability."
-        ),
+        "intro": ("Describe only these real capabilities; never claim an unavailable capability."),
         "unknown": "additional capability",
         "desc": "no description",
         "limit": "limitation",

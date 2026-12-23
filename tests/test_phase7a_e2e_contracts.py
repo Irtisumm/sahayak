@@ -306,7 +306,8 @@ def test_project_versions_are_immutable_and_followup_creates_version_two(
     assert (v2_dir / "footer.js").read_text(encoding="utf-8") == "document.body.append('footer');"
     assert (project_path / "current").read_text(encoding="utf-8").strip() == "2"
     assert [
-        entry["sequence"] for entry in project_workspace.list_versions("owner-qa", project_id, root=root)
+        entry["sequence"]
+        for entry in project_workspace.list_versions("owner-qa", project_id, root=root)
     ] == [1, 2]
     loaded2 = project_workspace.load_project("owner-qa", project_id, root=root)
     assert loaded2["current_version"] == 2
@@ -317,9 +318,7 @@ def test_project_versions_are_immutable_and_followup_creates_version_two(
 
     # Attempting to overwrite version 1 is rejected and leaves it untouched.
     with pytest.raises(project_workspace.VersionExistsError):
-        project_workspace.commit_version(
-            "owner-qa", project_id, src2, root=root, sequence=1
-        )
+        project_workspace.commit_version("owner-qa", project_id, src2, root=root, sequence=1)
     assert (v1_dir / "index.html").read_text(encoding="utf-8") == v1_index
     assert not (v1_dir / "footer.js").exists()
 
@@ -414,9 +413,7 @@ def test_research_evidence_rejects_empty_wrong_and_private_sources_and_keeps_ful
     assert "example.org" not in rendered
     assert research_evidence.render_source_list([empty, wrong, blocked]) == ""
 
-    honest = research_evidence.render_source_list(
-        [empty, wrong, blocked], require_verified=False
-    )
+    honest = research_evidence.render_source_list([empty, wrong, blocked], require_verified=False)
     for marker in ("empty", "irrelevant", "blocked"):
         assert f"[{marker} - not used as a source]" in honest
 
@@ -504,14 +501,13 @@ def test_browser_actions_require_approval_and_runtime_reports_no_driver() -> Non
     assert browser_cap.available is False
     assert "browser_contract.py" in browser_cap.evidence
     hermes_browser = indexed["hermes_browser"]
-    assert hermes_browser.available is True
-    assert "Dockerfile.browser" in hermes_browser.evidence
+    assert hermes_browser.available is False
+    assert "historical worker smoke only" in hermes_browser.evidence
+    assert "CAPTCHA" in hermes_browser.limitation
     for language in ("en", "bn"):
         rendered = capability_context.render_capability_context(language)
         line = next(
-            item
-            for item in rendered.splitlines()
-            if item.startswith("- browser_automation:")
+            item for item in rendered.splitlines() if item.startswith("- browser_automation:")
         )
         if language == "en":
             assert "unavailable" in line.casefold()
@@ -519,9 +515,7 @@ def test_browser_actions_require_approval_and_runtime_reports_no_driver() -> Non
             assert "উপলব্ধ নয়" in line
 
 
-async def test_sensitive_path_and_caption_are_not_delivered(
-    fake_deps, tmp_path: Path
-) -> None:
+async def test_sensitive_path_and_caption_are_not_delivered(fake_deps, tmp_path: Path) -> None:
     safe = tmp_path / "safe_report.md"
     safe.write_text("# Safe report\n", encoding="utf-8")
     secret_dir = tmp_path / _PROVIDER_KEY
