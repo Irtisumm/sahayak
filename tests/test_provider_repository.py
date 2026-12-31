@@ -82,6 +82,10 @@ async def test_add_get_and_list_map_uuid_and_orm_field_names(db_session: AsyncSe
     assert row.secret_id == "team/key"
     assert row.timeout_seconds == 3.141592653589793
     assert row.config_hash == canonical_config_hash(provider)
+    assert row.pricing_model == "token"
+    assert row.fixed_cost_usd is None
+    assert row.included_input_tokens is None
+    assert row.included_output_tokens is None
 
     stored = await repo.get(provider.id)
     assert stored is not None
@@ -121,7 +125,151 @@ async def test_history_stores_safe_metadata_and_tracks_updates(db_session: Async
     assert all("private/token-id" not in repr(item.safe_metadata) for item in history)
     assert all("credential" not in repr(item.safe_metadata).lower() for item in history)
     assert history[0].safe_metadata["secret_ref_scheme"] == "secret"
+    assert history[0].safe_metadata["pricing"] == {
+        "pricing_model": "token",
+        "accounting_model": "token",
+        "input_per_million_usd": 0.15,
+        "output_per_million_usd": 0.6,
+        "fixed_cost_usd": None,
+        "included_input_tokens": None,
+        "included_output_tokens": None,
+        "reviewed_by": "owner",
+        "reviewed_at": "2026-01-01T00:00:00+00:00",
+        "approved": True,
+    }
     assert (await repo.get(provider.id)).status == "validated"  # type: ignore[union-attr]
+
+
+async def test_get_snapshot_reconstructs_owner_scoped_historical_config(
+    db_session: AsyncSession,
+) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+    original_hash = canonical_config_hash(provider)
+    changed = replace(provider, name="Renamed", version=2)
+    await repo.update(changed)
+
+    snapshot = await repo.get_snapshot(provider.id, 1, original_hash)
+
+    assert snapshot is not None
+    assert snapshot.version == 1
+    assert snapshot.name == "Primary"
+    assert snapshot.secret_id == "vault://team/key"
+    assert canonical_config_hash(snapshot) == original_hash
+    assert (
+        await ProviderRepository(db_session, OTHER).get_snapshot(provider.id, 1, original_hash)
+        is None
+    )
+
+
+async def test_get_snapshot_returns_none_for_unknown_version(db_session: AsyncSession) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+
+    assert await repo.get_snapshot(provider.id, 9, "a" * 64) is None
+
+
+async def test_get_snapshot_rejects_hash_mismatch(db_session: AsyncSession) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+
+    with pytest.raises(ProviderRepositoryError, match="fingerprint"):
+        await repo.get_snapshot(provider.id, 1, "a" * 64)
+
+
+async def test_get_snapshot_fails_closed_when_provider_is_revoked(
+    db_session: AsyncSession,
+) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+    digest = canonical_config_hash(provider)
+    row = await db_session.get(ProviderConfigRow, uuid.UUID(provider.id))
+    assert row is not None
+    row.lifecycle_state = "revoked"
+    await db_session.commit()
+
+    with pytest.raises(ProviderRepositoryError, match="revoked"):
+        await repo.get_snapshot(provider.id, 1, digest)
+
+
+async def test_historical_snapshot_is_reconstructed_and_fingerprint_verified(
+    db_session: AsyncSession,
+) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    original = _provider()
+    await repo.add(original)
+    changed = replace(original, name="Renamed", version=2)
+    await repo.update(changed, expected_version=1)
+
+    history = list(
+        (
+            await db_session.scalars(
+                select(ProviderConfigHistory)
+                .where(ProviderConfigHistory.provider_config_id == uuid.UUID(original.id))
+                .order_by(ProviderConfigHistory.config_version)
+            )
+        ).all()
+    )
+    pinned = await repo.get_snapshot(original.id, 1, history[0].config_hash)
+
+    assert pinned is not None
+    assert pinned.name == original.name
+    assert pinned.version == 1
+    assert canonical_config_hash(pinned) == history[0].config_hash
+    assert pinned.secret_id == original.secret_id
+
+
+async def test_historical_snapshot_returns_none_for_missing_provider_or_version(
+    db_session: AsyncSession,
+) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+    digest = canonical_config_hash(provider)
+
+    assert await repo.get_snapshot(str(uuid.uuid4()), 1, digest) is None
+    assert await repo.get_snapshot(provider.id, 2, digest) is None
+
+
+async def test_historical_snapshot_rejects_hash_mismatch(db_session: AsyncSession) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+
+    with pytest.raises(ProviderRepositoryError, match="fingerprint"):
+        await repo.get_snapshot(provider.id, 1, "0" * 64)
+
+
+async def test_historical_snapshot_fails_closed_for_revoked_provider(
+    db_session: AsyncSession,
+) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+    digest = canonical_config_hash(provider)
+    await repo.update(replace(provider, status="revoked", version=2), expected_version=1)
+
+    with pytest.raises(ProviderRepositoryError, match="revoked"):
+        await repo.get_snapshot(provider.id, 1, digest)
+
+
+async def test_historical_snapshot_rejects_incomplete_history_metadata(
+    db_session: AsyncSession,
+) -> None:
+    repo = ProviderRepository(db_session, OWNER)
+    provider = _provider()
+    await repo.add(provider)
+    history = await db_session.scalar(select(ProviderConfigHistory))
+    assert history is not None
+    history.safe_metadata = {"name": provider.name}
+    await db_session.commit()
+
+    with pytest.raises(ProviderRepositoryError, match="pricing metadata"):
+        await repo.get_snapshot(provider.id, 1, canonical_config_hash(provider))
 
 
 async def test_auth_constraints_and_transition_literals_are_checked(

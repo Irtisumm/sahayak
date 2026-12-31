@@ -51,6 +51,19 @@ def test_staging_root_dockerfile_is_railway_image_and_no_secrets_or_runtime_stat
         "sahayak_sheetcalc.py",
     }
     assert not (destination / ".env").exists()
+    for packaged in (
+        "core/security/pinned_http.py",
+        "core/models/provider_registry.py",
+        "core/models/provider_repository.py",
+        "core/models/provider_runtime.py",
+        "core/model_bridge.py",
+        "core/hermes_adapter.py",
+        "apps/hermes_integration.py",
+        "deploy/cloud/hermes/bridge-proxy/bridge_proxy.py",
+        "deploy/hermes-phase05/plugins/model-providers/sahayak-bridge/__init__.py",
+        "deploy/hermes-phase05/plugins/model-providers/sahayak-bridge/plugin.yaml",
+    ):
+        assert (destination / packaged).is_file()
     for path in destination.rglob("*"):
         if path.is_file():
             assert path.suffix.lower() not in {".db", ".sqlite", ".token", ".key", ".pem"}

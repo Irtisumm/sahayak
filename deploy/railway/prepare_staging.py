@@ -35,6 +35,8 @@ EXTRA_PATHS = (
     "deploy/phase05-acceptance/sahayak_sheetcalc.py",
     "deploy/cloud/hermes/bridge-proxy/bridge_proxy.py",
     "benchmarks/hermes/bridge_serve.py",
+    "deploy/hermes-phase05/plugins/model-providers/sahayak-bridge/__init__.py",
+    "deploy/hermes-phase05/plugins/model-providers/sahayak-bridge/plugin.yaml",
 )
 IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".mypy_cache")
 
@@ -103,6 +105,20 @@ def prepare(source: Path, destination: Path, *, replace: bool = False) -> dict[s
                 ".pfx",
             }:
                 path.unlink()
+        for required in (
+            "core/models/provider_registry.py",
+            "core/models/provider_repository.py",
+            "core/models/provider_runtime.py",
+            "core/security/pinned_http.py",
+            "core/model_bridge.py",
+            "core/hermes_adapter.py",
+            "apps/hermes_integration.py",
+            "deploy/cloud/hermes/bridge-proxy/bridge_proxy.py",
+            "deploy/hermes-phase05/plugins/model-providers/sahayak-bridge/__init__.py",
+            "deploy/hermes-phase05/plugins/model-providers/sahayak-bridge/plugin.yaml",
+        ):
+            if not (destination / required).is_file():
+                raise ValueError(f"staged package is missing required runtime file: {required}")
         (destination / ".railway-staging").write_text(
             "created by deploy/railway/prepare_staging.py\n", encoding="utf-8"
         )

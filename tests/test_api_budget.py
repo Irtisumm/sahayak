@@ -887,3 +887,52 @@ def test_bridge_bind_failure_is_fatal_and_port_is_exclusive(tmp_path: Path) -> N
         assert second._server is None
     finally:
         first.close()
+
+
+def test_dynamic_price_override_is_used_for_reservation_and_reconciliation() -> None:
+    budget = RequestBudget(
+        max_requests=1,
+        max_input_tokens=10_000,
+        max_output_tokens=10_000,
+        max_cost_usd=1.0,
+        deadline_seconds=60.0,
+        prices={"gpt-4o-mini": Price(0.15, 0.60)},
+    )
+    reservation = budget.reserve(
+        "gpt-4o-mini",
+        est_input_tokens=100,
+        max_output_tokens=100,
+        price=Price(0.20, 0.80),
+    )
+    assert reservation.price == Price(0.20, 0.80)
+    assert reservation.cost_usd == pytest.approx(100 / 1_000_000 * 0.20 + 100 / 1_000_000 * 0.80)
+    delta = budget.reconcile_output(
+        "gpt-4o-mini",
+        reserved_output=100,
+        actual_output=50,
+        reservation_id=reservation.reservation_id,
+    )
+    assert delta == -50
+    assert budget.used_cost_usd == pytest.approx(100 / 1_000_000 * 0.20 + 50 / 1_000_000 * 0.80)
+
+
+def test_fixed_cost_reservation_is_charged_once_and_never_refunded() -> None:
+    budget = RequestBudget(
+        max_requests=1,
+        max_input_tokens=10_000,
+        max_output_tokens=10_000,
+        max_cost_usd=10.0,
+        deadline_seconds=60.0,
+        prices={"subscription-model": Price(0.0, 0.0)},
+    )
+    reservation = budget.reserve(
+        "subscription-model",
+        est_input_tokens=100,
+        max_output_tokens=100,
+        fixed_cost_usd=7.25,
+    )
+    assert reservation.fixed_cost_usd == 7.25
+    assert reservation.cost_usd == pytest.approx(7.25)
+    assert budget.used_cost_usd == pytest.approx(7.25)
+    assert budget.used_input_tokens == 100
+    assert budget.used_output_tokens == 100

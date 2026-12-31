@@ -230,6 +230,190 @@ class ProviderRepository:
                 )
             yield
 
+    async def get_snapshot(
+        self, provider_id: str, version: int, config_hash: str
+    ) -> ProviderConfig | None:
+        """Load a pinned, owner-scoped historical provider config.
+
+        The snapshot is reconstructed exclusively from the append-only safe
+        history entry and the provider row's credential reference. It is never
+        selected implicitly and is rejected if revoked or if any fingerprint
+        fails to match.
+        """
+        provider_uuid = _parse_provider_id(provider_id)
+        if version < 1:
+            raise ProviderRepositoryError("provider snapshot version must be positive")
+        if not isinstance(config_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", config_hash):
+            raise ProviderRepositoryError("provider snapshot hash is invalid")
+        started = not self._session.in_transaction()
+        try:
+            row = await self._session.scalar(
+                select(ProviderConfigRow).where(
+                    ProviderConfigRow.id == provider_uuid,
+                    ProviderConfigRow.owner_id == self._owner_id,
+                )
+            )
+            if row is None:
+                return None
+            if _validate_state(row.lifecycle_state) == "revoked":
+                raise ProviderRepositoryError("revoked provider snapshots cannot be restored")
+            history = await self._session.scalar(
+                select(ProviderConfigHistory).where(
+                    ProviderConfigHistory.provider_config_id == provider_uuid,
+                    ProviderConfigHistory.config_version == version,
+                )
+            )
+            if history is None:
+                return None
+            if history.config_hash != config_hash or history.config_version != version:
+                raise ProviderRepositoryError(
+                    "provider snapshot fingerprint does not match history"
+                )
+            return self._provider_from_history(row, history)
+        finally:
+            if started and self._session.in_transaction():
+                await self._session.rollback()
+
+    async def get_active(self) -> ProviderConfig | None:
+        """Return the owner's single active provider, if one is persisted."""
+        started = not self._session.in_transaction()
+        try:
+            row = await self._session.scalar(
+                select(ProviderConfigRow)
+                .where(
+                    ProviderConfigRow.owner_id == self._owner_id,
+                    ProviderConfigRow.lifecycle_state == "active",
+                )
+                .limit(1)
+            )
+            if row is None:
+                return None
+            history = await self._latest_history(row.id)
+            return self._provider_from_row(row, history)
+        finally:
+            if started and self._session.in_transaction():
+                await self._session.rollback()
+
+    async def get_fallback(self) -> ProviderConfig | None:
+        """Return the lowest-priority persisted fallback provider, if any.
+
+        This is a read-only selection helper. It does not promote the
+        fallback or change the active provider; callers must use the
+        activation workflow for an approved switch.
+        """
+        started = not self._session.in_transaction()
+        try:
+            row = await self._session.scalar(
+                select(ProviderConfigRow)
+                .where(
+                    ProviderConfigRow.owner_id == self._owner_id,
+                    ProviderConfigRow.lifecycle_state == "fallback",
+                )
+                .order_by(ProviderConfigRow.fallback_order, ProviderConfigRow.id)
+                .limit(1)
+            )
+            if row is None:
+                return None
+            history = await self._latest_history(row.id)
+            return self._provider_from_row(row, history)
+        finally:
+            if started and self._session.in_transaction():
+                await self._session.rollback()
+
+    def _provider_from_history(
+        self, row: ProviderConfigRow, history: ProviderConfigHistory
+    ) -> ProviderConfig:
+        """Reconstruct a historical snapshot from safe history metadata."""
+        metadata = history.safe_metadata if isinstance(history.safe_metadata, dict) else {}
+        if not metadata:
+            raise ProviderRepositoryError("provider history snapshot is missing")
+        pricing_record = metadata.get("pricing", {})
+        if not isinstance(pricing_record, dict):
+            raise ProviderRepositoryError("provider history pricing metadata is invalid")
+        reviewed_at = _parse_datetime(pricing_record.get("reviewed_at"))
+        if reviewed_at is None:
+            raise ProviderRepositoryError("provider history pricing metadata is incomplete")
+        reviewed_by = pricing_record.get("reviewed_by")
+        if not isinstance(reviewed_by, str) or not reviewed_by:
+            raise ProviderRepositoryError("provider history pricing metadata is incomplete")
+        input_price = pricing_record.get("input_per_million_usd")
+        output_price = pricing_record.get("output_per_million_usd")
+        pricing_model = str(
+            pricing_record.get("pricing_model", pricing_record.get("accounting_model", "token"))
+        )
+        if pricing_model not in {"token", "fixed_subscription"}:
+            raise ProviderRepositoryError("provider history pricing model is invalid")
+        fixed_cost = pricing_record.get("fixed_cost_usd")
+        included_input = pricing_record.get("included_input_tokens")
+        included_output = pricing_record.get("included_output_tokens")
+        if pricing_model == "token" and (
+            not isinstance(input_price, (int, float))
+            or isinstance(input_price, bool)
+            or not isinstance(output_price, (int, float))
+            or isinstance(output_price, bool)
+        ):
+            raise ProviderRepositoryError("provider history pricing metadata is incomplete")
+        if pricing_model == "fixed_subscription" and (
+            input_price is not None
+            or output_price is not None
+            or not isinstance(fixed_cost, (int, float))
+            or isinstance(fixed_cost, bool)
+            or not isinstance(included_input, int)
+            or isinstance(included_input, bool)
+            or not isinstance(included_output, int)
+            or isinstance(included_output, bool)
+        ):
+            raise ProviderRepositoryError("provider history subscription metadata is incomplete")
+        state = _validate_state(str(metadata.get("status", "")))
+        secret_scheme = metadata.get("secret_ref_scheme")
+        if not isinstance(secret_scheme, str) or secret_scheme not in {"secret", "vault", "none"}:
+            raise ProviderRepositoryError("provider history secret reference is invalid")
+        secret_ref = _secret_ref_from_storage(
+            str(metadata.get("auth_method", "")),
+            row.secret_id,
+            secret_scheme if secret_scheme in {"secret", "vault"} else "secret",
+        )
+        capabilities = metadata.get("capabilities")
+        if not isinstance(capabilities, list) or any(
+            not isinstance(item, str) for item in capabilities
+        ):
+            raise ProviderRepositoryError("provider history capability metadata is invalid")
+        snapshot = ProviderConfig(
+            id=str(row.id),
+            name=str(metadata.get("name", "")),
+            provider_type=str(metadata.get("provider_type", "")),
+            base_url=str(metadata.get("base_url", "")),
+            model_id=str(metadata.get("model_id", "")),
+            auth_method=cast(Any, metadata.get("auth_method")),
+            secret_id=secret_ref,
+            capabilities=tuple(capabilities),
+            context_window=int(metadata.get("context_window", 0)),
+            max_output_tokens=int(metadata.get("max_output_tokens", 0)),
+            timeout_seconds=float(metadata.get("timeout_seconds", 0.0)),
+            concurrency_limit=int(metadata.get("concurrency_limit", 0)),
+            pricing=PricingMetadata(
+                input_per_million_usd=(float(input_price) if input_price is not None else None),
+                output_per_million_usd=(float(output_price) if output_price is not None else None),
+                reviewed_by=reviewed_by,
+                reviewed_at=reviewed_at,
+                approved=bool(pricing_record.get("approved", False)),
+                accounting_model=cast(Any, pricing_model),
+                fixed_cost_usd=(float(fixed_cost) if fixed_cost is not None else None),
+                included_input_tokens=included_input,
+                included_output_tokens=included_output,
+            ),
+            status=state,
+            fallback_priority=int(metadata.get("fallback_priority", 0)),
+            config_hash=history.config_hash,
+            version=history.config_version,
+            validated_at=_parse_datetime(metadata.get("validated_at")),
+        )
+        if canonical_config_hash(snapshot) != history.config_hash:
+            raise ProviderRepositoryError(
+                "provider history snapshot cannot be verified against its configuration hash"
+            )
+        return snapshot
+
     async def _latest_history(self, provider_id: uuid.UUID) -> ProviderConfigHistory | None:
         return await self._session.scalar(
             select(ProviderConfigHistory)
@@ -261,6 +445,10 @@ class ProviderRepository:
             max_concurrency=provider.concurrency_limit,
             price_input_per_million=provider.pricing.input_per_million_usd,
             price_output_per_million=provider.pricing.output_per_million_usd,
+            pricing_model=provider.pricing.accounting_model,
+            fixed_cost_usd=provider.pricing.fixed_cost_usd,
+            included_input_tokens=provider.pricing.included_input_tokens,
+            included_output_tokens=provider.pricing.included_output_tokens,
             price_currency="USD",
             price_verified=provider.pricing.approved,
             price_reviewed_at=_aware(provider.pricing.reviewed_at),
@@ -293,6 +481,10 @@ class ProviderRepository:
             "max_concurrency",
             "price_input_per_million",
             "price_output_per_million",
+            "pricing_model",
+            "fixed_cost_usd",
+            "included_input_tokens",
+            "included_output_tokens",
             "price_currency",
             "price_verified",
             "price_reviewed_at",
@@ -325,14 +517,22 @@ class ProviderRepository:
             "timeout_seconds": provider.timeout_seconds,
             "concurrency_limit": provider.concurrency_limit,
             "pricing": {
+                "pricing_model": pricing.accounting_model,
+                "accounting_model": pricing.accounting_model,
                 "input_per_million_usd": pricing.input_per_million_usd,
                 "output_per_million_usd": pricing.output_per_million_usd,
+                "fixed_cost_usd": pricing.fixed_cost_usd,
+                "included_input_tokens": pricing.included_input_tokens,
+                "included_output_tokens": pricing.included_output_tokens,
                 "reviewed_by": pricing.reviewed_by,
                 "reviewed_at": _aware(pricing.reviewed_at).isoformat(),
                 "approved": pricing.approved,
             },
             "status": provider.status,
             "fallback_priority": provider.fallback_priority,
+            "validated_at": _aware(provider.validated_at).isoformat()
+            if provider.validated_at is not None
+            else None,
         }
         digest = provider.config_hash or canonical_config_hash(provider)
         self._session.add(
@@ -350,6 +550,12 @@ class ProviderRepository:
     def _provider_from_row(
         self, row: ProviderConfigRow, history: ProviderConfigHistory | None
     ) -> ProviderConfig:
+        if history is not None and (
+            history.config_version != row.config_version or history.config_hash != row.config_hash
+        ):
+            raise ProviderRepositoryError(
+                "provider configuration and latest history snapshot are inconsistent"
+            )
         metadata = (
             history.safe_metadata if history and isinstance(history.safe_metadata, dict) else {}
         )
@@ -364,8 +570,22 @@ class ProviderRepository:
             reviewed_by = str(self._owner_id)
         input_price = row.price_input_per_million
         output_price = row.price_output_per_million
-        if input_price is None or output_price is None:
+        accounting_model = str(row.pricing_model)
+        fixed_cost = row.fixed_cost_usd
+        included_input = row.included_input_tokens
+        included_output = row.included_output_tokens
+        if history is not None and isinstance(pricing_record, dict):
+            input_price = pricing_record.get("input_per_million_usd")
+            output_price = pricing_record.get("output_per_million_usd")
+            fixed_cost = pricing_record.get("fixed_cost_usd")
+            included_input = pricing_record.get("included_input_tokens")
+            included_output = pricing_record.get("included_output_tokens")
+        if accounting_model == "token" and (input_price is None or output_price is None):
             raise ProviderRepositoryError("provider pricing metadata is incomplete")
+        if accounting_model == "fixed_subscription" and (
+            fixed_cost is None or included_input is None or included_output is None
+        ):
+            raise ProviderRepositoryError("provider subscription metadata is incomplete")
         state = _validate_state(row.lifecycle_state)
         secret_scheme = metadata.get("secret_ref_scheme")
         if not isinstance(secret_scheme, str) or secret_scheme not in {"secret", "vault"}:
@@ -392,11 +612,15 @@ class ProviderRepository:
             timeout_seconds=float(row.timeout_seconds),
             concurrency_limit=row.max_concurrency,
             pricing=PricingMetadata(
-                input_per_million_usd=float(input_price),
-                output_per_million_usd=float(output_price),
+                input_per_million_usd=(float(input_price) if input_price is not None else None),
+                output_per_million_usd=(float(output_price) if output_price is not None else None),
                 reviewed_by=reviewed_by,
                 reviewed_at=_aware(reviewed_at),
                 approved=row.price_verified,
+                accounting_model=cast(Any, accounting_model),
+                fixed_cost_usd=(float(fixed_cost) if fixed_cost is not None else None),
+                included_input_tokens=included_input,
+                included_output_tokens=included_output,
             ),
             status=state,
             fallback_priority=row.fallback_order or 0,

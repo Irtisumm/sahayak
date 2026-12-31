@@ -456,6 +456,31 @@ async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None
 
         drift_cols = await conn.run_sync(_missing_drift_columns)
 
+        def _task_provider_selection_missing(sync_conn: Connection) -> bool:
+            inspector = inspect(sync_conn)
+            if not inspector.has_table("tasks"):
+                return False
+            return "provider_selection" not in {
+                column["name"] for column in inspector.get_columns("tasks")
+            }
+
+        missing_task_provider_selection = await conn.run_sync(_task_provider_selection_missing)
+
+        def _missing_provider_pricing_columns(sync_conn: Connection) -> list[tuple[str, str]]:
+            inspector = inspect(sync_conn)
+            if not inspector.has_table("provider_configs"):
+                return []
+            existing = {column["name"] for column in inspector.get_columns("provider_configs")}
+            wanted = {
+                "pricing_model": "TEXT NOT NULL DEFAULT 'token'",
+                "fixed_cost_usd": "FLOAT",
+                "included_input_tokens": "INTEGER",
+                "included_output_tokens": "INTEGER",
+            }
+            return [(name, ddl) for name, ddl in wanted.items() if name not in existing]
+
+        missing_provider_pricing_columns = await conn.run_sync(_missing_provider_pricing_columns)
+
         def _tasks_check_needs_rebuild(sync_conn: Connection) -> bool:
             """True when the durable tasks CHECK lacks the awaiting_input status.
 
@@ -496,6 +521,37 @@ async def _ensure_lite_schema(factory: async_sessionmaker[AsyncSession]) -> None
             async with factory() as session:
                 conn = await session.connection()
                 await conn.run_sync(_add_column())
+                await session.commit()
+        if missing_task_provider_selection:
+            log.warning("lite.schema_migrate", table="tasks", column="provider_selection")
+
+            async with factory() as session:
+                conn = await session.connection()
+                await conn.run_sync(
+                    lambda sync_conn: sync_conn.execute(
+                        text("ALTER TABLE tasks ADD COLUMN provider_selection JSON")
+                    )
+                )
+                await session.commit()
+        for column, ddl in missing_provider_pricing_columns:
+            log.warning("lite.schema_migrate", table="provider_configs", column=column)
+
+            async with factory() as session:
+                conn = await session.connection()
+                column_name = column
+                ddl_text = ddl
+
+                def _add_provider_column(
+                    sync_conn: Connection,
+                    /,
+                    column_name: str = column_name,
+                    ddl_text: str = ddl_text,
+                ) -> None:
+                    sync_conn.execute(
+                        text(f"ALTER TABLE provider_configs ADD COLUMN {column_name} {ddl_text}")
+                    )
+
+                await conn.run_sync(_add_provider_column)
                 await session.commit()
         if rebuild_tasks:
             log.warning("lite.schema_migrate", table="tasks", column="status:awaiting_input")

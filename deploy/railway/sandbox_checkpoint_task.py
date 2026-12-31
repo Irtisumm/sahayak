@@ -14,6 +14,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -97,12 +98,86 @@ def _build_skills_archive() -> str:
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
-class _Forwarder:
-    """TCP forwarding from the Docker host gateway to the private bridge proxy."""
+def _inject_provider_snapshot(
+    request: bytes, *, selection_id: str, version: int, config_hash: str
+) -> bytes:
+    """Add a validated immutable task provider fingerprint to bridge chat JSON."""
+    header_end = request.find(b"\r\n\r\n")
+    if header_end < 0:
+        raise ValueError("malformed worker HTTP request")
+    header = request[:header_end]
+    body = request[header_end + 4 :]
+    first_line = header.split(b"\r\n", 1)[0]
+    if b" /v1/chat/completions " not in first_line:
+        return request
+    try:
+        content_length_line = next(
+            line
+            for line in header.split(b"\r\n")[1:]
+            if line.lower().startswith(b"content-length:")
+        )
+        content_length = int(content_length_line.partition(b":")[2].strip())
+    except (StopIteration, ValueError):
+        raise ValueError("chat request must have a valid Content-Length") from None
+    if content_length != len(body) or content_length > 256 * 1024:
+        raise ValueError("chat request body length is invalid")
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("chat request body must be JSON") from None
+    if not isinstance(payload, dict):
+        raise ValueError("chat request body must be a JSON object")
+    if payload.get("selection_id") not in (None, selection_id):
+        raise ValueError("chat request attempted to override provider selection")
+    if payload.get("selection_version") not in (None, version):
+        raise ValueError("chat request attempted to override provider version")
+    if payload.get("selection_config_hash") not in (None, config_hash):
+        raise ValueError("chat request attempted to override provider fingerprint")
+    payload["selection_id"] = selection_id
+    payload["selection_version"] = version
+    payload["selection_config_hash"] = config_hash
+    updated_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    lines = [
+        line
+        for line in header.split(b"\r\n")
+        if not line.lower().startswith((b"content-length:", b"connection:"))
+    ]
+    lines.append(f"Content-Length: {len(updated_body)}".encode("ascii"))
+    lines.append(b"Connection: close")
+    return b"\r\n".join(lines) + b"\r\n\r\n" + updated_body
 
-    def __init__(self, host: str, port: int) -> None:
+
+class _Forwarder:
+    """Bounded bridge forwarder with an optional task-pinned provider snapshot."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        selection_id: str | None = None,
+        selection_version: int | None = None,
+        selection_config_hash: str | None = None,
+    ) -> None:
+        snapshot_values = (selection_id, selection_version, selection_config_hash)
+        if any(value is not None for value in snapshot_values) and not all(
+            value is not None for value in snapshot_values
+        ):
+            raise ValueError("task provider snapshot must be complete")
+        if selection_id is not None and (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", selection_id)
+            or not isinstance(selection_version, int)
+            or isinstance(selection_version, bool)
+            or selection_version < 1
+            or not isinstance(selection_config_hash, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", selection_config_hash)
+        ):
+            raise ValueError("task provider snapshot is invalid")
         self.host = host
         self.port = port
+        self.selection_id = selection_id
+        self.selection_version = selection_version
+        self.selection_config_hash = selection_config_hash
         self._stop = threading.Event()
         self._server: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -129,38 +204,92 @@ class _Forwarder:
             threading.Thread(target=self._relay_client, args=(client,), daemon=True).start()
 
     def _relay_client(self, client: socket.socket) -> None:
-        upstream: socket.socket | None = None
+        import http.client
+
         try:
-            upstream = socket.create_connection((self.host, self.port), timeout=15)
             client.settimeout(300)
-            upstream.settimeout(300)
-
-            def pump(source: socket.socket, destination: socket.socket) -> None:
+            reader = client.makefile("rb")
+            while not self._stop.is_set():
+                request_line = reader.readline(16_385)
+                if not request_line:
+                    break
+                if len(request_line) > 16_384 or not request_line.endswith(b"\r\n"):
+                    break
+                header_lines: list[bytes] = []
+                total_header_bytes = len(request_line)
+                while True:
+                    line = reader.readline(16_385)
+                    if not line or len(line) > 16_384:
+                        raise ValueError("worker HTTP headers exceed limit")
+                    total_header_bytes += len(line)
+                    if total_header_bytes > 16_384:
+                        raise ValueError("worker HTTP headers exceed limit")
+                    if line == b"\r\n":
+                        break
+                    header_lines.append(line.rstrip(b"\r\n"))
+                lengths = [
+                    line.partition(b":")[2].strip()
+                    for line in header_lines
+                    if line.lower().startswith(b"content-length:")
+                ]
+                if len(lengths) > 1 or any(
+                    line.lower().startswith(b"transfer-encoding:") for line in header_lines
+                ):
+                    raise ValueError("worker HTTP framing is ambiguous")
+                body_length = int(lengths[0]) if lengths else 0
+                if body_length < 0 or body_length > 256 * 1024:
+                    raise ValueError("worker HTTP body exceeds limit")
+                body = reader.read(body_length) if body_length else b""
+                if len(body) != body_length:
+                    break
+                request = request_line + b"\r\n".join(header_lines) + b"\r\n\r\n" + body
+                if self.selection_id is not None:
+                    request = _inject_provider_snapshot(
+                        request,
+                        selection_id=self.selection_id,
+                        version=int(self.selection_version or 0),
+                        config_hash=str(self.selection_config_hash or ""),
+                    )
+                rewritten_header, _, rewritten_body = request.partition(b"\r\n\r\n")
+                method, target, _version = (
+                    rewritten_header.split(b"\r\n", 1)[0].decode("ascii").split()
+                )
+                outbound_headers: dict[str, str] = {}
+                for line in rewritten_header.split(b"\r\n")[1:]:
+                    name, separator, value = line.decode("latin-1").partition(":")
+                    if separator and name.lower() not in {"host", "connection", "content-length"}:
+                        outbound_headers[name] = value.strip()
+                outbound_headers["Content-Length"] = str(len(rewritten_body))
+                outbound_headers["Connection"] = "close"
+                connection = http.client.HTTPConnection(self.host, self.port, timeout=300)
                 try:
-                    while not self._stop.is_set():
-                        chunk = source.recv(65536)
-                        if not chunk:
-                            break
-                        destination.sendall(chunk)
-                except OSError:
-                    pass
+                    connection.request(
+                        method, target, body=rewritten_body or None, headers=outbound_headers
+                    )
+                    response = connection.getresponse()
+                    response_body = response.read(4 * 1024 * 1024 + 1)
+                    if len(response_body) > 4 * 1024 * 1024:
+                        raise ValueError("bridge response exceeds limit")
+                    status = f"HTTP/1.1 {response.status} {response.reason}\r\n".encode("latin-1")
+                    response_headers = [
+                        (name, value)
+                        for name, value in response.getheaders()
+                        if name.lower() not in {"connection", "content-length", "transfer-encoding"}
+                    ]
                 finally:
-                    try:
-                        destination.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-
-            request_thread = threading.Thread(target=pump, args=(client, upstream), daemon=True)
-            response_thread = threading.Thread(target=pump, args=(upstream, client), daemon=True)
-            request_thread.start()
-            response_thread.start()
-            request_thread.join()
-            response_thread.join()
-        except OSError:
+                    connection.close()
+                client.sendall(status)
+                for name, value in response_headers:
+                    client.sendall(f"{name}: {value}\r\n".encode("latin-1"))
+                client.sendall(
+                    f"Content-Length: {len(response_body)}\r\nConnection: keep-alive\r\n\r\n".encode(
+                        "ascii"
+                    )
+                )
+                client.sendall(response_body)
+        except (OSError, ValueError, UnicodeError):
             pass
         finally:
-            if upstream is not None:
-                upstream.close()
             client.close()
 
     def stop(self) -> None:
@@ -209,6 +338,19 @@ def main() -> int:
             raise ValueError("invalid Sandbox task run id")
         if not 1 <= timeout_seconds <= 3600:
             raise ValueError("invalid Sandbox task timeout")
+        selection_id = _env("SAHAYAK_TASK_SELECTION_ID", required=False)
+        raw_provider_version = _env("SAHAYAK_TASK_PROVIDER_VERSION", required=False)
+        provider_config_hash = _env("SAHAYAK_TASK_PROVIDER_CONFIG_HASH", required=False)
+        snapshot_values = (selection_id, raw_provider_version, provider_config_hash)
+        if any(snapshot_values) and not all(snapshot_values):
+            raise ValueError("provider snapshot bootstrap values are incomplete")
+        provider_version: int | None = None
+        if all(snapshot_values):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", selection_id):
+                raise ValueError("provider selection ID is invalid")
+            provider_version = int(raw_provider_version)
+            if provider_version < 1 or not re.fullmatch(r"[0-9a-f]{64}", provider_config_hash):
+                raise ValueError("provider snapshot fingerprint is invalid")
         skills_b64 = _env("SAHAYAK_TASK_SKILLS_B64", required=False)
         if skills_b64:
             try:
@@ -234,7 +376,13 @@ def main() -> int:
         token_file.write_text(token, encoding="utf-8")
         os.chmod(prompt_file, 0o600)
         os.chmod(token_file, 0o600)
-        forwarder = _Forwarder(split.hostname, target_port)
+        forwarder = _Forwarder(
+            split.hostname,
+            target_port,
+            selection_id=selection_id or None,
+            selection_version=provider_version,
+            selection_config_hash=provider_config_hash or None,
+        )
         forwarder.start()
         cmd = [
             "python3",

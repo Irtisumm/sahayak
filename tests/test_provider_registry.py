@@ -307,6 +307,45 @@ async def test_duplicate_names_are_case_insensitive() -> None:
         await registry.register(_provider(name="service"))
 
 
+async def test_token_pricing_requires_central_approved_catalog_entry() -> None:
+    provider = _provider()
+    registry = ProviderRegistry(
+        MemoryRepository(),
+        Probe(),
+        approved_pricing={},
+        endpoint_validator=lambda _host: EndpointResolution(
+            dnssec_validated=True, addresses=("8.8.8.8",)
+        ),
+    )
+
+    with pytest.raises(ProviderValidationError, match="reviewed approved metadata"):
+        await registry.register(provider)
+
+
+async def test_provider_price_must_match_central_approved_entry() -> None:
+    provider = _provider()
+    registry = ProviderRegistry(
+        MemoryRepository(),
+        Probe(),
+        approved_pricing={
+            ("custom", "sample/model-1"): PricingMetadata(
+                input_per_million_usd=0.2,
+                output_per_million_usd=0.6,
+                reviewed_by="owner",
+                reviewed_at=datetime(2026, 1, 1, tzinfo=UTC),
+            )
+        },
+        endpoint_validator=lambda _host: EndpointResolution(
+            dnssec_validated=True, addresses=("8.8.8.8",)
+        ),
+    )
+
+    with pytest.raises(ProviderValidationError, match="central catalog"):
+        await registry.register(
+            replace(provider, pricing=replace(provider.pricing, output_per_million_usd=0.01))
+        )
+
+
 @pytest.mark.parametrize(
     "url",
     [

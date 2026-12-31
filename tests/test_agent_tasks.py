@@ -20,7 +20,8 @@ from apps import agent_tasks
 from apps.agent_tasks import AgentTaskAcknowledgement, AgentTaskConfig
 from apps.worker import handlers
 from core.channels.schema import Sender, UnifiedMessage
-from core.db.models import Message, Outbox
+from core.db.models import Message, Outbox, Task
+from core.models.provider_registry import PricingMetadata, ProviderConfig, canonical_config_hash
 from tests.conftest import SpyingQueue, bootstrap_owner
 
 _TOKEN_CONTENT = "mock-bridge-token-that-must-not-leak"
@@ -868,6 +869,277 @@ async def test_short_task_sends_no_timer_notices(fake_deps, monkeypatch) -> None
     monkeypatch.delenv("SAHAYAK_TASK_LONG_RUNNING_NOTICE_SECONDS", raising=False)
     await agent_tasks._send_progress_updates(fake_deps, "12345", "task-short", timeout_seconds=600)
     assert sent == []
+
+
+def _provider(provider_id: str = "provider-1", *, status: str = "active") -> ProviderConfig:
+    provider = ProviderConfig(
+        id=provider_id,
+        name="Primary",
+        provider_type="custom",
+        base_url="https://api.example.com/v1",
+        model_id="sample/model-1",
+        auth_method="secret_ref",
+        secret_id="vault://tests/provider-key",
+        capabilities=("chat", "tools"),
+        context_window=8192,
+        max_output_tokens=1024,
+        timeout_seconds=3.0,
+        concurrency_limit=4,
+        pricing=PricingMetadata(
+            input_per_million_usd=0.2,
+            output_per_million_usd=0.6,
+            reviewed_by="owner",
+            reviewed_at=datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+        status=status,  # type: ignore[arg-type]
+        version=1,
+        validated_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    return ProviderConfig(
+        id=provider.id,
+        name=provider.name,
+        provider_type=provider.provider_type,
+        base_url=provider.base_url,
+        model_id=provider.model_id,
+        auth_method=provider.auth_method,
+        secret_id=provider.secret_id,
+        capabilities=provider.capabilities,
+        context_window=provider.context_window,
+        max_output_tokens=provider.max_output_tokens,
+        timeout_seconds=provider.timeout_seconds,
+        concurrency_limit=provider.concurrency_limit,
+        pricing=provider.pricing,
+        status=provider.status,
+        fallback_priority=provider.fallback_priority,
+        config_hash=canonical_config_hash(provider),
+        version=provider.version,
+        validated_at=provider.validated_at,
+    )
+
+
+class _Selector:
+    def __init__(self, provider: ProviderConfig | None) -> None:
+        self.provider = provider
+        self.active_calls: list[str] = []
+        self.snapshot_calls: list[tuple[str, int, str]] = []
+
+    async def load_active_selection(self) -> str | None:
+        return self.provider.id if self.provider is not None else None
+
+    async def select_active(self, provider_id: str) -> ProviderConfig | None:
+        self.active_calls.append(provider_id)
+        return (
+            self.provider if self.provider is not None and self.provider.id == provider_id else None
+        )
+
+    async def select_snapshot(
+        self, *, provider_id: str, version: int, config_hash: str
+    ) -> ProviderConfig | None:
+        self.snapshot_calls.append((provider_id, version, config_hash))
+        if self.provider is None or self.provider.id != provider_id:
+            return None
+        if self.provider.version != version or self.provider.config_hash != config_hash:
+            return None
+        return self.provider
+
+
+async def _task_row(deps: Any, slug: str) -> Task | None:
+    async with deps.session_factory() as session:
+        task = await session.get(Task, slug)
+    assert isinstance(task, Task) or task is None
+    return task
+
+
+async def test_accepted_task_persists_immutable_provider_snapshot_without_credentials(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    _configure(monkeypatch, tmp_path)
+    provider = _provider()
+    fake_deps.provider_selector = _Selector(provider)
+    fake_deps.queue = SpyingQueue()
+    monkeypatch.setattr(agent_tasks.time, "time", lambda: 1_700_000_000.0)
+    slug = agent_tasks._task_slug("12345", _TASK_PROMPT)
+    calls: list[dict[str, Any]] = []
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        calls.append({"args": args, "kwargs": kwargs})
+        return FakeProcess()
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    await agent_tasks.run_agent_task(fake_deps, "12345", _TASK_PROMPT, selection_id=provider.id)
+
+    row = await _task_row(fake_deps, slug)
+    assert row is not None
+    assert row.provider_selection == {
+        "schema": "sahayak.task-provider-selection.v1",
+        "selection_id": provider.id,
+        "provider_id": provider.id,
+        "version": 1,
+        "config_hash": provider.config_hash,
+    }
+    assert "vault://" not in json.dumps(row.provider_selection)
+    assert "secret" not in json.dumps(row.provider_selection).lower()
+    assert calls[0]["kwargs"]["env"]["SAHAYAK_TASK_SELECTION_ID"] == provider.id
+    assert calls[0]["kwargs"]["env"]["SAHAYAK_TASK_PROVIDER_CONFIG_HASH"] == provider.config_hash
+    assert "--selection-id" not in calls[0]["args"]
+
+
+async def test_restart_reuses_persisted_snapshot_and_rejects_stale_provider(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    _configure(monkeypatch, tmp_path)
+    provider = _provider()
+    fake_deps.provider_selector = _Selector(provider)
+    fake_deps.queue = SpyingQueue()
+    monkeypatch.setattr(agent_tasks.time, "time", lambda: 1_700_000_000.0)
+    slug = agent_tasks._task_slug("12345", _TASK_PROMPT)
+    async with fake_deps.session_factory() as session:
+        session.add(
+            Task(
+                id=slug,
+                goal=_TASK_PROMPT,
+                status="running",
+                plan={},
+                result={},
+                error={},
+                token_usage={},
+                reply_channel="telegram",
+                reply_chat_id="12345",
+                provider_selection={
+                    "schema": "sahayak.task-provider-selection.v1",
+                    "selection_id": provider.id,
+                    "provider_id": provider.id,
+                    "version": 1,
+                    "config_hash": provider.config_hash,
+                },
+            )
+        )
+        await session.commit()
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        calls.append(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    await agent_tasks.run_agent_task(fake_deps, "12345", _TASK_PROMPT, selection_id=provider.id)
+    assert calls
+    assert fake_deps.provider_selector.snapshot_calls == [(provider.id, 1, provider.config_hash)]
+
+    # A changed provider version/hash must not silently replace the accepted snapshot.
+    changed = _provider()
+    changed = ProviderConfig(
+        id=changed.id,
+        name=changed.name,
+        provider_type=changed.provider_type,
+        base_url=changed.base_url,
+        model_id=changed.model_id,
+        auth_method=changed.auth_method,
+        secret_id=changed.secret_id,
+        capabilities=changed.capabilities,
+        context_window=changed.context_window,
+        max_output_tokens=changed.max_output_tokens,
+        timeout_seconds=changed.timeout_seconds,
+        concurrency_limit=changed.concurrency_limit,
+        pricing=changed.pricing,
+        status=changed.status,
+        fallback_priority=changed.fallback_priority,
+        config_hash=changed.config_hash,
+        version=2,
+        validated_at=changed.validated_at,
+    )
+    fake_deps.provider_selector = _Selector(changed)
+    calls.clear()
+    await agent_tasks.run_agent_task(fake_deps, "12345", _TASK_PROMPT, selection_id=provider.id)
+    assert calls == []
+
+
+async def test_revoked_provider_snapshot_is_rejected_before_subprocess(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    _configure(monkeypatch, tmp_path)
+    provider = _provider(status="revoked")
+    fake_deps.provider_selector = _Selector(provider)
+    fake_deps.queue = SpyingQueue()
+    monkeypatch.setattr(agent_tasks.time, "time", lambda: 1_700_000_000.0)
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        calls.append(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    await agent_tasks.run_agent_task(fake_deps, "12345", _TASK_PROMPT, selection_id=provider.id)
+    assert calls == []
+    row = await _task_row(fake_deps, agent_tasks._task_slug("12345", _TASK_PROMPT))
+    assert row is not None
+    assert row.status == "failed"
+    assert row.error == {"code": "task_failed", "detail": "provider_selection_rejected"}
+
+
+async def test_fallback_provider_snapshot_remains_authorized_after_provider_switch(
+    fake_deps, monkeypatch, tmp_path: Path
+) -> None:
+    _configure(monkeypatch, tmp_path)
+    provider = _provider()
+    fallback = ProviderConfig(
+        id=provider.id,
+        name=provider.name,
+        provider_type=provider.provider_type,
+        base_url=provider.base_url,
+        model_id=provider.model_id,
+        auth_method=provider.auth_method,
+        secret_id=provider.secret_id,
+        capabilities=provider.capabilities,
+        context_window=provider.context_window,
+        max_output_tokens=provider.max_output_tokens,
+        timeout_seconds=provider.timeout_seconds,
+        concurrency_limit=provider.concurrency_limit,
+        pricing=provider.pricing,
+        status="fallback",
+        fallback_priority=provider.fallback_priority,
+        config_hash=provider.config_hash,
+        version=provider.version,
+        validated_at=provider.validated_at,
+    )
+    fake_deps.provider_selector = _Selector(fallback)
+    fake_deps.queue = SpyingQueue()
+    monkeypatch.setattr(agent_tasks.time, "time", lambda: 1_700_000_000.0)
+    slug = agent_tasks._task_slug("12345", _TASK_PROMPT)
+    async with fake_deps.session_factory() as session:
+        session.add(
+            Task(
+                id=slug,
+                goal=_TASK_PROMPT,
+                status="running",
+                plan={},
+                result={},
+                error={},
+                token_usage={},
+                reply_channel="telegram",
+                reply_chat_id="12345",
+                provider_selection={
+                    "schema": "sahayak.task-provider-selection.v1",
+                    "selection_id": provider.id,
+                    "provider_id": provider.id,
+                    "version": provider.version,
+                    "config_hash": provider.config_hash,
+                },
+            )
+        )
+        await session.commit()
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args: str, **kwargs: Any) -> FakeProcess:
+        calls.append(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(agent_tasks.asyncio, "create_subprocess_exec", fake_exec)
+    await agent_tasks.run_agent_task(fake_deps, "12345", _TASK_PROMPT, selection_id=provider.id)
+    assert calls
+    assert fake_deps.provider_selector.snapshot_calls == [
+        (provider.id, provider.version, provider.config_hash)
+    ]
 
 
 def test_sandbox_control_file_is_owner_scoped_and_validated(tmp_path: Path) -> None:

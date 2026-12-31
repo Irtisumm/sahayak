@@ -139,27 +139,77 @@ async def test_non_active_or_unvalidated_provider_is_rejected_before_call() -> N
     assert calls == 0
 
 
-async def test_unpriced_models_are_rejected_without_reserving_or_calling() -> None:
+async def test_reviewed_unlisted_model_uses_provider_pricing_in_shared_budget() -> None:
     calls = 0
 
     async def completer(*_args: Any) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        return {}
+        return {"text": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
 
     budget = _budget()
     runtime = ProviderRuntime(vault=VaultStub(), completer=completer)
-    with pytest.raises(ProviderRuntimeRejected, match="price"):
-        await runtime.complete(
-            _provider(model="model-not-priced"),
-            [{"role": "user", "content": "hi"}],
-            owner_id=OWNER,
-            budget=budget,
-            max_output_tokens=10,
-        )
-    assert calls == 0
-    assert budget.used_requests == 0
-    assert "gpt-4o-mini" in PRICES
+    provider = _provider(model="model-not-priced")
+    provider = replace(
+        provider,
+        pricing=replace(
+            provider.pricing,
+            input_per_million_usd=0.20,
+            output_per_million_usd=0.80,
+        ),
+    )
+    provider = replace(provider, config_hash=canonical_config_hash(provider))
+
+    await runtime.complete(
+        provider,
+        [{"role": "user", "content": "hi"}],
+        owner_id=OWNER,
+        budget=budget,
+        max_output_tokens=10,
+    )
+
+    assert calls == 1
+    assert budget.used_requests == 1
+    assert budget.used_cost_usd == pytest.approx(1 / 1_000_000 * 0.20 + 1 / 1_000_000 * 0.80)
+
+
+async def test_fixed_subscription_uses_fixed_fee_and_subscription_allowance() -> None:
+    calls = 0
+
+    async def completer(*_args: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return {"text": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+    budget = _budget()
+    runtime = ProviderRuntime(vault=VaultStub(), completer=completer)
+    provider = _provider(model="subscription-model")
+    provider = replace(
+        provider,
+        pricing=PricingMetadata(
+            input_per_million_usd=None,
+            output_per_million_usd=None,
+            reviewed_by="owner",
+            reviewed_at=datetime(2026, 1, 1, tzinfo=UTC),
+            accounting_model="fixed_subscription",
+            fixed_cost_usd=7.25,
+            included_input_tokens=125_000,
+            included_output_tokens=12_500,
+        ),
+    )
+    provider = replace(provider, config_hash=canonical_config_hash(provider))
+
+    await runtime.complete(
+        provider,
+        [{"role": "user", "content": "hi"}],
+        owner_id=OWNER,
+        budget=budget,
+        max_output_tokens=10,
+    )
+
+    assert calls == 1
+    assert budget.used_requests == 1
+    assert budget.used_cost_usd == pytest.approx(7.25)
 
 
 async def test_invalid_secret_reference_and_missing_auth_are_rejected_safely() -> None:

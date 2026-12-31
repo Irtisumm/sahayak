@@ -208,6 +208,25 @@ async def test_activation_requires_persisted_owner_approval_then_explicit_select
     assert await service.current_provider(OWNER) is None
 
 
+async def test_activation_and_selection_require_owner_and_validated_active_state(
+    fake_deps: Any,
+) -> None:
+    await _store_secret(fake_deps)
+    service, probe = _admin(fake_deps)
+    candidate = await service.register_candidate(
+        OWNER, _metadata(), secret_ref=f"vault://{SECRET_ID}"
+    )
+
+    with pytest.raises(PermissionError):
+        await service.propose_activation("not-owner", candidate.id)
+    with pytest.raises(PermissionError):
+        await service.select_active("not-owner", candidate.id)
+    with pytest.raises(ProviderAdminError, match="only an approved active"):
+        await service.select_active(OWNER, candidate.id)
+    assert await service.current_provider(OWNER) is None
+    assert probe.calls == []
+
+
 async def test_rejected_approval_does_not_activate_candidate(fake_deps: Any) -> None:
     await _store_secret(fake_deps)
     service, probe = _admin(fake_deps)
@@ -249,6 +268,39 @@ async def test_inactive_disable_and_revoke_preserve_secret_and_are_owner_scoped(
         )
         secret = await SecretVault(session, MASTER_KEY).resolve(SECRET_ID, owner_id, "llm_provider")
         assert secret == SECRET_TEXT
+
+
+async def test_fallback_rollback_requires_owner_and_fresh_approval(fake_deps: Any) -> None:
+    await _store_secret(fake_deps)
+    service, _ = _admin(fake_deps)
+    primary_id = await _register_validate(service, "Primary")
+    first_approval = await service.propose_activation(OWNER, primary_id)
+    first_active = await service.decide_activation(OWNER, first_approval.id, "approve")
+    assert first_active is not None and first_active.status == "active"
+
+    replacement_id = await _register_validate(service, "Replacement")
+    replacement_approval = await service.propose_activation(OWNER, replacement_id)
+    replacement = await service.decide_activation(OWNER, replacement_approval.id, "approve")
+    assert replacement is not None and replacement.status == "active"
+
+    with pytest.raises(PermissionError):
+        await service.propose_rollback("not-owner", primary_id)
+    with pytest.raises(ProviderAdminError, match="persisted fallback"):
+        await service.propose_rollback(OWNER, replacement_id)
+
+    rollback = await service.propose_rollback(OWNER, primary_id)
+    assert rollback.status == "pending"
+    assert await service.current_provider(OWNER) is None
+    restored = await service.decide_activation(OWNER, rollback.id, "approve")
+    assert restored is not None and restored.id == primary_id and restored.status == "active"
+    assert restored.selected is False
+    with pytest.raises(PermissionError):
+        await service.select_active("not-owner", primary_id)
+
+    selected = await service.select_active(OWNER, primary_id)
+    assert selected.selected is True
+    current = await service.current_provider(OWNER)
+    assert current is not None and current.id == primary_id
 
 
 async def test_failed_activation_closes_consumed_approval_truthfully(fake_deps: Any) -> None:

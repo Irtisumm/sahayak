@@ -47,6 +47,8 @@ PROVIDER_USAGE = (
     "/provider approve <approval_id> | reject <approval_id> — মালিকের সিদ্ধান্ত\n"
     "/provider use <id> — অনুমোদিত সক্রিয় provider নির্বাচন\n"
     "/provider clear — নির্বাচন মুছুন\n"
+    "/provider rollback <id> — fallback ফিরিয়ে আনতে নতুন অনুমোদন প্রস্তাব\n"
+    "/provider revoke <id> — provider বাতিল করুন\n"
     "/provider disable <id> — নিষ্ক্রিয় করুন\n"
     "Credential কখনো চ্যাটে পাঠাবেন না; operator CLI দিয়ে vault-এ সংরক্ষণ করুন।"
 )
@@ -150,14 +152,19 @@ async def handle_provider_command(
                 f"Provider যাচাই ব্যর্থ (status={view.status}): {view.name} ({view.id})। "
                 "কোনো পরিবর্তন সক্রিয় হয়নি।"
             )
-        if action == "activate":
+        if action in {"activate", "rollback"}:
             if not rest or not _is_uuid(rest[0]):
-                return "ব্যবহার: /provider activate <provider-id>"
-            approval = await admin.propose_activation(str(chat_id), rest[0])
+                return f"ব্যবহার: /provider {action} <provider-id>"
+            approval = (
+                await admin.propose_rollback(str(chat_id), rest[0])
+                if action == "rollback"
+                else await admin.propose_activation(str(chat_id), rest[0])
+            )
             payload = approval.payload if isinstance(approval.payload, dict) else {}
             config_hash = str(payload.get("config_hash", ""))
+            operation = "Rollback" if action == "rollback" else "Activation"
             return (
-                f"Activation অনুমোদনের অনুরোধ তৈরি হয়েছে: approval_id={approval.id} — "
+                f"{operation} অনুমোদনের অনুরোধ তৈরি হয়েছে: approval_id={approval.id} — "
                 f"config_hash={config_hash[:12]}। এখনো সক্রিয় হয়নি। "
                 f"অনুমোদন: /provider approve {approval.id} অথবা বাতিল: "
                 f"/provider reject {approval.id}"
@@ -179,6 +186,7 @@ async def handle_provider_command(
                 return "ব্যবহার: /provider use <provider-id>"
             view = await admin.select_active(str(chat_id), rest[0])
             await set_setting(session, "llm.mode", "auto")
+            await session.commit()
             return (
                 f"Provider নির্বাচিত হয়েছে: {view.name} ({view.id}) — "
                 f"model={view.model_id}। llm.mode=auto সেট করা হয়েছে; পরবর্তী উপযুক্ত "
@@ -186,12 +194,19 @@ async def handle_provider_command(
             )
         if action == "clear":
             await admin.clear_selection(str(chat_id))
-            return "Provider selection মুছে ফেলা হয়েছে; legacy configured route ব্যবহৃত হবে।"
-        if action == "disable":
+            await set_setting(session, "llm.mode", "auto")
+            await session.commit()
+            return "Provider selection মুছে ফেলা হয়েছে; legacy configured auto route ব্যবহৃত হবে।"
+        if action in {"disable", "revoke"}:
             if not rest or not _is_uuid(rest[0]):
-                return "ব্যবহার: /provider disable <provider-id>"
-            view = await admin.disable(str(chat_id), rest[0])
-            return f"Provider নিষ্ক্রিয় করা হয়েছে: {view.name} ({view.id}) — status={view.status}।"
+                return f"ব্যবহার: /provider {action} <provider-id>"
+            view = (
+                await admin.revoke(str(chat_id), rest[0])
+                if action == "revoke"
+                else await admin.disable(str(chat_id), rest[0])
+            )
+            verb = "বাতিল" if action == "revoke" else "নিষ্ক্রিয়"
+            return f"Provider {verb} করা হয়েছে: {view.name} ({view.id}) — status={view.status}।"
         return PROVIDER_USAGE
     except PermissionError:
         return "এই কমান্ডটি শুধু মালিকের জন্য; কোনো পরিবর্তন করা হয়নি।"

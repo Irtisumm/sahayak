@@ -102,6 +102,37 @@ class _ProviderSelector:
                 return provider
         return None
 
+    async def select_snapshot(
+        self,
+        *,
+        provider_id: str,
+        version: int,
+        config_hash: str,
+    ) -> ProviderConfigProtocol | None:
+        """Restore one authorized historical provider configuration.
+
+        The snapshot is reconstructed from the append-only safe history and the
+        provider's credential reference. A revoked provider, a mismatched
+        fingerprint, or an unverifiable configuration fails closed.
+        """
+        owner_id = await self._owner_resolver.resolve_owner_id()
+        if owner_id is None:
+            return None
+        try:
+            async with self._session_factory() as session:
+                snapshot = await ProviderRepository(session, owner_id).get_snapshot(
+                    provider_id, version, config_hash
+                )
+        except Exception:
+            return None
+        if snapshot is None:
+            return None
+        if snapshot.provider_type not in {"llm", "custom"}:
+            return None
+        if canonical_config_hash(snapshot) != snapshot.config_hash:
+            return None
+        return snapshot
+
 
 class _SessionSecretVault:
     """Open a short-lived session for each owner-scoped secret resolution."""

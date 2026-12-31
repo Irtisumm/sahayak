@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -758,3 +758,79 @@ async def test_chat_classification_reply_pass_cannot_escalate_to_task(
     assert "request_hermes_task" not in json.dumps(reply_body)
     system_text = reply_body["messages"][0]["content"]
     assert "routing decision has already been made upstream" in system_text
+
+
+@pytest.mark.parametrize(
+    ("classifier_tool", "expected_route"),
+    [("route_chat", "reply"), ("route_hermes_task", "task")],
+)
+async def test_hermes_uses_one_active_provider_selection_for_all_bridge_calls(
+    harness: LifecycleHarness,
+    classifier_tool: str,
+    expected_route: str,
+) -> None:
+    selection_id = "provider-test-1"
+
+    class Selector:
+        def __init__(self) -> None:
+            self.selection_reads = 0
+            self.validations: list[str] = []
+
+        async def load_active_selection(self) -> str:
+            self.selection_reads += 1
+            return selection_id
+
+        async def select_active(self, provider_id: str) -> object:
+            self.validations.append(provider_id)
+            return object()
+
+    selector = Selector()
+    cast(Any, harness.deps).provider_selector = selector
+    captured: list[dict[str, Any]] = []
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=_routing_bridge(captured, classifier_tool=classifier_tool),
+    )
+
+    result = await integration.smart_reply("Please research and send me the findings.")
+
+    assert selector.selection_reads == 1
+    assert selector.validations == [selection_id]
+    assert all(body["selection_id"] == selection_id for body in captured)
+    if expected_route == "task":
+        assert result == HermesTaskRoute(
+            prompt="Please research and send me the findings.", selection_id=selection_id
+        )
+        assert len(captured) == 1
+    else:
+        assert isinstance(result, str)
+        assert len(captured) == 2
+
+
+async def test_hermes_does_not_call_bridge_when_active_selection_is_invalid(
+    harness: LifecycleHarness,
+) -> None:
+    class Selector:
+        async def load_active_selection(self) -> str:
+            return "missing-provider"
+
+        async def select_active(self, provider_id: str) -> None:
+            return None
+
+    cast(Any, harness.deps).provider_selector = Selector()
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=_completion("unexpected"))
+
+    integration = HermesIntegration(
+        harness.deps,
+        HermesBridgeConfig(token=TOKEN, url=BRIDGE_URL),
+        transport=httpx.MockTransport(handler),
+    )
+
+    await integration.smart_reply("Please research and send me the findings.")
+
+    assert calls == []

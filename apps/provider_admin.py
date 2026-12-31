@@ -185,6 +185,19 @@ class ProviderAdmin:
             await session.commit()
             return approval
 
+    async def propose_rollback(self, actor_id: str, provider_id: str) -> Any:
+        """Propose restoring a persisted fallback through a fresh owner approval."""
+        async with self._deps.session_factory() as session:
+            owner_id = await self._owner(session, actor_id)
+            provider = await self._registry_provider(session, owner_id, provider_id)
+            if provider.status != "fallback":
+                raise ProviderAdminError("rollback target must be a persisted fallback provider")
+            approval = await propose_provider_activation(
+                cast(Any, self._deps), actor_id, provider_id, self._registry(session, owner_id)
+            )
+            await session.commit()
+            return approval
+
     async def decide_activation(
         self, actor_id: str, approval_id: str, decision: str
     ) -> ProviderMetadataView | None:
@@ -406,8 +419,8 @@ class ProviderAdmin:
             max_output_tokens=provider.max_output_tokens,
             timeout_seconds=float(provider.timeout_seconds),
             concurrency_limit=provider.concurrency_limit,
-            input_per_million_usd=provider.pricing.input_per_million_usd,
-            output_per_million_usd=provider.pricing.output_per_million_usd,
+            input_per_million_usd=provider.pricing.input_per_million_usd or 0.0,
+            output_per_million_usd=provider.pricing.output_per_million_usd or 0.0,
             status=provider.status,
             version=provider.version,
             config_hash=provider.config_hash,

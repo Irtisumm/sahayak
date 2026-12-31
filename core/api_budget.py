@@ -73,6 +73,8 @@ class Reservation:
     output_tokens: int
     cost_usd: float
     reservation_id: str = ""
+    fixed_cost_usd: float = 0.0
+    price: Price | None = None
 
 
 @dataclass(slots=True)
@@ -92,6 +94,11 @@ class RequestBudget:
     # Standing authorizations use a rolling window and append-only usage events.
     # Fixed authorizations leave this unset and retain their original schema.
     rolling_window_seconds: float | None = None
+    # Per-request reviewed price overrides. Unlike mutating ``prices`` at call
+    # time (unsafe for concurrent calls and ledger replay), each reservation can
+    # carry an explicit reviewed ``Price``; the ledger persists that price on
+    # the reservation event so historical validation never depends on the
+    # current global table. Unknown models still fail closed.
     _used_requests: int = field(default=0, init=False)
     _used_input: int = field(default=0, init=False)
     _used_output: int = field(default=0, init=False)
@@ -107,10 +114,33 @@ class RequestBudget:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.deadline_seconds) or self.deadline_seconds < 0:
+        integer_limits = {
+            "max_requests": self.max_requests,
+            "max_input_tokens": self.max_input_tokens,
+            "max_output_tokens": self.max_output_tokens,
+        }
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+            for value in integer_limits.values()
+        ):
+            raise BudgetExceeded("request and token limits must be non-negative integers")
+        if (
+            isinstance(self.max_cost_usd, bool)
+            or not isinstance(self.max_cost_usd, (int, float))
+            or not math.isfinite(self.max_cost_usd)
+            or self.max_cost_usd < 0
+        ):
+            raise BudgetExceeded("max_cost_usd must be finite and non-negative")
+        if (
+            isinstance(self.deadline_seconds, bool)
+            or not math.isfinite(self.deadline_seconds)
+            or self.deadline_seconds < 0
+        ):
             raise BudgetExceeded("deadline_seconds must be finite and non-negative")
         if self.rolling_window_seconds is not None and (
-            not math.isfinite(self.rolling_window_seconds) or self.rolling_window_seconds <= 0
+            isinstance(self.rolling_window_seconds, bool)
+            or not math.isfinite(self.rolling_window_seconds)
+            or self.rolling_window_seconds <= 0
         ):
             raise BudgetExceeded("rolling_window_seconds must be finite and positive")
         if isinstance(self.state_path, str):
@@ -297,10 +327,21 @@ class RequestBudget:
                     input_tokens = int(event["input_tokens"])
                     output_tokens = int(event["output_tokens"])
                     cost = float(event["cost_usd"])
-                    price = self.prices.get(model)
+                    price_values = event.get("price")
+                    fixed_cost = float(event.get("fixed_cost_usd", 0.0))
+                    price: Price | None
+                    if isinstance(price_values, dict):
+                        price = Price(
+                            float(price_values.get("input_per_m", 0.0)),
+                            float(price_values.get("output_per_m", 0.0)),
+                        )
+                    else:
+                        # Backward-compatible verification for existing ledgers.
+                        price = self.prices.get(model)
                     expected_cost = (
                         input_tokens / 1_000_000 * price.input_per_m
                         + output_tokens / 1_000_000 * price.output_per_m
+                        + fixed_cost
                         if price
                         else math.nan
                     )
@@ -310,6 +351,9 @@ class RequestBudget:
                         or min(input_tokens, output_tokens) < 0
                         or not math.isfinite(cost)
                         or cost < 0
+                        or not math.isfinite(fixed_cost)
+                        or fixed_cost < 0
+                        or (price is not None and (price.input_per_m < 0 or price.output_per_m < 0))
                         or not math.isclose(cost, expected_cost, rel_tol=1e-12, abs_tol=1e-15)
                     ):
                         raise ValueError("invalid reservation event")
@@ -317,6 +361,12 @@ class RequestBudget:
                     event["input_tokens"] = input_tokens
                     event["output_tokens"] = output_tokens
                     event["cost_usd"] = cost
+                    event["fixed_cost_usd"] = fixed_cost
+                    if price is not None:
+                        event["price"] = {
+                            "input_per_m": price.input_per_m,
+                            "output_per_m": price.output_per_m,
+                        }
                     reservations[event_id] = event
                 else:
                     reservation_id = str(event.get("reservation_id") or "")
@@ -333,7 +383,14 @@ class RequestBudget:
                     ):
                         raise ValueError("invalid or duplicate reconciliation event")
                     reservation = reservations[reservation_id]
-                    price = self.prices[str(reservation["model"])]
+                    price_record = reservation.get("price")
+                    if isinstance(price_record, dict):
+                        price = Price(
+                            float(price_record["input_per_m"]),
+                            float(price_record["output_per_m"]),
+                        )
+                    else:
+                        price = self.prices[str(reservation["model"])]
                     rate = price.input_per_m if dimension == "input" else price.output_per_m
                     expected_cost_delta = delta / 1_000_000 * rate
                     if (
@@ -636,23 +693,58 @@ class RequestBudget:
         return time.time() >= self._expires_epoch
 
     # ── reservation ──────────────────────────────────────────────────────
-    def reserve(self, model: str, *, est_input_tokens: int, max_output_tokens: int) -> Reservation:
+    def reserve(
+        self,
+        model: str,
+        *,
+        est_input_tokens: int,
+        max_output_tokens: int,
+        price: Price | None = None,
+        fixed_cost_usd: float = 0.0,
+    ) -> Reservation:
         """Consume one request slot + token/cost budget, or fail closed.
 
         Called before transmission. A caller that raises afterwards has still
         spent the slot — that is deliberate: a failed outbound attempt is still
         an outbound attempt.
+
+        ``price`` is an explicitly reviewed per-provider token price (USD per
+        1M tokens); when omitted the centrally reviewed ``self.prices`` entry is
+        used. ``fixed_cost_usd`` accounts for a fixed/subscription per-request
+        fee (billed conservatively on every attempt, never refunded); fixed
+        requests still reserve their token allowance against the shared caps.
         """
-        if est_input_tokens < 0 or max_output_tokens < 0:
-            raise BudgetExceeded("token estimates must be non-negative")
-        price = self.prices.get(model)
+        if (
+            isinstance(est_input_tokens, bool)
+            or not isinstance(est_input_tokens, int)
+            or est_input_tokens < 0
+            or isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or max_output_tokens < 0
+        ):
+            raise BudgetExceeded("token estimates must be non-negative integers")
+        if not isinstance(model, str) or not model.strip():
+            raise BudgetExceeded("model identifier is required")
+        if isinstance(fixed_cost_usd, bool) or not isinstance(fixed_cost_usd, (int, float)):
+            raise BudgetExceeded("fixed cost must be a finite non-negative number")
+        fixed_cost = float(fixed_cost_usd)
+        if not math.isfinite(fixed_cost) or fixed_cost < 0:
+            raise BudgetExceeded("fixed cost must be a finite non-negative number")
+        price = price if price is not None else self.prices.get(model)
         if price is None:
             # Fail closed: no price -> we cannot bound cost -> refuse.
             raise BudgetExceeded(f"no price for model {model!r}; refusing unbounded cost")
-
+        if (
+            not math.isfinite(price.input_per_m)
+            or not math.isfinite(price.output_per_m)
+            or price.input_per_m < 0
+            or price.output_per_m < 0
+        ):
+            raise BudgetExceeded("reviewed price is invalid")
         cost = (
             est_input_tokens / 1_000_000 * price.input_per_m
             + max_output_tokens / 1_000_000 * price.output_per_m
+            + fixed_cost
         )
 
         with self._lock, self._cross_process_lock():
@@ -715,6 +807,11 @@ class RequestBudget:
                         "input_tokens": est_input_tokens,
                         "output_tokens": max_output_tokens,
                         "cost_usd": cost,
+                        "price": {
+                            "input_per_m": price.input_per_m,
+                            "output_per_m": price.output_per_m,
+                        },
+                        "fixed_cost_usd": fixed_cost,
                     }
                 )
             if self.state_path is not None:
@@ -726,6 +823,8 @@ class RequestBudget:
                 output_tokens=max_output_tokens,
                 cost_usd=cost,
                 reservation_id=reservation_id,
+                fixed_cost_usd=fixed_cost,
+                price=price,
             )
             self._reservations[reservation_id] = reservation
             return reservation
@@ -743,13 +842,9 @@ class RequestBudget:
         assert self.rolling_window_seconds is not None
         if not reservation_id:
             raise BudgetExceeded("rolling reconciliation requires a reservation_id")
-        price = self.prices.get(model)
-        if price is None:
-            raise BudgetExceeded(f"no price for model {model!r}; refusing reconciliation")
         if reserved < 0 or actual < 0:
             raise BudgetExceeded("token usage must be non-negative")
         delta = max(0, actual - reserved) if dimension == "input" else actual - reserved
-        rate = price.input_per_m if dimension == "input" else price.output_per_m
         with self._lock, self._cross_process_lock():
             if self.state_path is None:
                 self._recompute_rolling()
@@ -770,6 +865,18 @@ class RequestBudget:
                 or int(reservation[f"{dimension}_tokens"]) != reserved
             ):
                 raise BudgetExceeded("rolling reconciliation reservation mismatch")
+            price_data = reservation.get("price")
+            price: Price | None
+            if isinstance(price_data, dict):
+                price = Price(
+                    float(price_data.get("input_per_m", 0.0)),
+                    float(price_data.get("output_per_m", 0.0)),
+                )
+            else:
+                price = self.prices.get(model)
+            if price is None:
+                raise BudgetExceeded(f"no price for model {model!r}; refusing reconciliation")
+            rate = price.input_per_m if dimension == "input" else price.output_per_m
             if any(
                 event["kind"] == "reconciliation"
                 and event["reservation_id"] == reservation_id
@@ -859,11 +966,9 @@ class RequestBudget:
                 actual=int(actual_input),
                 reservation_id=reservation_id,
             )
-        price = self.prices.get(model)
         delta = max(0, int(actual_input) - int(reserved_input))
         if delta == 0:
             return 0
-        extra_cost = delta / 1_000_000 * (price.input_per_m if price else 0.0)
         with self._lock, self._cross_process_lock():
             # QA Med fix: re-read like reserve() does - otherwise a reconcile in
             # one process persists stale counters and erases another process's
@@ -881,8 +986,11 @@ class RequestBudget:
                 reserved=int(reserved_input),
                 reservation_id=reservation_id,
             )
+            reservation = self._reservations.get(str(reservation_id)) if reservation_id else None
+            if reservation is None or reservation.price is None:
+                raise BudgetExceeded("fixed input reconciliation reservation mismatch")
             self._used_input += delta
-            self._used_cost += extra_cost
+            self._used_cost += delta / 1_000_000 * reservation.price.input_per_m
             # QA MED policy (explicit): ONE overshoot locks the authorization -
             # the overshooting request already happened, but nothing further may
             # transmit under an authorization whose cap was crossed.
@@ -920,13 +1028,9 @@ class RequestBudget:
             )
         if not reservation_id:
             raise BudgetExceeded("fixed output reconciliation requires a reservation_id")
-        price = self.prices.get(model)
-        if price is None:
-            raise BudgetExceeded(f"no price for model {model!r}; refusing reconciliation")
         if reserved_output < 0 or actual_output < 0:
             raise BudgetExceeded("token usage must be non-negative")
         delta = int(actual_output) - int(reserved_output)
-        cost_delta = delta / 1_000_000 * price.output_per_m
         with self._lock, self._cross_process_lock():
             if self.state_path is not None:
                 refreshed = self._load_state()
@@ -941,6 +1045,10 @@ class RequestBudget:
                 reserved=int(reserved_output),
                 reservation_id=reservation_id,
             )
+            reservation = self._reservations.get(str(reservation_id))
+            if reservation is None or reservation.price is None:
+                raise BudgetExceeded("fixed output reconciliation reservation mismatch")
+            cost_delta = delta / 1_000_000 * reservation.price.output_per_m
             self._used_output += delta
             self._used_cost += cost_delta
             if (

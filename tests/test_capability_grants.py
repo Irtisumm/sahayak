@@ -15,6 +15,7 @@ from core.security.capability_grants import (
     CapabilityGrantDenied,
     CapabilityGrantError,
     CapabilityGrantService,
+    ProviderGrantScope,
     _immutable_hash,
 )
 
@@ -101,6 +102,7 @@ async def test_grant_resolution_is_owner_scoped_exact_and_inspectable(fake_deps:
         "operation",
         "issued_at",
         "expires_at",
+        "persistent",
         "domains",
         "request_limit",
         "cost_limit",
@@ -114,6 +116,163 @@ async def test_grant_resolution_is_owner_scoped_exact_and_inspectable(fake_deps:
         "capability.grant.used",
     ]
     assert all("example.com" not in str(entry.details) for entry in audits)
+
+
+async def test_provider_scope_covers_each_step_without_repeated_grants(fake_deps: Any) -> None:
+    owner = await _owner_id(fake_deps)
+    service = CapabilityGrantService(fake_deps)
+    grant = await service.grant_provider_scope(
+        OWNER_ACTOR,
+        ProviderGrantScope.REGISTER_METADATA,
+        ttl=timedelta(hours=2),
+        request_limit=3,
+    )
+    assert grant.capability == "provider"
+    assert grant.operation == "register_metadata"
+    assert grant.cost_limit == 0.0
+
+    # A single owner-authorized scoped grant covers multiple metadata registrations.
+    first = await service.authorize_provider_scope(
+        owner, grant.grant_id, ProviderGrantScope.REGISTER_METADATA
+    )
+    second = await service.authorize_provider_scope(owner, grant.grant_id, "register_metadata")
+    assert (first.requests_used, second.requests_used) == (1, 2)
+    with pytest.raises(CapabilityGrantDenied, match="does not cover"):
+        await service.authorize_provider_scope(
+            owner, grant.grant_id, ProviderGrantScope.VALIDATE_SYNTHETIC
+        )
+    last = await service.authorize_provider_scope(
+        owner, grant.grant_id, ProviderGrantScope.REGISTER_METADATA
+    )
+    assert last.requests_used == 3
+    with pytest.raises(CapabilityGrantDenied, match="request limit"):
+        await service.authorize_provider_scope(
+            owner, grant.grant_id, ProviderGrantScope.REGISTER_METADATA
+        )
+
+    listed = await service.list_metadata(OWNER_ACTOR)
+    assert len(listed) == 1
+    assert listed[0].grant_id == grant.grant_id
+    with pytest.raises(CapabilityGrantDenied, match="unavailable"):
+        await service.authorize_provider_scope(
+            uuid.uuid4(), grant.grant_id, ProviderGrantScope.REGISTER_METADATA
+        )
+
+
+async def test_provider_persistent_grant_is_inspectable_bounded_and_revocable(
+    fake_deps: Any,
+) -> None:
+    owner = await _owner_id(fake_deps)
+    service = CapabilityGrantService(fake_deps)
+    grant = await service.grant_provider_scope(
+        OWNER_ACTOR,
+        ProviderGrantScope.VALIDATE_SYNTHETIC,
+        persistent=True,
+        request_limit=2,
+    )
+    assert grant.persistent is True
+    assert grant.expires_at is None
+    assert grant.request_limit == 2
+    await service.authorize_provider_scope(
+        owner, grant.grant_id, ProviderGrantScope.VALIDATE_SYNTHETIC
+    )
+    with pytest.raises(PermissionError):
+        await service.revoke(OTHER_ACTOR, grant.grant_id)
+    assert await service.revoke(OWNER_ACTOR, grant.grant_id) is True
+    with pytest.raises(CapabilityGrantDenied, match="revoked"):
+        await service.authorize_provider_scope(
+            owner, grant.grant_id, ProviderGrantScope.VALIDATE_SYNTHETIC
+        )
+    listed = await service.list_metadata(OWNER_ACTOR)
+    assert listed[0].revoked_at is not None
+
+
+async def test_provider_scope_expiry_and_invalid_unbounded_requests_fail_closed(
+    fake_deps: Any,
+) -> None:
+    owner = await _owner_id(fake_deps)
+    service = CapabilityGrantService(fake_deps)
+    with pytest.raises(CapabilityGrantError, match="request limit"):
+        await service.grant_provider_scope(
+            OWNER_ACTOR,
+            ProviderGrantScope.REGISTER_METADATA,
+            persistent=True,
+        )
+    with pytest.raises(CapabilityGrantError, match="must not specify a TTL"):
+        await service.grant_provider_scope(
+            OWNER_ACTOR,
+            ProviderGrantScope.REGISTER_METADATA,
+            persistent=True,
+            ttl=timedelta(hours=1),
+            request_limit=1,
+        )
+
+    grant = await service.grant_provider_scope(
+        OWNER_ACTOR,
+        ProviderGrantScope.VALIDATE_SYNTHETIC,
+        ttl=timedelta(minutes=2),
+        request_limit=2,
+    )
+    async with fake_deps.session_factory() as session:
+        row = await session.get(Setting, f"capability-grant:{owner}:{grant.grant_id}")
+        assert row is not None
+        record = dict(row.value)
+        immutable = {
+            key: record[key]
+            for key in (
+                "version",
+                "grant_id",
+                "owner_id",
+                "capability",
+                "operation",
+                "issued_at",
+                "expires_at",
+                "persistent",
+                "domains",
+                "request_limit",
+                "cost_limit",
+            )
+        }
+        record["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+        immutable["expires_at"] = record["expires_at"]
+        record["immutable_hash"] = _immutable_hash(immutable)
+        row.value = record
+        await session.commit()
+    with pytest.raises(CapabilityGrantDenied, match="expired"):
+        await service.authorize_provider_scope(
+            owner, grant.grant_id, ProviderGrantScope.VALIDATE_SYNTHETIC
+        )
+
+
+async def test_provider_grants_never_authorize_activation_or_new_costs(fake_deps: Any) -> None:
+    owner = await _owner_id(fake_deps)
+    service = CapabilityGrantService(fake_deps)
+    grant = await service.grant_provider_scope(
+        OWNER_ACTOR,
+        ProviderGrantScope.ACTIVATION_APPROVAL,
+        ttl=timedelta(minutes=5),
+        request_limit=1,
+    )
+    await service.authorize_provider_scope(
+        owner, grant.grant_id, ProviderGrantScope.ACTIVATION_APPROVAL
+    )
+    with pytest.raises(CapabilityGrantError, match="scope is invalid"):
+        await service.authorize_provider_scope(owner, grant.grant_id, "activate_provider")
+    with pytest.raises(CapabilityGrantDenied, match="does not cover"):
+        await service.resolve(
+            owner,
+            grant.grant_id,
+            capability="provider",
+            operation="activate_provider",
+        )
+    with pytest.raises(CapabilityGrantDenied, match="new costs"):
+        await service.resolve(
+            owner,
+            grant.grant_id,
+            capability="provider",
+            operation="propose_activation_approval",
+            cost=0.01,
+        )
 
 
 async def test_expiry_domain_request_and_cost_bounds_fail_closed(fake_deps: Any) -> None:
@@ -142,6 +301,7 @@ async def test_expiry_domain_request_and_cost_bounds_fail_closed(fake_deps: Any)
                 "operation",
                 "issued_at",
                 "expires_at",
+                "persistent",
                 "domains",
                 "request_limit",
                 "cost_limit",

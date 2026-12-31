@@ -11,6 +11,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
@@ -30,9 +31,15 @@ _DOMAIN_RE = re.compile(
 )
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _MAX_TTL = timedelta(days=30)
+_MAX_REQUEST_LIMIT = 10_000
+_MAX_PERSISTENT_REQUEST_LIMIT = 1_000
 _MAX_CAS_ATTEMPTS = 16
-_RECORD_VERSION = 1
+_RECORD_VERSION = 2
 _GRANT_LOCKS: WeakValueDictionary[tuple[int, str], asyncio.Lock] = WeakValueDictionary()
+_PROVIDER_CAPABILITY = "provider"
+_PROVIDER_SCOPE_OPERATIONS = frozenset(
+    {"register_metadata", "validate_synthetic", "propose_activation_approval"}
+)
 
 
 def _grant_lock(factory: Any, key: str) -> asyncio.Lock:
@@ -53,6 +60,14 @@ class CapabilityGrantDenied(CapabilityGrantError):
     """A capability grant is not valid for the requested action."""
 
 
+class ProviderGrantScope(StrEnum):
+    """Provider operations that may be granted; activation is deliberately absent."""
+
+    REGISTER_METADATA = "register_metadata"
+    VALIDATE_SYNTHETIC = "validate_synthetic"
+    ACTIVATION_APPROVAL = "propose_activation_approval"
+
+
 @dataclass(frozen=True, slots=True)
 class GrantMetadata:
     """Inspectable, value-free grant metadata."""
@@ -62,7 +77,8 @@ class GrantMetadata:
     capability: str
     operation: str
     issued_at: datetime
-    expires_at: datetime
+    expires_at: datetime | None
+    persistent: bool
     domains: tuple[str, ...] | None
     request_limit: int | None
     requests_used: int
@@ -81,6 +97,117 @@ class CapabilityGrantService:
 
     def __init__(self, deps: Deps) -> None:
         self._deps = deps
+
+    async def grant_provider_scope(
+        self,
+        actor_id: str,
+        scope: ProviderGrantScope | str,
+        *,
+        ttl: timedelta | None = None,
+        persistent: bool = False,
+        request_limit: int | None = None,
+    ) -> GrantMetadata:
+        """Create a bounded, owner-only grant for one provider administration scope.
+
+        ``persistent`` means no expiry; it therefore requires a finite request
+        limit of at most 1,000 and remains revocable. Expiring grants are limited
+        to 30 days and 10,000 requests. Provider grants never authorize activation,
+        new costs, or privilege expansion.
+        """
+        operation = _provider_scope_operation(scope)
+        if not isinstance(persistent, bool):
+            raise CapabilityGrantError("persistent must be a boolean")
+        if persistent and ttl is not None:
+            raise CapabilityGrantError("persistent grants must not specify a TTL")
+        if not persistent and (
+            not isinstance(ttl, timedelta) or not timedelta(0) < ttl <= _MAX_TTL
+        ):
+            raise CapabilityGrantError("grant lifetime must be positive and at most 30 days")
+        if request_limit is not None and (
+            isinstance(request_limit, bool)
+            or not isinstance(request_limit, int)
+            or request_limit < 1
+            or request_limit > _MAX_REQUEST_LIMIT
+        ):
+            raise CapabilityGrantError("request limit must be a positive integer")
+        if persistent and request_limit is None:
+            raise CapabilityGrantError("persistent grants require a request limit")
+        if not persistent and request_limit is None:
+            raise CapabilityGrantError("provider grants require a request limit")
+        if (
+            persistent
+            and request_limit is not None
+            and request_limit > _MAX_PERSISTENT_REQUEST_LIMIT
+        ):
+            raise CapabilityGrantError("persistent request limit must be at most 1000")
+        if not persistent and request_limit is not None and request_limit > _MAX_REQUEST_LIMIT:
+            raise CapabilityGrantError("request limit must be at most 10000")
+        if not isinstance(ttl, timedelta) and not persistent:
+            raise CapabilityGrantError("grant lifetime must be positive and at most 30 days")
+        now = _now()
+        expires_at = None if persistent else now + ttl  # type: ignore[operator]
+        grant_id = uuid.uuid4().hex
+        async with self._deps.session_factory() as session:
+            owner_id = await _require_owner(session, self._deps, actor_id)
+            record = _new_record(
+                grant_id=grant_id,
+                owner_id=str(owner_id),
+                capability=_PROVIDER_CAPABILITY,
+                operation=operation,
+                issued_at=now,
+                expires_at=expires_at,
+                persistent=persistent,
+                domains=None,
+                request_limit=request_limit,
+                cost_limit=0.0,
+            )
+            key = _setting_key(str(owner_id), grant_id)
+            if await session.get(Setting, key) is not None:
+                raise CapabilityGrantError("grant identifier collision")
+            session.add(Setting(key=key, value=record))
+            session.add(
+                AuditLog(
+                    actor=str(owner_id),
+                    action="capability.grant.created",
+                    target=grant_id,
+                    details={
+                        "capability": _PROVIDER_CAPABILITY,
+                        "operation": operation,
+                        "persistent": persistent,
+                        "expires_at": expires_at.isoformat() if expires_at is not None else None,
+                    },
+                )
+            )
+            await session.commit()
+        log.info(
+            "capability.grant.created",
+            owner_id=str(owner_id),
+            grant_id=grant_id,
+            capability=_PROVIDER_CAPABILITY,
+            operation=operation,
+            persistent=persistent,
+        )
+        return _metadata(record)
+
+    async def authorize_provider_scope(
+        self,
+        owner_id: str | uuid.UUID,
+        grant_id: str,
+        scope: ProviderGrantScope | str,
+    ) -> GrantMetadata:
+        """Consume one use of a provider scope grant at execution time.
+
+        This is the execution-time check for provider administration. It never
+        authorizes activation, new costs, or privilege expansion.
+        """
+        operation = _provider_scope_operation(scope)
+        return await self.resolve(
+            owner_id,
+            grant_id,
+            capability=_PROVIDER_CAPABILITY,
+            operation=operation,
+            cost=0.0,
+        )
 
     async def grant(
         self,
@@ -112,6 +239,7 @@ class CapabilityGrantService:
                 operation=operation,
                 issued_at=now,
                 expires_at=expires_at,
+                persistent=False,
                 domains=normalized_domains,
                 request_limit=request_limit,
                 cost_limit=cost_limit,
@@ -282,7 +410,8 @@ def _new_record(
     capability: str,
     operation: str,
     issued_at: datetime,
-    expires_at: datetime,
+    expires_at: datetime | None,
+    persistent: bool,
     domains: list[str] | None,
     request_limit: int | None,
     cost_limit: float | None,
@@ -294,7 +423,8 @@ def _new_record(
         "capability": capability,
         "operation": operation,
         "issued_at": issued_at.isoformat(),
-        "expires_at": expires_at.isoformat(),
+        "expires_at": expires_at.isoformat() if expires_at is not None else None,
+        "persistent": persistent,
         "domains": domains,
         "request_limit": request_limit,
         "cost_limit": cost_limit,
@@ -314,7 +444,10 @@ def _immutable_hash(value: dict[str, Any]) -> str:
 
 
 def _verify_record(record: dict[str, Any], owner: uuid.UUID, grant_id: str) -> None:
-    immutable_keys = (
+    version = record.get("version")
+    if version not in {1, _RECORD_VERSION}:
+        raise CapabilityGrantDenied("grant is unavailable")
+    immutable_keys: tuple[str, ...] = (
         "version",
         "grant_id",
         "owner_id",
@@ -326,8 +459,10 @@ def _verify_record(record: dict[str, Any], owner: uuid.UUID, grant_id: str) -> N
         "request_limit",
         "cost_limit",
     )
+    if version == _RECORD_VERSION:
+        immutable_keys = (*immutable_keys[:8], "persistent", *immutable_keys[8:])
     expected_keys = {*immutable_keys, "immutable_hash", "requests_used", "cost_used", "revoked_at"}
-    if set(record) != expected_keys or record.get("version") != _RECORD_VERSION:
+    if set(record) != expected_keys:
         raise CapabilityGrantDenied("grant is unavailable")
     immutable = {key: record[key] for key in immutable_keys}
     digest = record.get("immutable_hash")
@@ -338,6 +473,14 @@ def _verify_record(record: dict[str, Any], owner: uuid.UUID, grant_id: str) -> N
     if (
         record.get("grant_id") != grant_id
         or record.get("owner_id") != str(owner)
+        or (
+            version == _RECORD_VERSION
+            and (
+                not isinstance(record.get("persistent"), bool)
+                or (record.get("persistent") and record.get("expires_at") is not None)
+                or (not record.get("persistent") and record.get("expires_at") is None)
+            )
+        )
         or not isinstance(digest, str)
         or not hmac.compare_digest(digest, expected_digest)
         or not isinstance(record.get("requests_used"), int)
@@ -361,10 +504,21 @@ def _check_grant(
 ) -> None:
     if record["revoked_at"] is not None:
         raise CapabilityGrantDenied("grant has been revoked")
-    if _parse_datetime(record["expires_at"]) <= now:
+    if record["expires_at"] is not None and _parse_datetime(record["expires_at"]) <= now:
         raise CapabilityGrantDenied("grant has expired")
     if record["capability"] != capability or record["operation"] != operation:
         raise CapabilityGrantDenied("grant does not cover this operation")
+    if record["capability"] == _PROVIDER_CAPABILITY:
+        if record["operation"] not in _PROVIDER_SCOPE_OPERATIONS:
+            raise CapabilityGrantDenied("grant does not cover this operation")
+        if cost != 0.0 or record["cost_limit"] != 0.0 or record["cost_used"] != 0.0:
+            raise CapabilityGrantDenied("provider grants do not authorize new costs")
+        if record["domains"] is not None:
+            raise CapabilityGrantDenied("provider grants cannot expand domain scope")
+        if record["request_limit"] is None or not 1 <= record["request_limit"] <= (
+            _MAX_PERSISTENT_REQUEST_LIMIT if record.get("persistent") else _MAX_REQUEST_LIMIT
+        ):
+            raise CapabilityGrantDenied("provider grant bounds are invalid")
     allowed_domains = record["domains"]
     if allowed_domains is not None and (domain is None or domain not in allowed_domains):
         raise CapabilityGrantDenied("grant does not cover this domain")
@@ -384,7 +538,8 @@ def _metadata(record: dict[str, Any]) -> GrantMetadata:
         capability=str(record["capability"]),
         operation=str(record["operation"]),
         issued_at=_parse_datetime(record["issued_at"]),
-        expires_at=_parse_datetime(record["expires_at"]),
+        expires_at=_parse_datetime(record["expires_at"]) if record.get("expires_at") else None,
+        persistent=bool(record.get("persistent", False)),
         domains=tuple(domains) if domains is not None else None,
         request_limit=record["request_limit"],
         requests_used=int(record["requests_used"]),
@@ -392,6 +547,14 @@ def _metadata(record: dict[str, Any]) -> GrantMetadata:
         cost_used=float(record["cost_used"]),
         revoked_at=_parse_datetime(record["revoked_at"]) if record["revoked_at"] else None,
     )
+
+
+def _provider_scope_operation(scope: ProviderGrantScope | str) -> str:
+    if isinstance(scope, ProviderGrantScope):
+        return scope.value
+    if isinstance(scope, str) and scope in _PROVIDER_SCOPE_OPERATIONS:
+        return scope
+    raise CapabilityGrantError("provider grant scope is invalid")
 
 
 def _parse_datetime(value: str) -> datetime:
@@ -486,4 +649,5 @@ __all__ = [
     "CapabilityGrantError",
     "CapabilityGrantService",
     "GrantMetadata",
+    "ProviderGrantScope",
 ]

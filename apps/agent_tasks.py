@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -36,7 +37,7 @@ from apps import (
 )
 from apps.cloud_artifacts import config_from_settings, persist_task_artifacts
 from core.cloud.errors import CloudArtifactError, safe_log_fields
-from core.db.models import Outbox
+from core.db.models import Outbox, Task
 from core.hermes_runtime.railway_sandbox import SandboxError, validate_research_proxy_url
 from core.memory.facts import contains_secret
 from core.publishing.beacon import safe_log_fields as beacon_safe_log_fields
@@ -389,6 +390,7 @@ _TIMEOUT_REPLY = "কাজটি নির্ধারিত সময়ের
 _FAILURE_REASON_DETAILS = {
     "manifest_not_ok": ("কাজটি চালানো শেষ হয়েছিল, কিন্তু চাহিদাপূর্ণ ফাইলগুলো তৈরি বা যাচাই করা যায়নি।"),
     "agent_task_error": "অভ্যন্তরীণ ত্রুটির কারণে কাজটি থেমে গেছে।",
+    "provider_selection_rejected": "নির্বাচিত প্রোভাইডারটি আর বৈধ নয়, তাই কাজটি শুরু করা হয়নি।",
 }
 
 
@@ -420,6 +422,7 @@ _RUNNING_PROCESSES: dict[str, asyncio.subprocess.Process] = {}
 _PAUSED_TASKS: set[str] = set()
 _PAUSED_PIDS: dict[str, tuple[int, ...]] = {}
 _RESUME_INFLIGHT: dict[str, str] = {}
+_PROVIDER_SELECTION_SCHEMA = "sahayak.task-provider-selection.v1"
 RESUME_ACK = "আগের কাজের সংরক্ষিত অবস্থা থেকে আবার শুরু করেছি।"
 RESUME_USAGE = "ব্যবহার: /taskresume <slug>"
 
@@ -443,6 +446,10 @@ class AgentTaskError(Exception):
 
 class AgentTaskTimeout(AgentTaskError):
     """The runner exceeded its bounded execution time."""
+
+
+class ProviderSelectionRejected(AgentTaskError):
+    """A pinned provider route is stale, revoked or not authorized."""
 
 
 class ManifestArtifact(BaseModel):
@@ -850,6 +857,173 @@ def _task_slug(chat_id: str, user_text: str, *, timestamp: float | None = None) 
     return f"task-{digest}"
 
 
+def _provider_snapshot(selection_id: str, provider: Any) -> dict[str, Any]:
+    """Build the credential-free provider identity persisted with an accepted task."""
+
+    provider_id = getattr(provider, "id", None)
+    version = getattr(provider, "version", None)
+    config_hash = getattr(provider, "config_hash", None)
+    if (
+        not isinstance(selection_id, str)
+        or not selection_id.strip()
+        or not isinstance(provider_id, str)
+        or not provider_id.strip()
+        or selection_id != provider_id
+        or not isinstance(version, int)
+        or isinstance(version, bool)
+        or version < 1
+        or not isinstance(config_hash, str)
+        or re.fullmatch(r"[0-9a-f]{64}", config_hash) is None
+    ):
+        raise ProviderSelectionRejected("provider selection is not authorized")
+    return {
+        "schema": _PROVIDER_SELECTION_SCHEMA,
+        "selection_id": selection_id,
+        "provider_id": provider_id,
+        "version": version,
+        "config_hash": config_hash,
+    }
+
+
+async def _capture_provider_selection(
+    deps: Deps, selection_id: str | None
+) -> dict[str, Any] | None:
+    """Freeze the selected provider identity without copying credentials."""
+
+    selector = getattr(deps, "provider_selector", None)
+    if selection_id is None:
+        if selector is None:
+            return None
+        try:
+            selection_id = await selector.load_active_selection()
+        except Exception:
+            raise ProviderSelectionRejected("provider selection is not authorized") from None
+        if selection_id is None:
+            return None
+    if not isinstance(selection_id, str) or not selection_id.strip() or selector is None:
+        raise ProviderSelectionRejected("provider selection is not authorized")
+    try:
+        provider = await selector.select_active(selection_id.strip())
+    except Exception:
+        raise ProviderSelectionRejected("provider selection is not authorized") from None
+    if provider is None:
+        raise ProviderSelectionRejected("provider selection is not authorized")
+    _validate_provider_for_task(provider)
+    return _provider_snapshot(selection_id.strip(), provider)
+
+
+def _validate_provider_for_task(provider: Any, *, allow_fallback: bool = False) -> None:
+    """Reject stale, inactive, or non-LLM records before they reach a worker."""
+
+    from core.models.provider_registry import canonical_config_hash
+
+    if (
+        getattr(provider, "status", None)
+        not in ({"active", "fallback"} if allow_fallback else {"active"})
+        or getattr(provider, "validated_at", None) is None
+        or getattr(provider, "provider_type", None) not in {"llm", "custom"}
+        or not isinstance(getattr(provider, "version", None), int)
+        or isinstance(getattr(provider, "version", None), bool)
+        or getattr(provider, "version", 0) < 1
+    ):
+        raise ProviderSelectionRejected("provider selection is not authorized")
+    digest = getattr(provider, "config_hash", None)
+    try:
+        actual = canonical_config_hash(provider)
+    except Exception:
+        raise ProviderSelectionRejected("provider selection is not authorized") from None
+    if not isinstance(digest, str) or not hmac.compare_digest(digest, actual):
+        raise ProviderSelectionRejected("provider selection is not authorized")
+
+
+async def _persist_provider_selection(
+    deps: Deps, task_id: str, selection: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Persist once; never replace an accepted task's provider fingerprint."""
+
+    async with deps.session_factory() as session:
+        task = await session.get(Task, task_id)
+        if task is None:
+            raise AgentTaskError("task record is unavailable")
+        existing = task.provider_selection
+        if existing is not None:
+            if not isinstance(existing, dict) or existing != selection:
+                raise AgentTaskError("provider selection snapshot changed")
+            return dict(existing)
+        if selection is not None:
+            task.provider_selection = dict(selection)
+            await session.commit()
+        return dict(selection) if selection is not None else None
+
+
+async def _load_provider_selection(deps: Deps, task_id: str) -> dict[str, Any] | None:
+    """Read the durable provider snapshot for recovery after process restart."""
+
+    async with deps.session_factory() as session:
+        task = await session.get(Task, task_id)
+        raw = task.provider_selection if task is not None else None
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schema") != _PROVIDER_SELECTION_SCHEMA
+        or not isinstance(raw.get("selection_id"), str)
+        or not isinstance(raw.get("provider_id"), str)
+        or raw.get("selection_id") != raw.get("provider_id")
+        or not isinstance(raw.get("version"), int)
+        or isinstance(raw.get("version"), bool)
+        or raw.get("version", 0) < 1
+        or not isinstance(raw.get("config_hash"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", raw.get("config_hash", "")) is None
+    ):
+        raise ProviderSelectionRejected("provider selection snapshot is invalid")
+    # Enforce a strict allowlist so future resolver fields cannot persist keys.
+    allowed = {"schema", "selection_id", "provider_id", "version", "config_hash"}
+    if set(raw) != allowed:
+        raise ProviderSelectionRejected("provider selection snapshot is invalid")
+    return dict(raw)
+
+
+async def _resolve_provider_snapshot(deps: Deps, snapshot: dict[str, Any] | None) -> None:
+    """Resolve and reauthorize the frozen provider before any worker execution.
+
+    A resolver may implement ``select_snapshot`` or ``resolve_task_snapshot`` to
+    restore an approved historical config. Older selectors are accepted only
+    when their current active provider exactly matches the saved version/hash.
+    """
+
+    if snapshot is None:
+        return
+    selector = getattr(deps, "provider_selector", None)
+    if selector is None:
+        raise ProviderSelectionRejected("provider snapshot resolver is unavailable")
+    resolver = getattr(selector, "select_snapshot", None) or getattr(
+        selector, "resolve_task_snapshot", None
+    )
+    try:
+        if callable(resolver):
+            provider = await resolver(
+                provider_id=snapshot["provider_id"],
+                version=snapshot["version"],
+                config_hash=snapshot["config_hash"],
+            )
+        else:
+            provider = await selector.select_active(snapshot["provider_id"])
+    except Exception:
+        raise ProviderSelectionRejected("provider snapshot is not authorized") from None
+    if provider is None:
+        raise ProviderSelectionRejected("provider snapshot is not authorized")
+    _validate_provider_for_task(provider, allow_fallback=callable(resolver))
+    if (
+        getattr(provider, "id", None) != snapshot["provider_id"]
+        or getattr(provider, "version", None) != snapshot["version"]
+        or not hmac.compare_digest(
+            str(getattr(provider, "config_hash", "")), snapshot["config_hash"]
+        )
+    ):
+        raise ProviderSelectionRejected("provider snapshot is stale or unauthorized")
+
+
 # Resumed prompts carry the owner's answers (apps.clarifications.
 # compose_resumed_prompt); re-interviewing them would loop forever.
 _RESUMED_PROMPT_MARKER_RE = re.compile(r"Owner's answers:|clarifying questions", re.IGNORECASE)
@@ -916,11 +1090,17 @@ async def maybe_clarify_before_launch(deps: Deps, chat_id: str, user_text: str) 
         return None
 
 
-def schedule_agent_task(deps: Deps, chat_id: str, user_text: str) -> asyncio.Task[None]:
+def schedule_agent_task(
+    deps: Deps,
+    chat_id: str,
+    user_text: str,
+    *,
+    selection_id: str | None = None,
+) -> asyncio.Task[None]:
     """Keep a strong reference to background work so the poller can return immediately."""
 
     task = asyncio.create_task(
-        run_agent_task(deps, chat_id, user_text),
+        run_agent_task(deps, chat_id, user_text, selection_id=selection_id),
         name=f"sahayak-agent-{_task_slug(chat_id, user_text)}",
     )
     _BACKGROUND_TASKS.add(task)
@@ -948,7 +1128,13 @@ async def _task_ack_exists(deps: Deps, slug: str) -> bool:
     return row is not None
 
 
-async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
+async def run_agent_task(
+    deps: Deps,
+    chat_id: str,
+    user_text: str,
+    *,
+    selection_id: str | None = None,
+) -> None:
     """Run one owner task with per-slug serialization and durable duplicate suppression."""
 
     config = AgentTaskConfig.from_env(deps.settings)
@@ -988,7 +1174,14 @@ async def run_agent_task(deps: Deps, chat_id: str, user_text: str) -> None:
             # retried; the owner-facing failure reply stays honest either way.
             for attempt in (1, 2):
                 try:
-                    await _run_agent_task_locked(deps, chat_id, user_text, config, slug)
+                    await _run_agent_task_locked(
+                        deps,
+                        chat_id,
+                        user_text,
+                        config,
+                        slug,
+                        selection_id=selection_id,
+                    )
                     break
                 except AgentTaskTimeout:
                     raise
@@ -1715,20 +1908,34 @@ async def _run_agent_task_locked(
     resume_from: task_records.TaskSnapshot | None = None,
     seed_dir: Path | None = None,
     inherited_artifacts: list[dict[str, Any]] | None = None,
+    selection_id: str | None = None,
 ) -> None:
     goal = resume_from.goal if resume_from is not None else user_text
     ack = TASK_ACK if resume_from is None else _resume_ack_text(resume_from)
     try:
-        # This is deliberately the first durable action. The handler returns the
-        # same text synchronously but skips its own outbox insertion for this type.
+        await task_records.safe(
+            "create",
+            task_records.create_or_touch(deps, slug, chat_id, goal),
+        )
+        persisted_selection = await _load_provider_selection(deps, slug)
+        if persisted_selection is None and resume_from is not None:
+            persisted_selection = await _load_provider_selection(deps, resume_from.task_id)
+        if persisted_selection is None:
+            persisted_selection = await _capture_provider_selection(deps, selection_id)
+        if selection_id is not None and (
+            persisted_selection is None
+            or selection_id.strip() != persisted_selection["selection_id"]
+        ):
+            raise ProviderSelectionRejected("provider selection snapshot does not match task route")
+        persisted_selection = await _persist_provider_selection(deps, slug, persisted_selection)
+        await _resolve_provider_snapshot(deps, persisted_selection)
+
+        # The durable selection snapshot precedes acknowledgement and all worker
+        # activity. A crash after acceptance therefore cannot silently re-route.
         await _enqueue_payloads(
             deps,
             chat_id,
             [({"text": ack}, f"agent-task:{slug}:ack")],
-        )
-        await task_records.safe(
-            "create",
-            task_records.create_or_touch(deps, slug, chat_id, goal),
         )
         if resume_from is not None:
             await task_records.safe(
@@ -1762,6 +1969,8 @@ async def _run_agent_task_locked(
                 prompt or user_text,
                 chat_id=chat_id,
                 seed_dir=effective_seed,
+                selection_id=(persisted_selection["selection_id"] if persisted_selection else None),
+                provider_snapshot=persisted_selection,
             )
         finally:
             progress_task.cancel()
@@ -2022,7 +2231,20 @@ async def _run_agent_task_locked(
             task_records.mark_cancelled(deps, slug),
         )
         raise
-    except Exception as exc:
+    except AgentTaskError as exc:
+        if isinstance(exc, ProviderSelectionRejected):
+            log.warning("agent_task.provider_selection_rejected", task_slug=slug)
+            await task_records.safe(
+                "provider_selection_rejected",
+                task_records.mark_failed(deps, slug, "provider_selection_rejected"),
+            )
+            await _enqueue_failure(
+                deps,
+                chat_id,
+                slug,
+                _detailed_failure_reply("provider_selection_rejected"),
+            )
+            return
         # Subprocess stdout/stderr may contain sensitive material and is never logged.
         log.warning("agent_task.failed", task_slug=slug, error=type(exc).__name__)
         await task_records.safe(
@@ -2189,6 +2411,8 @@ async def _run_subprocess(
     *,
     chat_id: str = "",
     seed_dir: Path | None = None,
+    selection_id: str | None = None,
+    provider_snapshot: dict[str, Any] | None = None,
 ) -> None:
     """Invoke the platform Python launcher with bounded runtime and no inherited input."""
 
@@ -2230,6 +2454,12 @@ async def _run_subprocess(
     control_path.parent.mkdir(parents=True, exist_ok=True)
     control_path.unlink(missing_ok=True)
     runner_env = _runner_environment()
+    if selection_id is not None:
+        if provider_snapshot is None or provider_snapshot.get("selection_id") != selection_id:
+            raise ProviderSelectionRejected("provider selection snapshot is unavailable")
+        runner_env["SAHAYAK_TASK_SELECTION_ID"] = selection_id
+        runner_env["SAHAYAK_TASK_PROVIDER_VERSION"] = str(provider_snapshot["version"])
+        runner_env["SAHAYAK_TASK_PROVIDER_CONFIG_HASH"] = str(provider_snapshot["config_hash"])
     runner_env["SAHAYAK_TASK_CONTROL_FILE"] = str(control_path)
     options: dict[str, Any] = {
         "cwd": str(config.runner.parent),

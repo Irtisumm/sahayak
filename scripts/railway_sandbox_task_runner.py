@@ -538,6 +538,18 @@ def main(argv: list[str] | None = None) -> int:
         bootstrap["SAHAYAK_WORKER_UNATTENDED"] = os.environ["SAHAYAK_WORKER_UNATTENDED"].strip()
     if os.environ.get("SAHAYAK_WORKER_MAX_TURNS", "").strip():
         bootstrap["SAHAYAK_WORKER_MAX_TURNS"] = os.environ["SAHAYAK_WORKER_MAX_TURNS"].strip()
+    # The task runner forwards the owner-authorized, credential-free provider
+    # fingerprint through the scoped Sandbox bootstrap only when all three
+    # values are present; the in-Sandbox bridge forwarder adds them to chat
+    # completions so the task remains pinned across provider re-selection.
+    for snapshot_name in (
+        "SAHAYAK_TASK_SELECTION_ID",
+        "SAHAYAK_TASK_PROVIDER_VERSION",
+        "SAHAYAK_TASK_PROVIDER_CONFIG_HASH",
+    ):
+        snapshot_value = os.environ.get(snapshot_name, "").strip()
+        if snapshot_value:
+            bootstrap[snapshot_name] = snapshot_value
     args.results_dir.mkdir(parents=True, exist_ok=True)
     ephemeral_dir = Path("/run/sahayak")
     env_parent = (

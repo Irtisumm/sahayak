@@ -32,7 +32,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import httpx
@@ -152,6 +152,7 @@ class HermesTaskRoute:
     """Model-selected route to the existing Hermes agent-task pipeline."""
 
     prompt: str
+    selection_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +186,13 @@ def _task_routing() -> Any:
             module = None
         _task_routing_cache = module
     return _task_routing_cache
+
+
+@runtime_checkable
+class _ProviderSelectionResolver(Protocol):
+    async def load_active_selection(self) -> str | None: ...
+
+    async def select_active(self, provider_id: str) -> Any | None: ...
 
 
 class BridgeUnreachable(RuntimeError):
@@ -309,11 +317,12 @@ class HermesIntegration:
                 log.warning("hermes.bridge_unconfigured")
                 return await self._fallback(text)
             route: str | None = None
+            selection_id = await self._current_selection_id()
             if self._enable_task_classifier:
                 route_context = await self._routing_context_text(text)
-                route = await self._classify_route(text, route_context)
+                route = await self._classify_route(text, route_context, selection_id)
                 if route == ROUTE_HERMES_TASK:
-                    return HermesTaskRoute(prompt=text)
+                    return HermesTaskRoute(prompt=text, selection_id=selection_id)
                 if route == ROUTE_TOOL:
                     return HermesToolRoute(prompt=text)
             memory_context = await self._memory_context(text)
@@ -330,6 +339,7 @@ class HermesIntegration:
                 messages,
                 text,
                 include_task_tool=route != ROUTE_CHAT or _escalation_gate(text),
+                selection_id=selection_id,
             )
         except Exception as exc:
             log.warning(
@@ -354,7 +364,9 @@ class HermesIntegration:
             log.warning("hermes.routing_context_failed", exc_info=True)
             return ""
 
-    async def _classify_route(self, text: str, context: str = "") -> str:
+    async def _classify_route(
+        self, text: str, context: str = "", selection_id: str | None = None
+    ) -> str:
         """Model-classify one message into chat, lightweight tool, or Hermes work.
 
         A required tool choice with a small ``max_tokens`` cap makes routing
@@ -386,10 +398,11 @@ class HermesIntegration:
                 "tools": _routing_tools(),
                 "tool_choice": "required",
             }
-            response = await self._post(
+            response = await self._post_with_selection(
                 url,
                 json=body,
                 headers={"Authorization": f"Bearer {self._bridge.token}"},
+                selection_id=selection_id,
             )
             if response.status_code != 200:
                 log.info(
@@ -439,10 +452,12 @@ class HermesIntegration:
                 "tools": task_clarify.clarify_tools(),
                 "tool_choice": "required",
             }
-            response = await self._post(
+            selection_id = await self._current_selection_id()
+            response = await self._post_with_selection(
                 url,
                 json=body,
                 headers={"Authorization": f"Bearer {self._bridge.token}"},
+                selection_id=selection_id,
             )
             if response.status_code != 200:
                 log.info(
@@ -603,12 +618,65 @@ class HermesIntegration:
         ) as client:
             return await client.post(url, json=json, headers=headers)
 
+    async def _current_selection_id(self) -> str | None:
+        """Snapshot the current active provider selection for one smart reply."""
+        explicit_provider_id = getattr(self._deps, "provider_selection_id", None)
+        if explicit_provider_id is not None:
+            if not isinstance(explicit_provider_id, str) or not explicit_provider_id.strip():
+                raise BridgeUnreachable("active provider selection is invalid")
+            resolver = getattr(self._deps, "provider_selector", None)
+            if not isinstance(resolver, _ProviderSelectionResolver):
+                raise BridgeUnreachable("provider selection resolver is unavailable")
+            try:
+                provider = await resolver.select_active(explicit_provider_id.strip())
+            except Exception:
+                log.warning("hermes.provider_selection_failed", exc_info=True)
+                raise BridgeUnreachable("provider selection could not be resolved") from None
+            if provider is None:
+                raise BridgeUnreachable("active provider selection is unavailable")
+            return explicit_provider_id.strip()
+
+        resolver = getattr(self._deps, "provider_selector", None)
+        if not isinstance(resolver, _ProviderSelectionResolver):
+            return None
+        try:
+            selection_id = await resolver.load_active_selection()
+        except Exception:
+            log.warning("hermes.provider_selection_failed", exc_info=True)
+            raise BridgeUnreachable("provider selection could not be resolved") from None
+        if selection_id is None:
+            return None
+        try:
+            provider = await resolver.select_active(selection_id)
+        except Exception:
+            log.warning("hermes.provider_selection_failed", exc_info=True)
+            raise BridgeUnreachable("provider selection could not be resolved") from None
+        if provider is None:
+            raise BridgeUnreachable("active provider selection is unavailable")
+        return selection_id
+
+    async def _post_with_selection(
+        self,
+        url: str,
+        *,
+        json: dict[str, Any],
+        headers: dict[str, str],
+        selection_id: str | None,
+        fail_on_missing: bool = False,
+    ) -> httpx.Response:
+        if fail_on_missing and selection_id is None:
+            raise BridgeUnreachable("active provider selection is unavailable")
+        if selection_id is not None:
+            json = {**json, "selection_id": selection_id}
+        return await self._post(url, json=json, headers=headers)
+
     async def _call_bridge(
         self,
         messages: list[dict[str, str]],
         user_text: str,
         *,
         include_task_tool: bool = True,
+        selection_id: str | None = None,
     ) -> str | HermesTaskRoute:
         url = f"{self._bridge.url.rstrip('/')}/chat/completions"
         body: dict[str, Any] = {
@@ -621,7 +689,12 @@ class HermesIntegration:
             body["tool_choice"] = "auto"
         headers = {"Authorization": f"Bearer {self._bridge.token}"}
         try:
-            response = await self._post(url, json=body, headers=headers)
+            response = await self._post_with_selection(
+                url,
+                json=body,
+                headers=headers,
+                selection_id=selection_id,
+            )
         except httpx.HTTPError as exc:
             raise BridgeUnreachable(f"bridge not reachable: {type(exc).__name__}") from exc
         if response.status_code != 200:
@@ -634,7 +707,7 @@ class HermesIntegration:
         # message needs Hermes work; without it, a stray tool_calls payload must
         # never escalate (single routing decision, see smart_reply).
         if include_task_tool and _requests_task(payload):
-            return HermesTaskRoute(prompt=user_text)
+            return HermesTaskRoute(prompt=user_text, selection_id=selection_id)
         content = _completion_text(payload)
         if not content:
             raise BridgeUnreachable("bridge returned an empty completion")

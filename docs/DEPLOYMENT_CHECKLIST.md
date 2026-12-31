@@ -5,8 +5,11 @@ separate owner approval — nothing here has been executed against production.
 
 ## Preconditions (all verified this sprint)
 
-- Candidate: `sahayak-phase02` worktree @ `0f6a2c6` + integration changes
-  (437 tests passing; see `docs/RELEASE_READINESS.md`).
+- **Candidate scope:** `sahayak-phase06` worktree @ `575eaac` plus the current
+  uncommitted provider/Hermes changes; no production backup or deployment is
+  claimed by this checklist. Migrations 0012/0013 have focused disposable SQLite
+  upgrade/downgrade tests, but a full PostgreSQL migration rehearsal is still a
+  pre-deploy requirement.
 - Ledger/bridge: `benchmarks/hermes/sprint_budget_v4.json` preserved as audit
   evidence; any production inference uses a fresh authorization ledger.
 - Secrets: provider keys only in `benchmarks/cloud/.env.bench` (git-ignored,
@@ -24,9 +27,14 @@ separate owner approval — nothing here has been executed against production.
 4. **Deploy the worktree build**: sync the candidate tree to the production
    layout (same layout as the current shim: 13560 → child), preserving
    `.env`, `docker-compose.yml` (kept dirty by design), and the data files.
-5. **Apply migrations**: alembic 0010/0011 (task_awaiting_input_status,
-   capability_registry) — rehearsed on a prod copy; rollback = restore the
-   pre-deploy backup per `docs/ROLLBACK_RUNBOOK.md` (manual, owner-instructed only).
+5. **Apply migrations**: Alembic upgrades through 0013 (0010 awaiting-input
+   status, 0011 capability registry, 0012 task provider selection, 0013 provider
+   pricing terms). Upgrade/downgrade compatibility is covered by disposable
+   SQLite tests; run a PostgreSQL migration rehearsal against a disposable copy
+   before any production application. Rollback uses the pre-deploy backup per
+   `docs/ROLLBACK_RUNBOOK.md` (manual, owner-instructed only); do not downgrade
+   deployed 0013 if fixed-subscription rows have been written without first
+   accounting for the columns that downgrade removes.
 6. **Start the runtime** and verify: PID file + lock created, log
    `run_lite_live_v6.log` (or the owner's preferred name), health probe,
    `auth.rejected` audit working.
@@ -47,6 +55,18 @@ separate owner approval — nothing here has been executed against production.
 | 8 | Restart the runtime | previously learned facts still recalled |
 | 9 | Cloud turn (separate authorization) | real qwen3.7-flash reply via the bridge, ledger consumption recorded |
 | 10 | Rollback drill (owner-instructed) | pre-deploy backup restored; verification per runbook §4 |
+
+## Packaging
+
+- `deploy/railway/prepare_staging.py` stages the provider transport modules
+  (`core/models/provider_registry.py`, `provider_repository.py`,
+  `provider_runtime.py`), the Hermes bridge (`core/model_bridge.py`,
+  `core/hermes_adapter.py`, `apps/hermes_integration.py`,
+  `deploy/cloud/hermes/bridge-proxy/bridge_proxy.py`), and the Hermes
+  `sahayak-bridge` plugin (`deploy/hermes-phase05/plugins/model-providers/
+  sahayak-bridge/`).
+- `deploy/deploy_candidate.ps1` requires those files before stopping the
+  production runtime and syncs `deploy/hermes-phase05` with the candidate.
 
 ## Rollback
 

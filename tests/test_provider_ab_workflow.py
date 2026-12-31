@@ -348,12 +348,19 @@ async def test_provider_a_to_b_workflow_with_restart_recovery_and_budget(
             still_selected = await admin_after.current_provider(OWNER_TELEGRAM)
             assert still_selected is not None and still_selected.id == b_id
 
-            # Authorized recovery: re-activate fallback Provider A with fresh approval.
-            recover_propose = (await restarted.send(f"/provider activate {a_id}")).replies
-            assert recover_propose
+            # Authorized rollback: restore fallback Provider A only with fresh approval.
+            recover_propose = (await restarted.send(f"/provider rollback {a_id}")).replies
+            assert recover_propose and "Rollback" in recover_propose[-1]
             a_approval = _approval_id(recover_propose[-1])
             recover_approve = (await restarted.send(f"/provider approve {a_approval}")).replies
             assert recover_approve and "activ" in recover_approve[-1].lower()
+            async with restarted.deps.session_factory() as session:
+                states = {
+                    str(row.id): row.lifecycle_state
+                    for row in (await session.scalars(select(ProviderConfigRow))).all()
+                }
+            assert states[a_id] == "active"
+            assert states[b_id] == "fallback"
             recover_use = (await restarted.send(f"/provider use {a_id}")).replies
             assert recover_use
 

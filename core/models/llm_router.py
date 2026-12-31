@@ -13,6 +13,10 @@ import asyncio
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import httpx
@@ -88,6 +92,18 @@ class LLMUnavailable(RuntimeError):
     """No live model answered; the caller must degrade gracefully (never fake)."""
 
 
+@dataclass(frozen=True, slots=True)
+class PinnedSelection:
+    """Immutable route identity pinned for one request or task.
+
+    This deliberately carries no provider details or credential material.
+    The selector/runtime still revalidates the provider at dispatch time.
+    """
+
+    provider_id: str
+    source: Literal["active", "explicit"]
+
+
 class LLMClient:
     def __init__(
         self,
@@ -117,6 +133,71 @@ class LLMClient:
         self._local_checked_at: float = 0.0
         self._warned: set[str] = set()
         self.last_error: str | None = None
+        self._pinned_selection: ContextVar[PinnedSelection | None] = ContextVar(
+            f"llm_pinned_selection_{id(self)}", default=None
+        )
+        self._selection_scope_active: ContextVar[bool] = ContextVar(
+            f"llm_selection_scope_active_{id(self)}", default=False
+        )
+        self._selection_scope_error: ContextVar[bool] = ContextVar(
+            f"llm_selection_scope_error_{id(self)}", default=False
+        )
+
+    @property
+    def current_selection(self) -> PinnedSelection | None:
+        """Return the selection pinned by the active scope, if any."""
+        return self._pinned_selection.get()
+
+    @asynccontextmanager
+    async def selection_scope(self) -> AsyncIterator[PinnedSelection | None]:
+        """Pin the persisted active provider for one request or task.
+
+        The selection is loaded once on entry. Nested calls use the same
+        provider even if the persisted selection changes while the scope is
+        active. Explicit ``mode_override`` values still take precedence.
+        """
+        token: Token[PinnedSelection | None] | None = None
+        active_token: Token[bool] | None = None
+        error_token: Token[bool] | None = None
+        outermost = not self._selection_scope_active.get()
+        try:
+            pinned = (
+                self._pinned_selection.get()
+                if not outermost
+                else await self._load_pinned_selection()
+            )
+            token = self._pinned_selection.set(pinned)
+            active_token = self._selection_scope_active.set(True)
+            error_token = self._selection_scope_error.set(
+                self._selection_scope_error.get() if not outermost else False
+            )
+            yield pinned
+        except Exception:
+            if error_token is not None:
+                self._selection_scope_error.set(True)
+            raise
+        finally:
+            if error_token is not None:
+                self._selection_scope_error.reset(error_token)
+            if active_token is not None:
+                self._selection_scope_active.reset(active_token)
+            if token is not None:
+                self._pinned_selection.reset(token)
+
+    async def _load_pinned_selection(self) -> PinnedSelection | None:
+        selector = self._provider_selector
+        if selector is None:
+            return None
+        try:
+            selected = await selector.load_active_selection()
+        except Exception:
+            raise LLMUnavailable("active provider selection could not be loaded") from None
+        if selected is None:
+            return None
+        provider_id = _parse_provider_request_id(selected)
+        if provider_id is None:
+            raise LLMUnavailable("active provider selection is invalid")
+        return PinnedSelection(provider_id=provider_id, source="active")
 
     async def complete(
         self,
@@ -129,16 +210,16 @@ class LLMClient:
         start = time.monotonic()
         provider_request_id = _parse_provider_request_id(mode_override)
         if provider_request_id is None and mode_override in {None, "auto"}:
-            selector = self._provider_selector
-            if selector is not None:
-                try:
-                    selected = await selector.load_active_selection()
-                except Exception:
-                    raise LLMUnavailable("active provider selection could not be loaded") from None
-                if selected is not None:
-                    provider_request_id = _parse_provider_request_id(selected)
-                    if provider_request_id is None:
-                        raise LLMUnavailable("active provider selection is invalid")
+            pinned = self._pinned_selection.get()
+            selection_failed = self._selection_scope_error.get()
+            if pinned is not None:
+                provider_request_id = pinned.provider_id
+            elif selection_failed:
+                raise LLMUnavailable("active provider selection could not be resolved")
+            elif self._provider_selector is not None and not self._selection_scope_active.get():
+                pinned = await self._load_pinned_selection()
+                if pinned is not None:
+                    provider_request_id = pinned.provider_id
         mode = (
             "provider"
             if provider_request_id is not None

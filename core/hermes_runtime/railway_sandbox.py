@@ -104,6 +104,9 @@ _ALLOWED_ENV_KEYS = frozenset(
         "SAHAYAK_TASK_RESULTS_DIR",
         "SAHAYAK_TASK_SKILLS_DIR",
         "SAHAYAK_TASK_RUN_ID",
+        "SAHAYAK_TASK_SELECTION_ID",
+        "SAHAYAK_TASK_PROVIDER_VERSION",
+        "SAHAYAK_TASK_PROVIDER_CONFIG_HASH",
         "SAHAYAK_TASK_PROMPT_B64",
         "SAHAYAK_TASK_SKILLS_B64",
         "SAHAYAK_TASK_SEED_B64",
@@ -391,6 +394,26 @@ def validate_bootstrap_env(env: Mapping[str, str]) -> dict[str, str]:
             base64.b64decode(encoded_seed, validate=True)
         except (ValueError, TypeError) as exc:
             raise SandboxConfigError("Sandbox checkpoint seed archive is invalid base64") from exc
+    snapshot_keys = {
+        "SAHAYAK_TASK_SELECTION_ID",
+        "SAHAYAK_TASK_PROVIDER_VERSION",
+        "SAHAYAK_TASK_PROVIDER_CONFIG_HASH",
+    }
+    present_snapshot_keys = snapshot_keys.intersection(cleaned)
+    if present_snapshot_keys and present_snapshot_keys != snapshot_keys:
+        raise SandboxConfigError("provider snapshot bootstrap values must be supplied together")
+    if present_snapshot_keys:
+        provider_id = cleaned["SAHAYAK_TASK_SELECTION_ID"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", provider_id):
+            raise SandboxConfigError("SAHAYAK_TASK_SELECTION_ID is invalid")
+        try:
+            provider_version = int(cleaned["SAHAYAK_TASK_PROVIDER_VERSION"])
+        except ValueError as exc:
+            raise SandboxConfigError("SAHAYAK_TASK_PROVIDER_VERSION must be positive") from exc
+        if provider_version < 1:
+            raise SandboxConfigError("SAHAYAK_TASK_PROVIDER_VERSION must be positive")
+        if not re.fullmatch(r"[0-9a-f]{64}", cleaned["SAHAYAK_TASK_PROVIDER_CONFIG_HASH"]):
+            raise SandboxConfigError("SAHAYAK_TASK_PROVIDER_CONFIG_HASH must be lowercase SHA-256")
     if "SAHAYAK_TASK_TIMEOUT" in cleaned:
         try:
             task_timeout = int(cleaned["SAHAYAK_TASK_TIMEOUT"])

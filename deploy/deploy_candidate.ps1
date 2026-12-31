@@ -1,7 +1,6 @@
 ﻿# deploy_candidate.ps1 — REVIEW-ONLY. Do NOT execute without explicit owner approval.
 #
-# Deploys the validated candidate (sahayak-phase02 @ tag sahayak-v2-phase02-rc2)
-# into the production tree (C:\Users\ASUS OLED\projects\sahayak), per:
+# Deploys the validated candidate worktree into production only after explicit owner approval.
 #   - docs\ROLLBACK_RUNBOOK.md        (authoritative backup/rollback procedure)
 #   - docs\DEPLOYMENT_CHECKLIST.md    (deployment steps 1-7 + Telegram acceptance)
 #
@@ -19,18 +18,18 @@
 # Usage (after owner approval):
 #   powershell -ExecutionPolicy Bypass -File deploy\deploy_candidate.ps1 [-ApplyMigrations]
 # Without -ApplyMigrations the script stops after sync + start (SQLite drift
-# migration runs inside run_lite at startup; alembic 0004-0011 applies to PG
+# migration runs inside run_lite at startup; alembic 0004-0013 applies to PG
 # only when explicitly requested).
 
 [CmdletBinding()]
 param(
-    # Apply alembic migrations 0004->0011 to PostgreSQL (checklist step 5).
+    # Apply alembic migrations 0004->0013 to PostgreSQL (checklist step 5).
     # Default off: the live runtime is the SQLite LITE runtime; PG migration is
     # a separate owner decision (rehearsed per ROLLBACK_RUNBOOK.md §2).
     [switch]$ApplyMigrations,
 
     # Candidate tree (default: this repo's parent checkout)
-    [string]$CandidateRoot = "C:\Users\ASUS OLED\projects\sahayak-phase02",
+    [string]$CandidateRoot = "C:\Users\ASUS OLED\projects\sahayak-phase06",
     # Production tree
     [string]$ProdRoot      = "C:\Users\ASUS OLED\projects\sahayak",
     # New live log (checklist step 6: the owner's preferred name is allowed)
@@ -48,17 +47,25 @@ $Manifest         = Join-Path $ProdRoot "backups\manifest.json"
 $ProdPython       = Join-Path $ProdRoot ".venv\Scripts\python.exe"
 $AcceptanceRunner = "C:\Users\ASUS OLED\projects\hermes-dev\acceptance\run_acceptance.py"
 $BridgeTokenFile  = "C:\Users\ASUS OLED\projects\hermes-dev\sprint\bridge_token_v7.txt"
-$CandidateLedger  = "C:\Users\ASUS OLED\projects\sahayak-phase02\benchmarks\hermes\daily_budget.json"
+$CandidateLedger  = "C:\Users\ASUS OLED\projects\sahayak-phase06\benchmarks\hermes\daily_budget.json"
 $TaskResultsDir   = Join-Path $ProdRoot "data\agent-tasks"
 
 # Explicit sync scope: no benchmarks, credentials, ledgers, .env, compose,
 # data, backups, /MIR or /PURGE. Every required source must exist before stop.
-$syncDirs = @("apps", "core", "migrations", "prompts", "skills_repo", "tests", "dashboard")
+$syncDirs = @("apps", "core", "migrations", "prompts", "skills_repo", "tests", "dashboard", "deploy/hermes-phase05")
 $syncFiles = @(
     "pyproject.toml", "uv.lock", "alembic.ini", "Makefile", "README.md",
     "Dockerfile", ".env.example"
 )
-$requiredSourceFiles = @($syncFiles + @("apps\agent_tasks.py", "apps\deliver_artifact.py"))
+$requiredSourceFiles = @($syncFiles + @(
+    "apps\agent_tasks.py", "apps\deliver_artifact.py",
+    "core\models\provider_registry.py", "core\models\provider_repository.py",
+    "core\models\provider_runtime.py", "core\model_bridge.py", "core\hermes_adapter.py",
+    "apps\hermes_integration.py",
+    "deploy\cloud\hermes\bridge-proxy\bridge_proxy.py",
+    "deploy\hermes-phase05\plugins\model-providers\sahayak-bridge\__init__.py",
+    "deploy\hermes-phase05\plugins\model-providers\sahayak-bridge\plugin.yaml"
+))
 
 function Fail($msg) {
     Write-Host "DEPLOY-ABORT: $msg" -ForegroundColor Red
@@ -339,7 +346,7 @@ try {
 # ---------------------------------------------------------------------------
 if ($ApplyMigrations) {
     Write-Host "== Step 4: alembic upgrade head (PostgreSQL) =="
-    Write-Host "  Rehearsal per ROLLBACK_RUNBOOK.md §2: 0003 -> 0011. DATABASE_URL for the"
+        Write-Host "  Rehearsal per ROLLBACK_RUNBOOK.md §2: 0003 -> 0013. DATABASE_URL for the"
     Write-Host "  migration must point at the PG instance (127.0.0.1:5432) via env var —"
     Write-Host "  the script does NOT read or print .env values."
     Push-Location $ProdRoot

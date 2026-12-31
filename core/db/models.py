@@ -184,6 +184,8 @@ class Task(Base):
     reply_channel: Mapped[str | None] = mapped_column(Text)
     reply_chat_id: Mapped[str | None] = mapped_column(Text)
     token_usage: Mapped[Any] = mapped_column(_JSON, default=dict)
+    # Immutable provider route snapshot for task-level model pinning; never store credentials.
+    provider_selection: Mapped[Any | None] = mapped_column(_JSON)
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -735,6 +737,20 @@ class ProviderConfig(Base):
             name="ck_provider_configs_price_output",
         ),
         CheckConstraint(
+            "pricing_model IN ('token', 'fixed_subscription')",
+            name="ck_provider_configs_pricing_model",
+        ),
+        CheckConstraint(
+            "(pricing_model = 'token' AND fixed_cost_usd IS NULL "
+            "AND included_input_tokens IS NULL AND included_output_tokens IS NULL) OR "
+            "(pricing_model = 'fixed_subscription' AND price_input_per_million IS NULL "
+            "AND price_output_per_million IS NULL AND fixed_cost_usd IS NOT NULL "
+            "AND fixed_cost_usd > 0 AND included_input_tokens IS NOT NULL "
+            "AND included_input_tokens >= 0 AND included_output_tokens IS NOT NULL "
+            "AND included_output_tokens >= 1)",
+            name="ck_provider_configs_pricing_terms",
+        ),
+        CheckConstraint(
             "health_status IN ('unknown', 'healthy', 'degraded', 'unhealthy')",
             name="ck_provider_configs_health_status",
         ),
@@ -766,6 +782,12 @@ class ProviderConfig(Base):
     max_concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     price_input_per_million: Mapped[float | None] = mapped_column(Float)
     price_output_per_million: Mapped[float | None] = mapped_column(Float)
+    pricing_model: Mapped[str] = mapped_column(
+        Text, nullable=False, default="token", server_default="token"
+    )
+    fixed_cost_usd: Mapped[float | None] = mapped_column(Float)
+    included_input_tokens: Mapped[int | None] = mapped_column(Integer)
+    included_output_tokens: Mapped[int | None] = mapped_column(Integer)
     price_currency: Mapped[str] = mapped_column(Text, nullable=False, default="USD")
     price_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     price_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

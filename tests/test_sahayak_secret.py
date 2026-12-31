@@ -24,7 +24,7 @@ KEY = bytes(range(32)).hex()
 OWNER = uuid.UUID("d504b690-9f74-48c5-8d03-74a21942072d")
 MEMBER = uuid.UUID("3d1f0709-031a-4f50-bfa9-67d67e811352")
 REFERENCE = "operator-test-key-01"
-REFERENCE_URI = f"secret://{REFERENCE}"
+REFERENCE_URI = f"vault://{REFERENCE}"
 OTHER_REFERENCE = "secret://other-purpose"
 PLAINTEXT = "synthetic-never-output-credential-881c"
 ROTATED = "synthetic-rotated-credential-01f2"
@@ -121,6 +121,56 @@ async def test_store_list_hide_secret_and_owner_gate(
     assert PLAINTEXT not in caplog.text
     assert all(PLAINTEXT not in repr(event) for event in events)
     assert PLAINTEXT not in repr(harness["settings"])
+
+
+async def test_guided_onboard_prompts_for_owner_and_hidden_credential(
+    harness: dict[str, Any],
+) -> None:
+    output = io.StringIO()
+    errors = io.StringIO()
+    prompts: list[str] = []
+
+    def read_credential(prompt: str) -> str:
+        prompts.append(prompt)
+        return PLAINTEXT
+
+    result = await run_cli(
+        ["onboard", "--label", "guided-provider"],
+        settings=harness["settings"],
+        session_factory_builder=lambda _url: harness["factory"],
+        stdin=io.StringIO(f"{OWNER}\n"),
+        stdout=output,
+        stderr=errors,
+        secret_reader=read_credential,
+    )
+    assert result == 0
+    assert not errors.getvalue()
+    assert "Secure credential setup" in output.getvalue()
+    assert "Owner UUID" in output.getvalue()
+    assert PLAINTEXT not in output.getvalue()
+    assert prompts == ["Credential: "]
+    metadata = json.loads(output.getvalue().splitlines()[-1])
+    assert metadata["reference"].startswith("vault://")
+    async with harness["factory"]() as session:
+        record = await session.get(Secret, metadata["id"])
+        assert record is not None
+        assert record.user_id == OWNER
+        assert PLAINTEXT.encode() not in record.ciphertext
+
+
+async def test_invalid_arguments_do_not_echo_raw_values(harness: dict[str, Any]) -> None:
+    output = io.StringIO()
+    errors = io.StringIO()
+    result = await run_cli(
+        ["store", "--owner", str(OWNER), "--label", "safe", "--credential", PLAINTEXT],
+        settings=harness["settings"],
+        session_factory_builder=lambda _url: harness["factory"],
+        stdout=output,
+        stderr=errors,
+    )
+    assert result == 2
+    assert PLAINTEXT not in output.getvalue() + errors.getvalue()
+    assert "invalid command arguments" in errors.getvalue()
 
 
 async def test_key_rejected_before_session_factory_construction(

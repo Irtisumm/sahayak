@@ -22,9 +22,9 @@ from core.hermes_runtime.railway_sandbox import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_runner() -> ModuleType:
-    path = ROOT / "scripts" / "railway_sandbox_task_runner.py"
-    spec = importlib.util.spec_from_file_location("railway_sandbox_task_runner_test", path)
+def _load_module(name: str, relative_path: str) -> ModuleType:
+    path = ROOT / relative_path
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -32,7 +32,52 @@ def _load_runner() -> ModuleType:
     return module
 
 
+def _load_runner() -> ModuleType:
+    return _load_module(
+        "railway_sandbox_task_runner_test", "scripts/railway_sandbox_task_runner.py"
+    )
+
+
 runner = _load_runner()
+checkpoint_task = _load_module(
+    "sandbox_checkpoint_task_test", "deploy/railway/sandbox_checkpoint_task.py"
+)
+
+
+def test_snapshot_injector_adds_exact_task_fingerprint():
+    body = json.dumps({"model": "sahayak-qwen37-flash", "messages": []}).encode()
+    request = (
+        b"POST /v1/chat/completions HTTP/1.1\r\n"
+        b"Host: localhost\r\n"
+        b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+    )
+    updated = checkpoint_task._inject_provider_snapshot(
+        request,
+        selection_id="provider-b",
+        version=3,
+        config_hash="a" * 64,
+    )
+    header, _, updated_body = updated.partition(b"\r\n\r\n")
+    payload = json.loads(updated_body)
+    assert payload["selection_id"] == "provider-b"
+    assert payload["selection_version"] == 3
+    assert payload["selection_config_hash"] == "a" * 64
+    assert f"Content-Length: {len(updated_body)}".encode() in header
+
+
+def test_snapshot_injector_rejects_attempted_provider_override():
+    body = json.dumps({"selection_id": "provider-a"}).encode()
+    request = (
+        b"POST /v1/chat/completions HTTP/1.1\r\n"
+        b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+    )
+    with pytest.raises(ValueError, match="override provider selection"):
+        checkpoint_task._inject_provider_snapshot(
+            request,
+            selection_id="provider-b",
+            version=3,
+            config_hash="a" * 64,
+        )
 
 
 def test_manifest_artifact_paths_rewrite_to_local_extracted_files(tmp_path: Path) -> None:
@@ -207,6 +252,17 @@ def test_bootstrap_env_accepts_bounded_prompt_and_rejects_bad_base64() -> None:
         }
     )
     assert cleaned["SAHAYAK_TASK_TIMEOUT"] == "120"
+    snapshot_env = validate_bootstrap_env(
+        {
+            **base,
+            "SAHAYAK_TASK_SELECTION_ID": "provider-b",
+            "SAHAYAK_TASK_PROVIDER_VERSION": "3",
+            "SAHAYAK_TASK_PROVIDER_CONFIG_HASH": "a" * 64,
+        }
+    )
+    assert snapshot_env["SAHAYAK_TASK_SELECTION_ID"] == "provider-b"
+    with pytest.raises(SandboxConfigError, match="supplied together"):
+        validate_bootstrap_env({**base, "SAHAYAK_TASK_SELECTION_ID": "provider-b"})
     seeded = validate_bootstrap_env(
         {**base, "SAHAYAK_TASK_SEED_B64": base64.b64encode(b"synthetic-tar").decode()}
     )

@@ -12,7 +12,7 @@ import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
-from core.api_budget import PRICES, RequestBudget, default_estimate
+from core.api_budget import Price, RequestBudget, default_estimate
 from core.models.provider_registry import ProviderConfigProtocol, canonical_config_hash
 
 MAX_RUNTIME_TIMEOUT_SECONDS = 120.0
@@ -86,26 +86,48 @@ class ProviderRuntime:
             raise ProviderRuntimeRejected("output token limit is outside supported bounds")
 
         model = provider.model_id
-        approved_price = PRICES.get(model)
-        budget_price = budget.prices.get(model)
-        if approved_price is None or budget_price != approved_price:
-            raise ProviderRuntimeRejected("provider model has no matching approved budget price")
+        pricing = provider.pricing
         if (
-            not provider.pricing.approved
-            or not math.isclose(
-                provider.pricing.input_per_million_usd,
-                approved_price.input_per_m,
-                rel_tol=0,
-                abs_tol=1e-12,
-            )
-            or not math.isclose(
-                provider.pricing.output_per_million_usd,
-                approved_price.output_per_m,
-                rel_tol=0,
-                abs_tol=1e-12,
-            )
+            not pricing.approved
+            or not pricing.reviewed_by.strip()
+            or pricing.reviewed_at.tzinfo is None
         ):
-            raise ProviderRuntimeRejected("provider pricing does not match approved budget price")
+            raise ProviderRuntimeRejected("provider pricing metadata is incomplete")
+        if pricing.accounting_model == "token":
+            if (
+                pricing.input_per_million_usd is None
+                or pricing.output_per_million_usd is None
+                or isinstance(pricing.input_per_million_usd, bool)
+                or not math.isfinite(pricing.input_per_million_usd)
+                or isinstance(pricing.output_per_million_usd, bool)
+                or not math.isfinite(pricing.output_per_million_usd)
+                or pricing.input_per_million_usd < 0
+                or pricing.output_per_million_usd < 0
+            ):
+                raise ProviderRuntimeRejected("provider token pricing metadata is invalid")
+            call_price: Price | None = Price(
+                pricing.input_per_million_usd, pricing.output_per_million_usd
+            )
+            fixed_cost = 0.0
+        elif pricing.accounting_model == "fixed_subscription":
+            if (
+                pricing.fixed_cost_usd is None
+                or not math.isfinite(pricing.fixed_cost_usd)
+                or pricing.fixed_cost_usd <= 0
+                or pricing.included_input_tokens is None
+                or isinstance(pricing.included_input_tokens, bool)
+                or not isinstance(pricing.included_input_tokens, int)
+                or pricing.included_output_tokens is None
+                or isinstance(pricing.included_output_tokens, bool)
+                or not isinstance(pricing.included_output_tokens, int)
+                or pricing.included_input_tokens < 0
+                or pricing.included_output_tokens < 1
+            ):
+                raise ProviderRuntimeRejected("provider subscription pricing metadata is invalid")
+            call_price = Price(0.0, 0.0)
+            fixed_cost = float(pricing.fixed_cost_usd)
+        else:
+            raise ProviderRuntimeRejected("provider pricing accounting model is unsupported")
 
         request_messages = [dict(message) for message in messages]
         estimate = self._estimate_input(request_messages)
@@ -113,7 +135,14 @@ class ProviderRuntime:
             raise ProviderRuntimeRejected("input token estimate is invalid")
         if estimate + output_limit > provider.context_window:
             raise ProviderRuntimeRejected("request exceeds provider context window")
-
+        if pricing.accounting_model == "fixed_subscription":
+            assert pricing.included_input_tokens is not None
+            assert pricing.included_output_tokens is not None
+            if (
+                estimate > pricing.included_input_tokens
+                or output_limit > pricing.included_output_tokens
+            ):
+                raise ProviderRuntimeRejected("request exceeds subscription token allowance")
         semaphore = self._semaphore_for(provider)
         timeout = min(float(provider.timeout_seconds), MAX_RUNTIME_TIMEOUT_SECONDS)
         try:
@@ -132,6 +161,8 @@ class ProviderRuntime:
                 model,
                 est_input_tokens=estimate,
                 max_output_tokens=output_limit,
+                price=call_price,
+                fixed_cost_usd=fixed_cost,
             )
             try:
                 result = await asyncio.wait_for(
@@ -145,9 +176,18 @@ class ProviderRuntime:
                 raise ProviderRuntimeError("provider completion failed") from None
             if not isinstance(result, dict):
                 raise ProviderRuntimeError("provider returned an invalid response")
-            self._reconcile_usage(
-                budget, model, result, estimate, output_limit, reservation.reservation_id
-            )
+            if pricing.accounting_model == "token":
+                self._reconcile_usage(
+                    budget, model, result, estimate, output_limit, reservation.reservation_id
+                )
+            else:
+                assert pricing.included_input_tokens is not None
+                assert pricing.included_output_tokens is not None
+                self._reconcile_subscription_usage(
+                    result,
+                    pricing.included_input_tokens,
+                    pricing.included_output_tokens,
+                )
             return result
         finally:
             semaphore.release()
@@ -165,6 +205,34 @@ class ProviderRuntime:
             raise ProviderRuntimeRejected("provider timeout is outside supported bounds")
         if not 1 <= provider.concurrency_limit <= MAX_RUNTIME_CONCURRENCY:
             raise ProviderRuntimeRejected("provider concurrency limit is outside supported bounds")
+
+    @staticmethod
+    def _reconcile_subscription_usage(
+        result: dict[str, Any],
+        included_input: int,
+        included_output: int,
+    ) -> None:
+        usage = result.get("usage")
+        if usage is None:
+            return
+        if not isinstance(usage, Mapping):
+            raise ProviderRuntimeError("provider returned invalid usage metadata")
+        actual_input = usage.get("prompt_tokens")
+        actual_output = usage.get("completion_tokens")
+        if actual_input is not None and (
+            not isinstance(actual_input, int)
+            or isinstance(actual_input, bool)
+            or actual_input < 0
+            or actual_input > included_input
+        ):
+            raise ProviderRuntimeError("provider subscription input usage exceeded allowance")
+        if actual_output is not None and (
+            not isinstance(actual_output, int)
+            or isinstance(actual_output, bool)
+            or actual_output < 0
+            or actual_output > included_output
+        ):
+            raise ProviderRuntimeError("provider subscription output usage exceeded allowance")
 
     @staticmethod
     def _reconcile_usage(
